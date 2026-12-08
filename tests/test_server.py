@@ -59,6 +59,22 @@ async def test_notebook_operations_require_environment_selection(tmp_path: Path)
 
 
 @pytest.mark.anyio
+async def test_inspect_reports_stale_python_path_and_keeps_session_usable(tmp_path: Path) -> None:
+    missing = tmp_path / ".venv" / "missing-python"
+    async with (
+        stdio_client(_parameters(tmp_path)) as (reader, writer),
+        ClientSession(reader, writer) as session,
+    ):
+        _ = await session.initialize()
+        failed = await session.call_tool("inspect_environment", {"python_path": str(missing)})
+        assert failed.isError
+        assert str(missing) in _text(failed)
+        assert "Executable not found. Check the path or select a different Python." in _text(failed)
+        valid = await session.call_tool("inspect_environment", {"python_path": sys.executable})
+        assert not valid.isError, _text(valid)
+
+
+@pytest.mark.anyio
 @pytest.mark.integration
 @pytest.mark.parametrize("environment_name", ["teaching-env", "research-env"])
 async def test_selected_environment_executes_notebook_cells(
