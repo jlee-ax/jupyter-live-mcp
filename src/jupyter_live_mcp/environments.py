@@ -55,6 +55,9 @@ def _run(command: list[str], timeout: int) -> str:
             stdin=subprocess.DEVNULL,
             timeout=timeout,
         )
+    except FileNotFoundError as exc:
+        message = "Executable not found. Check the path or select a different Python."
+        raise EnvironmentOperationError(command[0], message) from exc
     except (OSError, subprocess.SubprocessError) as exc:
         raise EnvironmentOperationError(
             command[0], f"operation failed ({type(exc).__name__})"
