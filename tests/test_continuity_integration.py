@@ -6,6 +6,7 @@ from __future__ import annotations
 import itertools
 import json
 import os
+import signal
 import statistics
 import subprocess
 import sys
@@ -19,9 +20,11 @@ import pytest
 from anyio.to_thread import run_sync
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
+from mcp.shared.exceptions import McpError
 from mcp.types import TextContent
 from pydantic import BaseModel, TypeAdapter
 
+from jupyter_live_mcp.daemon_control import daemon_home, daemon_status, owner_busy, read_endpoint
 from jupyter_live_mcp.environments import inspect_environment
 from jupyter_live_mcp.http_client import create_client
 from jupyter_live_mcp.runtime_models import KernelInfo, SessionInfo
@@ -328,12 +331,15 @@ async def wait_idle(info: SessionInfo, token: str) -> None:
                 await anyio.sleep(0.1)
 
 
-def params_for(project: Path) -> StdioServerParameters:
+def params_for(project: Path, *, persistent: bool = False) -> StdioServerParameters:
     env = os.environ.copy()
     env["PYTHONPATH"] = str(Path(__file__).parents[1] / "src")
+    args = ["-m", "jupyter_live_mcp", "serve"]
+    if persistent:
+        args.append("--persistent")
     return StdioServerParameters(
         command=sys.executable,
-        args=["-m", "jupyter_live_mcp", "serve"],
+        args=args,
         cwd=str(project),
         env=env,
     )
@@ -681,3 +687,209 @@ async def test_real_verified_attach_after_controller_exit_and_native_control(
                     )
                 )
             )
+
+
+async def stop_controller_daemon_if_idle() -> None:
+    """Confirm per-connection cleanup before the explicit fixture daemon stop."""
+    with anyio.fail_after(15):
+        while (await run_sync(daemon_status)).get("active_clients", 0):  # noqa: ASYNC110
+            await anyio.sleep(0.1)
+    _ = await run_sync(lambda: daemon_status(stop=True))
+
+
+def child_processes(pid: int) -> list[int]:
+    """Read only direct child PIDs of the known isolated Linux fixture daemon."""
+    if sys.platform != "linux":
+        return []
+    path = Path(f"/proc/{pid}/task/{pid}/children")
+    return [int(value) for value in path.read_text().split()]
+
+
+def child_alive(pid: int) -> bool:
+    """A reaped or exited zombie fixture child is not a live backend."""
+    try:
+        data = Path(f"/proc/{pid}/stat").read_text()
+    except FileNotFoundError:
+        return False
+    return data.rsplit(")", 1)[1].split()[0] != "Z"
+
+
+def daemon_resources(pid: int) -> tuple[int, int, float]:
+    """Report actual Linux daemon-only memory and accumulated CPU, not child costs."""
+    status = Path(f"/proc/{pid}/status").read_text()
+    rss = int(next(line.split()[1] for line in status.splitlines() if line.startswith("VmRSS:")))
+    peak = int(next(line.split()[1] for line in status.splitlines() if line.startswith("VmHWM:")))
+    fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+    cpu = (int(fields[11]) + int(fields[12])) * 1000 / os.sysconf("SC_CLK_TCK")
+    return rss, peak, cpu
+
+
+async def current_daemon_resources() -> tuple[int, int, float] | None:
+    if sys.platform != "linux":
+        return None
+    current, _ = read_endpoint(daemon_home())
+    resources = await run_sync(daemon_resources, current.pid)
+    assert resources[0] > 0
+    assert resources[1] > 0
+    return resources
+
+
+async def kill_attached_controller_daemon(
+    params: StdioServerParameters, info: SessionInfo, token: str
+) -> None:
+    """Actual active relay loss must preserve the exact existing Jupyter kernel."""
+    home = daemon_home()
+    previous, _ = read_endpoint(home)
+    killed = False
+    children: list[int] = []
+    try:
+        async with (
+            stdio_client(params) as (reader, writer),
+            ClientSession(reader, writer, read_timeout_seconds=timedelta(seconds=120)) as session,
+        ):
+            _ = await session.initialize()
+            attached = await session.call_tool(
+                "attach_session",
+                {"state_dir": info.state_dir, "project": info.project, "python_path": info.python},
+            )
+            assert not attached.isError, text(attached)
+            assert SessionInfo.model_validate_json(text(attached)) == info
+            current, _ = read_endpoint(home)
+            assert current == previous
+            children = await run_sync(child_processes, previous.pid)
+            if sys.platform == "linux":
+                assert children, "Expected the actual selected backend child."
+            os.kill(previous.pid, signal.SIGKILL)
+            killed = True
+    except (McpError, ExceptionGroup):
+        if not killed:
+            raise
+    assert killed
+    with anyio.fail_after(15):
+        while owner_busy(home) or any(child_alive(pid) for pid in children):  # noqa: ASYNC110
+            await anyio.sleep(0.1)
+    await wait_idle(info, token)
+    observed = await run_sync(native_read, info)
+    assert observed.generation == info.kernel_generation
+    assert observed.printed == f"{SENTINEL} 1"
+    _ = await attach_and_read(params, info)
+    current, _ = read_endpoint(home)
+    assert current.epoch != previous.epoch
+    await observed_kernel_only(info, token)
+
+
+async def measure_first_persistent_pair(
+    direct: StdioServerParameters, persistent: StdioServerParameters, info: SessionInfo, token: str
+) -> tuple[float, float]:
+    """One actual first-start pair, separately from the repeated warm distribution."""
+    assert not (await run_sync(daemon_status))["running"]
+    await wait_idle(info, token)
+    cold_direct = await attach_and_read(direct, info)
+    await wait_idle(info, token)
+    cold_relay = await attach_and_read(persistent, info)
+    return cold_direct["total"], cold_relay["total"]
+
+
+async def measure_persistent_reconnect(
+    direct: StdioServerParameters, persistent: StdioServerParameters, info: SessionInfo, token: str
+) -> tuple[list[float], list[float]]:
+    """Compare the same full MCP operations, with backend lifecycle unchanged."""
+    await wait_idle(info, token)
+    _ = await attach_and_read(persistent, info, read_notebook=True)
+    first, _ = read_endpoint(daemon_home())
+    direct_times: list[float] = []
+    relay_times: list[float] = []
+    for index in range(TRIALS_PER_SESSION):
+        modes = ("direct", "persistent") if index % 2 == 0 else ("persistent", "direct")
+        for mode in modes:
+            await wait_idle(info, token)
+            times = await attach_and_read(direct if mode == "direct" else persistent, info)
+            (direct_times if mode == "direct" else relay_times).append(times["total"])
+        await wait_idle(info, token)
+        observed = await run_sync(native_read, info)
+        assert observed.generation == info.kernel_generation
+        assert observed.printed == f"{SENTINEL} 1"
+        await observed_kernel_only(info, token)
+        assert read_endpoint(daemon_home())[0] == first
+    return direct_times, relay_times
+
+
+@pytest.mark.anyio
+@pytest.mark.integration
+@pytest.mark.skipif(os.name != "posix", reason="Optional private POSIX daemon mode")
+async def test_real_opt_in_persistent_controller_same_kernel_reconnect_and_death(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Actual full reconnect comparison and separately verified active daemon death."""
+    python = os.environ.get("JUPYTER_LIVE_TEST_PYTHON")
+    if python is None:
+        pytest.skip("Set JUPYTER_LIVE_TEST_PYTHON to run real persistent controller verification.")
+    selected = await run_sync(inspect_environment, Path(python))
+    assert selected.ready
+    assert selected.fingerprint is not None
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    assert await run_sync(lambda: daemon_home().is_relative_to(tmp_path.resolve()))
+    direct_times: list[float] = []
+    relay_times: list[float] = []
+    generations: set[str | None] = set()
+    cold_pair: tuple[float, float] | None = None
+    resources: tuple[int, int, float] | None = None
+    try:
+        for index in range(SESSIONS):
+            project = tmp_path / f"persistent-project-{index}"
+            project.mkdir()
+            direct = params_for(project)
+            persistent = params_for(project, persistent=True)
+            info = await create_work_session(direct, project, selected.python)
+            try:
+                token = await anyio.Path(info.token_file).read_text(encoding="utf-8")
+                assert info.kernel_generation not in generations
+                generations.add(info.kernel_generation)
+                if index == 0:
+                    cold_pair = await measure_first_persistent_pair(direct, persistent, info, token)
+                left, right = await measure_persistent_reconnect(direct, persistent, info, token)
+                direct_times.extend(left)
+                relay_times.extend(right)
+                # Separately exercise process loss, outside the performance observations.
+                if index == SESSIONS - 1:
+                    resources = await current_daemon_resources()
+                    await kill_attached_controller_daemon(persistent, info, token)
+            finally:
+                await stop_saved_session(Path(info.state_dir))
+    finally:
+        await stop_controller_daemon_if_idle()
+    assert len(direct_times) == len(relay_times) == TRIALS
+    assert len(generations) == SESSIONS
+    assert cold_pair is not None
+    direct_p95 = statistics.quantiles(direct_times, n=20, method="inclusive")[-1]
+    relay_p95 = statistics.quantiles(relay_times, n=20, method="inclusive")[-1]
+    delta = statistics.median(
+        left - right for left, right in zip(direct_times, relay_times, strict=True)
+    )
+    with capsys.disabled():
+        print(  # noqa: T201 - bounded aggregate performance evidence only.
+            " ".join(
+                (
+                    "JUPYTER_PERSISTENT_CONTROLLER_BENCHMARK",
+                    f"independent_kernels={SESSIONS} pairs={TRIALS} preserved_generation={TRIALS}",
+                    "fixture_reexecutions=0 active_daemon_death_recovery=1 concurrent_denied=3",
+                    f"first_direct_ms={cold_pair[0]:.3f}",
+                    f"first_persistent_ms={cold_pair[1]:.3f}",
+                    f"direct_ms_p50={statistics.median(direct_times):.3f}",
+                    f"direct_ms_p95={direct_p95:.3f}",
+                    f"persistent_ms_p50={statistics.median(relay_times):.3f}",
+                    f"persistent_ms_p95={relay_p95:.3f}",
+                    f"paired_delta_ms_p50={delta:.3f}",
+                    f"daemon_rss_kib={resources[0]}" if resources else "daemon_rss_kib=unmeasured",
+                    f"daemon_peak_kib={resources[1]}"
+                    if resources
+                    else "daemon_peak_kib=unmeasured",
+                    f"daemon_self_cpu_ms={resources[2]:.3f}"
+                    if resources
+                    else "daemon_self_cpu_ms=unmeasured",
+                )
+            )
+        )

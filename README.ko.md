@@ -30,10 +30,14 @@ flowchart TB
     end
 
     subgraph ToolEnv["uv-managed tool environment"]
+        Relay["Optional thin stdio relay"]
+        Daemon["Preloaded local controller daemon<br/>One independent controller per connection"]
         Controller["Jupyter Live MCP Controller<br/>Discover / Inspect / Start / Attach / Detach / Stop"]
     end
 
     CLI["Separate uv session CLI<br/>sessions / stop"]
+    Admin["Optional daemon CLI<br/>daemon-status / stop-daemon"]
+    DaemonState["Private daemon state<br/>endpoint / capability / ownership locks"]
 
     subgraph AnalysisEnv["User-selected Python environment"]
         Backend["Datalayer Jupyter MCP Backend"]
@@ -46,7 +50,14 @@ flowchart TB
 
     User <-->|"Select Python / notebook tools"| Codex
     User <-->|"Explicit sessions / stop"| CLI
-    Codex <-->|"MCP / STDIO"| Controller
+    Codex <-->|"Default: MCP / stdio"| Controller
+    Codex <-->|"Optional: MCP / stdio"| Relay
+    Relay <-->|"Authenticated loopback TCP<br/>Per-client working directory"| Daemon
+    Daemon -->|"Fresh connection lifecycle"| Controller
+    Relay <-->|"Private descriptor / capability"| DaemonState
+    Daemon <-->|"Publish endpoint / ownership"| DaemonState
+    User <-->|"Inspect / idle-only stop"| Admin
+    Admin <-->|"Authenticated admin request"| Daemon
     Codex -->|"session_info: URL + token_file path"| Browser
     Browser -->|"Host credential file access"| State
     Controller <-->|"Verified registry / controller lock"| State
@@ -60,6 +71,18 @@ flowchart TB
     Server <-->|"Kernel start / execution / results"| Kernel
     Server <-->|"Read / write notebooks"| Project
 ```
+
+## 선택형 상시 컨트롤러
+
+선택형 컨트롤러 데몬은 MCP 연결 사이에 도구 환경을 미리 로드해 유지하며 POSIX 비공개 상태 디렉터리가 필요합니다. Linux 환경에서 검증합니다. 기본값은 기존의 직접 실행인 `serve`입니다. 새 MCP 등록에 상시 모드를 사용하려면 다음과 같이 설정합니다.
+
+```sh
+codex mcp add jupyterLive -- jupyter-live-mcp serve --persistent
+jupyter-live-mcp daemon-status
+jupyter-live-mcp stop-daemon
+```
+
+릴레이와 데몬은 비공개 인증값 자체를 전송하지 않고 루프백에서 상호 인증한 뒤 프로젝트 및 MCP 데이터를 교환합니다. 동일한 도구 인터프리터·소스 버전·상속된 도구 환경(셸 내부 상태 변수 제외)에서만 데몬을 재사용합니다. 각 연결은 릴레이의 작업 디렉터리를 사용하며 데몬 프로세스 전체의 작업 디렉터리는 변경하지 않습니다. 도구 환경이나 코드 버전이 달라지면 직접 `serve`를 실행하거나 연결이 없는 데몬을 명시적으로 종료한 뒤 재연결해야 합니다. `stop-daemon`은 연결된 클라이언트가 있으면 종료를 거부하며, 데몬 자체는 15분간 연결이 없으면 자동 종료됩니다. 어느 경우에도 Jupyter 서버나 커널은 종료되지 않습니다. 재연결 시에는 기존과 같이 검증된 세션을 명시적으로 선택해야 합니다. 이 모드는 컨트롤러만 미리 로드하며, MCP 백엔드의 연결별 수명은 그대로이고 실행 중인 요청을 영속적으로 보존하지 않습니다. Windows에서는 기존 직접 `serve`를 사용합니다.
 
 ## Python 환경
 

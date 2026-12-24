@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 import uuid
@@ -15,6 +16,7 @@ import httpx2
 from anyio.to_thread import run_sync
 from pydantic import ValidationError
 
+from jupyter_live_mcp.environments import connection_working_dir
 from jupyter_live_mcp.http_client import create_client
 from jupyter_live_mcp.runtime_models import KernelInfo, SessionRuntimeError
 
@@ -121,6 +123,8 @@ def native_generation_probe(info: SessionInfo, token: str) -> str:
     """Probe the selected Python runtime through a bounded authenticated channel."""
     _validate_endpoint(info)
     _validate_credential(token)
+    cwd = connection_working_dir.get()
+    env = None if cwd is None else {**os.environ, "PWD": str(cwd)}
     try:
         process = subprocess.run(  # noqa: S603 - explicitly selected Python, no shell.
             [info.python, "-I", "-c", _PROBE],
@@ -129,6 +133,8 @@ def native_generation_probe(info: SessionInfo, token: str) -> str:
             text=True,
             check=True,
             timeout=15,
+            cwd=cwd,
+            env=env,
         )
         generation = cast("object", json.loads(process.stdout))
         if isinstance(generation, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", generation):
