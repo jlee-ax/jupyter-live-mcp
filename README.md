@@ -46,7 +46,7 @@ flowchart TB
         Kernel["Python Kernel"]
     end
 
-    State["Persistent private local state<br/>session.json (nonsecret), token,<br/>config / kernelspec / kernel connection file / controller lock"]
+    State["Persistent private local state<br/>session.json (nonsecret), token,<br/>config / kernelspec / kernel connection file / controller lock<br/>Optional execution receipt ledger"]
     Project["Selected project filesystem<br/>.ipynb files"]
 
     User <-->|"Select Python / notebook tools"| Codex
@@ -61,8 +61,8 @@ flowchart TB
     Admin <-->|"Authenticated admin request"| Daemon
     Codex -->|"session_info: URL + token_file path"| Browser
     Browser -->|"Host credential file access"| State
-    Controller <-->|"Verified registry / controller lock"| State
-    Controller <-->|"Process launch / stop<br/>Authenticated REST: readiness, kernels, notebooks"| Server
+    Controller <-->|"Verified registry / lock<br/>Opt-in durable claims / receipts"| State
+    Controller <-->|"Process launch / stop<br/>Authenticated REST: readiness, kernels, notebooks<br/>Tracked snippet POST / exact UID GET"| Server
     Controller <-->|"MCP / STDIO"| Backend
     Controller -->|"Bounded local subprocess"| Probe
     State -->|"Private kernel connection metadata"| Probe
@@ -119,6 +119,16 @@ jupyter-live-mcp stop --state-dir /path/to/session
 ```
 
 Use the `state_dir` value returned by `sessions` for `--state-dir`.
+
+## Optional tracked execution receipts
+
+Use `submit_tracked_code` instead of ordinary `execute_code` when you explicitly want a bounded private execution receipt. This opt-in snippet path uses the selected, verified idle kernel and the tested local `jupyter-server-nbmodel==0.2.10` queue; it does not install or upgrade that dependency automatically. Tracked receipt storage currently requires POSIX-private state; it is tested on Linux. Windows retains ordinary notebook execution. Ordinary notebook cell execution and its shared document updates are unchanged.
+
+1. Generate a stable UUID and call `submit_tracked_code(operation_id, code)`. Keep the returned `state_dir` from `session_info` and the UUID. Submission is recorded before the request is sent; `SUBMITTED` means its queue UID was durably recorded, not that execution completed.
+2. If the MCP connection closes, `read_execution_receipt(state_dir, operation_id)` gives the last durable local evidence without the server, credential, or another execution. `list_execution_receipts(state_dir)` lists summaries. After the kernel is idle, explicitly attach the original verified session and call `reconcile_execution(operation_id)`; it retrieves only the known queue UID. Repeating an identical tracked submission returns the stored state, not another code execution. A different source with the same UUID is refused.
+3. `OBSERVED` binds terminal evidence to the request digest, exact UID, kernel generation and environment metadata; it may be a kernel error or upstream error. `UNKNOWN` means an effect or result cannot be confirmed (for example, an acknowledgement was lost, or the queue consumed the result before the receipt could be saved). Never assume no side effects or automatically rerun it. The feature does not interrupt a busy kernel, answer input, restore dead-kernel memory, or fence an external restart. A read receipt is not a live status check. In particular, idle-only reconciliation cannot reliably observe a prompt while a kernel is blocked on input. It does not resolve prompts.
+
+Receipts remain in the managed local session directory after explicit shutdown. They do not store submitted source or authentication tokens, but retained outputs may themselves contain sensitive data. The opt-in ledger holds at most 256 operations per saved session, with up to 256 KiB of JSON outputs per receipt; larger retained outputs are explicitly omitted with their size and digest, and over-limit transport responses cannot establish a terminal receipt. Raw upstream diagnostic text is not retained. If a process dies during a database write, pure read-only access may fail while SQLite has a hot rollback journal. `recover_receipt_storage(state_dir)` explicitly recovers the existing database locally under an exclusive session lock, even after shutdown, without a server, credential or code execution. It refuses an active owner. There is no silent eviction or automatic replay. Environment version fingerprints and observed outputs are not complete reproducibility or exactly-once guarantees. The ledger is a process-recovery mechanism, not a power-loss or malicious same-owner-process guarantee.
 
 ## Environment and session tools
 

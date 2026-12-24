@@ -135,6 +135,26 @@ class SessionManager:
         """List readable saved records; this is not a health check."""
         return saved_sessions(self._root)
 
+    def receipt_state(self, state_dir: Path) -> Path:
+        """Select a private managed receipt directory, even after explicit shutdown."""
+        return managed_state(self._root, state_dir, require_token=False)
+
+    async def tracked_context(self) -> SessionInfo:
+        """Authorize tracked mutation only inside this controller's actual lease."""
+        if self._info is None or self._state is None or self._lease is None or not self._token:
+            message = (
+                "Start or attach the verified session before tracked execution or reconciliation."
+            )
+            raise SessionRuntimeError(message)
+        state = managed_state(self._root, self._state)
+        info, token = await run_sync(load_saved_session, state)
+        if info != self._info or token != self._token or info.registry_version != REGISTRY_VERSION:
+            message = (
+                "The selected session identity or credential changed; no tracked request was sent."
+            )
+            raise SessionRuntimeError(message)
+        return info
+
     async def generation(self, *, starting: bool = False) -> str:
         """Obtain an authenticated native generation without running notebook code."""
         if self._info is None:

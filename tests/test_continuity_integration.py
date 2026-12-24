@@ -3,14 +3,17 @@
 
 from __future__ import annotations
 
+import hashlib
 import itertools
 import json
 import os
+import re
 import signal
 import statistics
 import subprocess
 import sys
 import time
+import uuid
 from datetime import timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Final
@@ -26,6 +29,7 @@ from pydantic import BaseModel, TypeAdapter
 
 from jupyter_live_mcp.daemon_control import daemon_home, daemon_status, owner_busy, read_endpoint
 from jupyter_live_mcp.environments import inspect_environment
+from jupyter_live_mcp.execution_ledger import ExecutionRecord
 from jupyter_live_mcp.http_client import create_client
 from jupyter_live_mcp.runtime_models import KernelInfo, SessionInfo
 from jupyter_live_mcp.saved_sessions import stop_saved_session
@@ -890,6 +894,284 @@ async def test_real_opt_in_persistent_controller_same_kernel_reconnect_and_death
                     f"daemon_self_cpu_ms={resources[2]:.3f}"
                     if resources
                     else "daemon_self_cpu_ms=unmeasured",
+                )
+            )
+        )
+
+
+_TRACKED_WORK: Final = """
+import time as _tracked_time
+import hashlib as _tracked_hash
+from pathlib import Path as _TrackedPath
+tracked_work_count = globals().get('tracked_work_count', 0) + 1
+_tracked_start = _tracked_time.perf_counter()
+tracked_value = sum((index * index) % 1000003 for index in range(2500000))
+tracked_compute_ms = 1000 * (_tracked_time.perf_counter() - _tracked_start)
+# Deterministic barrier between two actual arithmetic phases. The test releases
+# only after proving that the controller died and the kernel remains busy.
+_ = _TrackedPath(__WAIT_PATH__).write_text('waiting', encoding='utf-8')
+_tracked_timeout = _tracked_time.monotonic() + 45
+while not _TrackedPath(__RELEASE_PATH__).exists():
+    if _tracked_time.monotonic() > _tracked_timeout:
+        raise RuntimeError('controlled fixture release timed out')
+    _tracked_time.sleep(0.02)
+_tracked_start = _tracked_time.perf_counter()
+tracked_value += sum((index * index) % 1000003 for index in range(2500000, 5000000))
+tracked_compute_ms += 1000 * (_tracked_time.perf_counter() - _tracked_start)
+tracked_digest = _tracked_hash.sha256(str(tracked_value).encode()).hexdigest()
+print(tracked_digest, tracked_work_count)
+"""
+
+
+class TrackedFixture(BaseModel):
+    code: str
+    waiting: Path
+    release: Path
+    expected: str
+
+
+def tracked_fixture(project: Path, expected: str) -> TrackedFixture:
+    waiting, release = project / "tracked-waiting", project / "tracked-release"
+    assert not waiting.exists()
+    assert not release.exists()
+    code = _TRACKED_WORK.replace("__WAIT_PATH__", repr(str(waiting))).replace(
+        "__RELEASE_PATH__", repr(str(release))
+    )
+    return TrackedFixture(code=code, waiting=waiting, release=release, expected=expected)
+
+
+async def _wait_busy(info: SessionInfo, token: str) -> None:
+    with anyio.fail_after(10):
+        async with create_client(info.url, token) as http:
+            while True:
+                response = await http.get(f"/api/kernels/{info.kernel_id}")
+                _ = response.raise_for_status()
+                if KernelInfo.model_validate_json(response.content).execution_state == "busy":
+                    return
+                await anyio.sleep(0.05)
+
+
+async def _actual_tracked_death(
+    params: StdioServerParameters,
+    info: SessionInfo,
+    token: str,
+    operation_id: str,
+    work: TrackedFixture,
+) -> tuple[ExecutionRecord, float, float]:
+    """Actual controller death while the selected kernel is processing the tracked snippet."""
+    home = daemon_home()
+    killed = False
+    children: list[int] = []
+    submitted: ExecutionRecord | None = None
+    kill_time = 0.0
+    try:
+        async with (
+            stdio_client(params) as (reader, writer),
+            ClientSession(reader, writer, read_timeout_seconds=timedelta(seconds=120)) as session,
+        ):
+            _ = await session.initialize()
+            attached = await session.call_tool(
+                "attach_session",
+                {"state_dir": info.state_dir, "project": info.project, "python_path": info.python},
+            )
+            assert not attached.isError, text(attached)
+            response = await session.call_tool(
+                "submit_tracked_code", {"operation_id": operation_id, "code": work.code}
+            )
+            assert not response.isError, text(response)
+            submitted = ExecutionRecord.model_validate_json(text(response))
+            assert submitted.state == "SUBMITTED"
+            assert submitted.uid is not None
+            current, _ = read_endpoint(home)
+            children = await run_sync(child_processes, current.pid)
+            if sys.platform == "linux":
+                assert children
+            with anyio.fail_after(15):
+                # diff-guard-ok: cross-process filesystem barrier, bounded by fail_after.
+                while not await anyio.Path(work.waiting).exists():  # noqa: ASYNC110
+                    await anyio.sleep(0.05)
+            assert await anyio.Path(work.waiting).read_text(encoding="utf-8") == "waiting"
+            assert not await anyio.Path(work.release).exists()
+            await _wait_busy(info, token)
+            kill_time = time.perf_counter()
+            os.kill(current.pid, signal.SIGKILL)
+            killed = True
+    except (McpError, ExceptionGroup):
+        if not killed:
+            raise
+    assert killed
+    assert submitted is not None
+    with anyio.fail_after(15):
+        # diff-guard-ok: observe external process and OS-lock quiescence, bounded timeout.
+        while owner_busy(home) or any(child_alive(pid) for pid in children):  # noqa: ASYNC110
+            await anyio.sleep(0.1)
+    # No automatic release or second workload. The kernel must still be busy
+    # despite the old owner's actual lock/child termination.
+    assert not await anyio.Path(work.release).exists()
+    await _wait_busy(info, token)
+    _ = await anyio.Path(work.release).write_text("release", encoding="utf-8")
+    return submitted, kill_time, time.perf_counter()
+
+
+async def _recover_tracked(
+    params: StdioServerParameters,
+    info: SessionInfo,
+    operation_id: str,
+    pending: ExecutionRecord,
+    work: TrackedFixture,
+) -> tuple[ExecutionRecord, float, float]:
+    """Reconnect the same verified generation and consume exactly the persisted UID."""
+    async with (
+        stdio_client(params) as (reader, writer),
+        ClientSession(reader, writer, read_timeout_seconds=timedelta(seconds=120)) as session,
+    ):
+        _ = await session.initialize()
+        read = await session.call_tool(
+            "read_execution_receipt", {"state_dir": info.state_dir, "operation_id": operation_id}
+        )
+        assert not read.isError, text(read)
+        assert ExecutionRecord.model_validate_json(text(read)) == pending
+        attached = await session.call_tool(
+            "attach_session",
+            {"state_dir": info.state_dir, "project": info.project, "python_path": info.python},
+        )
+        assert not attached.isError, text(attached)
+        assert SessionInfo.model_validate_json(text(attached)) == info
+        recovered = await session.call_tool("reconcile_execution", {"operation_id": operation_id})
+        assert not recovered.isError, text(recovered)
+        receipt = ExecutionRecord.model_validate_json(text(recovered))
+        recovered_at = time.perf_counter()
+        assert receipt.state == "OBSERVED"
+        assert receipt.uid == pending.uid
+        assert receipt.generation == info.kernel_generation
+        repeated = await session.call_tool(
+            "submit_tracked_code", {"operation_id": operation_id, "code": work.code}
+        )
+        assert not repeated.isError, text(repeated)
+        assert ExecutionRecord.model_validate_json(text(repeated)) == receipt
+        duplicate = await session.call_tool("reconcile_execution", {"operation_id": operation_id})
+        assert not duplicate.isError, text(duplicate)
+        assert ExecutionRecord.model_validate_json(text(duplicate)) == receipt
+        wrong = await session.call_tool(
+            "submit_tracked_code",
+            {"operation_id": operation_id, "code": "print('conflicting source')"},
+        )
+        assert wrong.isError
+        check = await session.call_tool(
+            "execute_code",
+            {
+                "kernel_id": info.kernel_id,
+                "code": "print(tracked_digest, tracked_work_count, tracked_compute_ms)",
+            },
+        )
+        assert not check.isError, text(check)
+        assert receipt.receipt is not None
+        assert receipt.receipt.status == "ok"
+        assert receipt.receipt.outputs is not None
+        lines = [
+            item.get("text")
+            for item in receipt.receipt.outputs
+            if item.get("output_type") == "stream"
+        ]
+        assert any(isinstance(line, str) and line.strip() == f"{work.expected} 1" for line in lines)
+        compute = re.search(rf"{work.expected} 1 ([0-9.]+)", text(check))
+        assert compute is not None
+        compute_ms = float(compute.group(1))
+        assert compute_ms > 0
+        detached = await session.call_tool("detach_session", {})
+        assert not detached.isError
+        return receipt, recovered_at, compute_ms
+
+
+async def _assert_receipt_after_stop(
+    params: StdioServerParameters, info: SessionInfo, op: str, receipt: ExecutionRecord
+) -> None:
+    assert not await anyio.Path(info.token_file).exists()
+    async with (
+        stdio_client(params) as (reader, writer),
+        ClientSession(reader, writer, read_timeout_seconds=timedelta(seconds=120)) as session,
+    ):
+        _ = await session.initialize()
+        read = await session.call_tool(
+            "read_execution_receipt", {"state_dir": info.state_dir, "operation_id": op}
+        )
+        assert not read.isError, text(read)
+        assert ExecutionRecord.model_validate_json(text(read)) == receipt
+
+
+@pytest.mark.anyio
+@pytest.mark.integration
+@pytest.mark.skipif(os.name != "posix", reason="Optional private POSIX daemon mode")
+async def test_real_tracked_receipts_after_actual_controller_death(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Real selected Jupyter kernel, three independent workloads, zero automatic replay."""
+    python = os.environ.get("JUPYTER_LIVE_TEST_PYTHON")
+    if python is None:
+        pytest.skip("Set JUPYTER_LIVE_TEST_PYTHON to exercise tracked receipt recovery.")
+    selected = await run_sync(inspect_environment, Path(python))
+    assert selected.ready
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    assert await run_sync(lambda: daemon_home().is_relative_to(tmp_path.resolve()))
+    recovered_times: list[float] = []
+    compute_times: list[float] = []
+    release_times: list[float] = []
+    expected = await run_sync(
+        lambda: hashlib.sha256(
+            str(sum((index * index) % 1000003 for index in range(5000000))).encode()
+        ).hexdigest()
+    )
+    generations: set[str | None] = set()
+    try:
+        for index in range(3):
+            project = tmp_path / f"tracked-project-{index}"
+            project.mkdir()
+            direct, persistent = params_for(project), params_for(project, persistent=True)
+            info = await create_work_session(direct, project, selected.python)
+            op = str(uuid.uuid4())
+            work = await run_sync(tracked_fixture, project, expected)
+            try:
+                token = await anyio.Path(info.token_file).read_text(encoding="utf-8")
+                assert info.kernel_generation not in generations
+                generations.add(info.kernel_generation)
+                pending, killed_at, release_at = await _actual_tracked_death(
+                    persistent, info, token, op, work
+                )
+                release_times.append((release_at - killed_at) * 1000)
+                await wait_idle(info, token)
+                receipt, recovered_at, compute_ms = await _recover_tracked(
+                    persistent, info, op, pending, work
+                )
+                recovered_times.append((recovered_at - killed_at) * 1000)
+                compute_times.append(compute_ms)
+                assert pending.uid is not None
+                async with create_client(info.url, token) as http:
+                    consumed = await http.get(
+                        f"/api/kernels/{info.kernel_id}/requests/{pending.uid}"
+                    )
+                    assert consumed.status_code == 404
+            finally:
+                if not await anyio.Path(work.release).exists():
+                    _ = await anyio.Path(work.release).write_text("cleanup", encoding="utf-8")
+                await stop_saved_session(Path(info.state_dir))
+            await _assert_receipt_after_stop(direct, info, op, receipt)
+    finally:
+        await stop_controller_daemon_if_idle()
+    assert len(recovered_times) == len(generations) == 3
+    with capsys.disabled():
+        # diff-guard-ok: hosted test reports aggregate timings only, without source or credentials.
+        print(  # noqa: T201 - bounded aggregate real kernel evidence only.
+            " ".join(
+                (
+                    "JUPYTER_TRACKED_RECOVERY independent_kernels=3 actual_controller_deaths=3",
+                    "exact_known_uid_receipts=3 source_conflicts_denied=3 user_fixture_effects=3",
+                    "duplicate_replays=0 receipts_after_stop=3 workload_iterations=5000000",
+                    "busy_proven_after_controller_death=3 deterministic_release_barrier=3",
+                    "kill_to_verified_receipt_ms="
+                    + ",".join(f"{item:.3f}" for item in recovered_times),
+                    "kill_to_release_ms=" + ",".join(f"{item:.3f}" for item in release_times),
+                    "actual_compute_ms=" + ",".join(f"{item:.3f}" for item in compute_times),
                 )
             )
         )

@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Final
 import anyio
 from anyio.to_thread import run_sync
 from mcp.types import CallToolResult, TextContent, Tool, ToolAnnotations
-from pydantic import BaseModel, JsonValue
+from pydantic import BaseModel, JsonValue, ValidationError
 
 from jupyter_live_mcp.environments import (
     connection_working_dir,
@@ -19,7 +19,10 @@ from jupyter_live_mcp.environments import (
     inspect_environment,
     install_dependencies,
 )
+from jupyter_live_mcp.execution_ledger import ExecutionLedger
 from jupyter_live_mcp.notebooks import create_notebook
+from jupyter_live_mcp.runtime_models import SessionRuntimeError
+from jupyter_live_mcp.session_registry import SessionLease
 from jupyter_live_mcp.tool_models import (
     AttachInput,
     CreateInput,
@@ -28,7 +31,12 @@ from jupyter_live_mcp.tool_models import (
     ProjectInput,
     PythonInput,
     StartInput,
+    TrackedListInput,
+    TrackedOperationInput,
+    TrackedReceiptInput,
+    TrackedSubmitInput,
 )
+from jupyter_live_mcp.tracked_execution import TrackedExecutions
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -133,6 +141,49 @@ def management_tools(working_dir: Path | None = None) -> list[Tool]:
             False,
         ),
         ("stop_session", "Stop this session only on explicit user request.", EmptyInput, False),
+        (
+            "recover_receipt_storage",
+            (
+                "Explicitly recover a detached local receipt database after an interrupted write; "
+                "requires exclusive ownership, no server, token or code execution."
+            ),
+            TrackedListInput,
+            False,
+        ),
+        (
+            "submit_tracked_code",
+            (
+                "Opt in to tracked snippet execution in the selected idle verified kernel. "
+                "Use a stable caller-generated UUID; never reuse it for different source. "
+                "Outputs may be retained privately. This submits once, not a synchronous result."
+            ),
+            TrackedSubmitInput,
+            False,
+        ),
+        (
+            "read_execution_receipt",
+            (
+                "Read a local tracked receipt in an explicit managed session directory; "
+                "no token or network. The state is last durable evidence, not live status."
+            ),
+            TrackedReceiptInput,
+            True,
+        ),
+        (
+            "list_execution_receipts",
+            "List bounded local tracked receipt summaries; no outputs, token or network.",
+            TrackedListInput,
+            True,
+        ),
+        (
+            "reconcile_execution",
+            (
+                "Reconcile one known queue request in the selected verified idle session. "
+                "Never reruns code; UNKNOWN may include side effects."
+            ),
+            TrackedOperationInput,
+            False,
+        ),
     ]
     tools: list[Tool] = []
     for name, description, model, readonly in definitions:
@@ -157,6 +208,7 @@ class Controller:
         """Bind the backend and owned runtime to a serialized controller."""
         self.backend: BackendConnection = backend
         self.runtime: SessionManager = runtime
+        self._tracked: TrackedExecutions = TrackedExecutions(runtime)
         self._lock: anyio.Lock = anyio.Lock()
         self._working_dir: Path = connection_working_dir.get() or Path.cwd()
 
@@ -202,7 +254,61 @@ class Controller:
                 await self.runtime.stop()
                 return result({"status": "stopped"})
             case _:
-                return await self._notebook(name, args)
+                operation = (
+                    self._execution
+                    if name
+                    in {
+                        "submit_tracked_code",
+                        "read_execution_receipt",
+                        "list_execution_receipts",
+                        "reconcile_execution",
+                        "recover_receipt_storage",
+                    }
+                    else self._notebook
+                )
+                return await operation(name, args)
+
+    async def _execution(self, name: str, args: dict[str, JsonValue]) -> CallToolResult:
+        """Keep tracked ledger writes inside the serialized controller and real lease."""
+        try:
+            match name:
+                case "submit_tracked_code":
+                    request = TrackedSubmitInput.model_validate(args)
+                    return result(await self._tracked.submit(request.operation_id, request.code))
+                case "reconcile_execution":
+                    operation = TrackedOperationInput.model_validate(args)
+                    return result(await self._tracked.reconcile(operation.operation_id))
+                case "recover_receipt_storage":
+                    recovery = TrackedListInput.model_validate(args)
+                    state = self.runtime.receipt_state(
+                        self._path(recovery.state_dir, expand_user=True)
+                    )
+                    ledger = ExecutionLedger(state)
+                    if not await anyio.Path(ledger.path).exists():
+                        message = "No stored receipt database exists for this session."
+                        raise SessionRuntimeError(message)
+                    lease = SessionLease.acquire(state)
+                    try:
+                        count = await run_sync(ledger.recover_storage)
+                    finally:
+                        lease.close()
+                    return result({"status": "storage_recovered", "operations": count})
+                case "read_execution_receipt":
+                    receipt = TrackedReceiptInput.model_validate(args)
+                    state = self.runtime.receipt_state(
+                        self._path(receipt.state_dir, expand_user=True)
+                    )
+                    return result(await run_sync(ExecutionLedger(state).read, receipt.operation_id))
+                case _:
+                    listing = TrackedListInput.model_validate(args)
+                    state = self.runtime.receipt_state(
+                        self._path(listing.state_dir, expand_user=True)
+                    )
+                    return result(await run_sync(ExecutionLedger(state).list))
+        except ValidationError:
+            # Input may include notebook code or sensitive local path; never echo validation values.
+            message = "Invalid tracked execution arguments."
+            raise SessionRuntimeError(message) from None
 
     async def _continuity(self, name: str, args: dict[str, JsonValue]) -> CallToolResult:
         if name == "attach_session":

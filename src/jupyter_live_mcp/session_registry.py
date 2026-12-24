@@ -50,8 +50,8 @@ def private_state_root(root: Path) -> Path:
     return resolved
 
 
-def managed_state(root: Path, requested: Path) -> Path:
-    """Restrict attachment to an owned session directory inside the state root."""
+def managed_state(root: Path, requested: Path, *, require_token: bool = True) -> Path:
+    """Restrict to an owned session within the root; receipt-only reads need no token."""
     message = "Select an existing private session directory from list_preserved_sessions."
     try:
         canonical = private_state_root(root)
@@ -64,7 +64,8 @@ def managed_state(root: Path, requested: Path) -> Path:
     state = canonical / state.name
     _private_path(state, directory=True)
     _private_path(state / "session.json", private_mode=False)
-    _private_path(state / "token")
+    if require_token:
+        _private_path(state / "token")
     return state
 
 
