@@ -89,15 +89,13 @@ function checkBotAuthor(commit, cmd, candidate) {
   checkCommitAttribution(commit);
   requireEvidence(commit.commit?.tree?.sha === candidate.tree, 'HEAD_CANDIDATE_TREE_MISMATCH');
 }
-function safePath(path) {
-  return typeof path === 'string' && !/[\r\n]/.test(path)
-    && /^(?:src\/jupyter_live_mcp\/(?:[A-Za-z0-9_-]+\/)*[A-Za-z0-9_-]+\.py|tests\/(?:[A-Za-z0-9_-]+\/)*test_[A-Za-z0-9_-]+\.py)$/.test(path);
-}
 function checkSafeFiles(files) {
+  const { permitted, isReadmePath } = require('./grace-candidate-gate.cjs');
   const seen = new Set();
   for (const file of files) {
-    requireEvidence(safePath(file.filename) && !seen.has(file.filename)
-      && ['added','modified'].includes(file.status) && file.previous_filename === undefined,
+    requireEvidence(permitted(file.filename) && !seen.has(file.filename)
+      && ['added','modified'].includes(file.status) && file.previous_filename === undefined
+      && (!isReadmePath(file.filename) || file.status === 'modified'),
     'CANDIDATE_PATH_OUTSIDE_SCOPE');
     seen.add(file.filename);
   }

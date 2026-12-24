@@ -120,17 +120,25 @@ function checkGraphqlRequest(body) {
     input.message.body===OWNER_COAUTHOR &&
     isExact(input.fileChanges,['additions'])&&Array.isArray(additions)&&additions.length>0&&additions.length<=10,
   'LIVE_GRAPHQL_SCOPE_INVALID');
-  const {permitted}=require('./grace-candidate-gate.cjs');
-  const seen=new Set();let total=0;
+  const {permitted,isReadmePath,readmeText,architectureBlock,checkReadmePair}=require('./grace-candidate-gate.cjs');
+  const seen=new Set(),readmes=new Map();let total=0;
   for(const a of additions){
     requireLive(isExact(a,['path','contents'])&&permitted(a.path)&&!seen.has(a.path)&&
       typeof a.contents==='string'&&a.contents.length<=4*Math.ceil(256*1024/3)&&/^[A-Za-z0-9+/=]*$/.test(a.contents),
     'LIVE_GRAPHQL_FILE_INVALID');
     const bytes=Buffer.from(a.contents,'base64');
     requireLive(bytes.toString('base64')===a.contents&&bytes.length<=256*1024,'LIVE_GRAPHQL_BLOB_INVALID');
+    if (isReadmePath(a.path)) {
+      try { architectureBlock(readmeText(bytes)); readmes.set(a.path,bytes); }
+      catch { throw new LiveError('LIVE_GRAPHQL_README_INVALID'); }
+    }
     total+=bytes.length;seen.add(a.path);
   }
   requireLive(total<=512*1024,'LIVE_GRAPHQL_TOTAL_SIZE_INVALID');
+  if (readmes.size===2) {
+    try { checkReadmePair(readmes.get('README.md'),readmes.get('README.ko.md')); }
+    catch { throw new LiveError('LIVE_GRAPHQL_README_INVALID'); }
+  }
 }
 function makeRequest(fetcher=fetch, monotonic=()=>performance.now()) {
   // Bound the whole process, not just each call. Keep an extra revocation window

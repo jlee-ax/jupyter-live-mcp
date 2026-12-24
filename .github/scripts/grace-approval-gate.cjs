@@ -128,16 +128,22 @@ function checkChanges(comparison, pr, cmd, merge) {
     && pr.changed_files > 0 && pr.changed_files <= (merge ? 100 : 10)
     && files.length === pr.changed_files, 'CHANGED_FILES_INCOMPLETE');
   // Conservative boundary: no workflow/controller/config changes in routine gate.
+  // This validator also runs as a standalone trusted file. Do not require a
+  // companion module for the read-only path predicate.
+  const isReadmePath = path => path === 'README.md' || path === 'README.ko.md';
+  const permitted = path => typeof path === 'string' && !/[\r\n]/.test(path)
+    && (isReadmePath(path) || /^(?:src\/jupyter_live_mcp\/(?:[A-Za-z0-9_-]+\/)*[A-Za-z0-9_-]+\.py|tests\/(?:[A-Za-z0-9_-]+\/)*test_[A-Za-z0-9_-]+\.py)$/.test(path));
   const blocked = path => typeof path !== 'string' || !path || (!merge && /[\r\n]/.test(path))
     || path === '.github' || path.startsWith('.github/')
     || path === 'docs/grace-maintainer-gate.md'
-    || (!merge && !/^(?:src\/jupyter_live_mcp\/(?:[A-Za-z0-9_-]+\/)*[A-Za-z0-9_-]+\.py|tests\/(?:[A-Za-z0-9_-]+\/)*test_[A-Za-z0-9_-]+\.py)$/.test(path));
+    || (!merge && !permitted(path));
   for (const file of files) {
     requireEvidence(!blocked(file.filename)
       && (file.status !== 'renamed' || (typeof file.previous_filename === 'string'
       && !blocked(file.previous_filename)))
       && (file.previous_filename === undefined || !blocked(file.previous_filename))
-      && (merge || (['added','modified'].includes(file.status) && file.previous_filename === undefined)),
+      && (merge || (['added','modified'].includes(file.status) && file.previous_filename === undefined
+        && (!isReadmePath(file.filename) || file.status === 'modified'))),
     'PROTECTED_PATH_CHANGED');
   }
 }

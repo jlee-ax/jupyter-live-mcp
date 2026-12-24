@@ -5,6 +5,8 @@ const REPO = 'jlee-ax/jupyter-live-mcp';
 const ROOT = '/repos/' + REPO;
 const OWNER = 298689536, REPO_ID = 1412646681, ISSUE_ID = 7238728226, ISSUE = 6;
 const TTL = 15 * 60 * 1000, MAX_BLOB = 256 * 1024, MAX_TOTAL = 512 * 1024;
+const README_PATHS = Object.freeze(['README.md', 'README.ko.md']);
+const MAX_README = 64 * 1024;
 const sha = s => typeof s === 'string' && s.length === 40 && /^[a-f0-9]{40}$/.test(s);
 const digest = (algorithm, bytes) => createHash(algorithm).update(bytes).digest('hex');
 const check = (condition, code) => { if (!condition) throw new Error(code); };
@@ -77,9 +79,75 @@ function treeEntries(result, expected) {
   for (const [path, entry] of all) if (entry.type === 'tree') check(parents.has(path), 'EMPTY_TREE_INVALID');
   return files;
 }
+function isReadmePath(path) {
+  return README_PATHS.includes(path);
+}
 function permitted(path) {
   return typeof path === 'string' && !/[\r\n]/.test(path)
-    && /^(?:src\/jupyter_live_mcp\/(?:[A-Za-z0-9_-]+\/)*[A-Za-z0-9_-]+\.py|tests\/(?:[A-Za-z0-9_-]+\/)*test_[A-Za-z0-9_-]+\.py)$/.test(path);
+    && (isReadmePath(path) || /^(?:src\/jupyter_live_mcp\/(?:[A-Za-z0-9_-]+\/)*[A-Za-z0-9_-]+\.py|tests\/(?:[A-Za-z0-9_-]+\/)*test_[A-Za-z0-9_-]+\.py)$/.test(path));
+}
+// Only existing root READMEs are added to routine scope. The manifest and
+// blob SHA still bind the original bytes; normalized LF is for diagram parity.
+function readmeText(bytes) {
+  check(Buffer.isBuffer(bytes) && bytes.length > 0 && bytes.length <= MAX_README, 'README_SIZE_INVALID');
+  let text;
+  try { text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes); }
+  catch { throw new Error('README_TEXT_INVALID'); }
+  check(!/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f\u0080-\u009f\ufeff]|\r(?!\n)/.test(text), 'README_TEXT_INVALID');
+  return text.replace(/\r\n/g, '\n');
+}
+function architectureBlock(text) {
+  // Recognize a visible top-level Mermaid fence, not text inside an example
+  // code fence or HTML comment. Other fenced languages are never inspected.
+  let fence=null, comment=false;
+  const blocks=[];
+  for (const line of text.split('\n')) {
+    if (fence) {
+      const close=line.match(/^ {0,3}(`{3,}|~{3,})[ \t]*$/);
+      if (close && close[1][0]===fence.marker[0] && close[1].length>=fence.marker.length) {
+        if (fence.diagram) blocks.push(fence.lines.join('\n'));
+        fence=null;
+      } else if (fence.diagram) fence.lines.push(line);
+      continue;
+    }
+    if (comment || line.includes('<!--')) {
+      const start=line.lastIndexOf('<!--'), end=line.lastIndexOf('-->');
+      if (start!==-1 || end!==-1) comment=start>end;
+      continue;
+    }
+    const open=line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
+    if (open) fence={marker:open[1],diagram:/^```mermaid[ \t]*$/.test(line),lines:[]};
+  }
+  check(!fence && !comment && blocks.length===1 && blocks[0].length<=16384, 'README_DIAGRAM_BLOCK_INVALID');
+  const block=blocks[0];
+  // A bounded conservative flowchart subset, not a Mermaid renderer. Full
+  // visual rendering against the exact candidate is a separate local gate.
+  const lines = block.split('\n').map(line => line.trim()).filter(Boolean);
+  check(lines.length <= 240 && /^flowchart (TB|TD|BT|LR|RL)$/.test(lines.shift() || ''), 'README_DIAGRAM_SYNTAX_INVALID');
+  const ids = new Set(), nodes = new Set(), groups = [], edges = [];
+  const labelOK = label => label.length > 0 && label.length <= 300 &&
+    !/[<>\&\\`]/.test(label.replaceAll('<br/>', ''));
+  const define = (id, label, node) => {
+    check(!ids.has(id) && labelOK(label), 'README_DIAGRAM_SYNTAX_INVALID');
+    ids.add(id); if (node) nodes.add(id);
+  };
+  for (const line of lines) {
+    if (line === 'end') { check(groups.length > 0, 'README_DIAGRAM_SYNTAX_INVALID'); groups.pop(); continue; }
+    if (/^direction (TB|TD|BT|LR|RL)$/.test(line)) { check(groups.length > 0, 'README_DIAGRAM_SYNTAX_INVALID'); continue; }
+    let match = line.match(/^subgraph ([A-Za-z][A-Za-z0-9_]{0,63})\["([^"\n]+)"\]$/);
+    if (match) { define(match[1], match[2], false); groups.push(match[1]); continue; }
+    match = line.match(/^([A-Za-z][A-Za-z0-9_]{0,63})\["([^"\n]+)"\]$/);
+    if (match) { define(match[1], match[2], true); continue; }
+    match = line.match(/^([A-Za-z][A-Za-z0-9_]{0,63}) (?:-->|<-->|-\.->|---)\|"([^"\n]+)"\| ([A-Za-z][A-Za-z0-9_]{0,63})$/);
+    check(match && labelOK(match[2]), 'README_DIAGRAM_SYNTAX_INVALID');
+    edges.push([match[1], match[3]]);
+  }
+  check(groups.length === 0 && nodes.size >= 2 && edges.length > 0 &&
+    edges.every(([from,to]) => ids.has(from) && ids.has(to)), 'README_DIAGRAM_SYNTAX_INVALID');
+  return block;
+}
+function checkReadmePair(english, korean) {
+  check(architectureBlock(readmeText(english)) === architectureBlock(readmeText(korean)), 'README_DIAGRAM_PARITY_MISMATCH');
 }
 function changesFor(oldFiles, newFiles) {
   const changes = [];
@@ -88,6 +156,7 @@ function changesFor(oldFiles, newFiles) {
     const previous = oldFiles.get(path);
     if (previous?.sha === entry.sha) { check(previous.size === entry.size, 'TREE_BLOB_SIZE_MISMATCH'); continue; }
     check(permitted(path) && entry.size <= MAX_BLOB, 'CHANGE_NOT_ALLOWED');
+    if (isReadmePath(path)) check(previous && entry.size > 0 && entry.size <= MAX_README, 'README_CHANGE_NOT_ALLOWED');
     changes.push([path, previous?.sha ?? null, entry.sha, '100644']);
   }
   check(changes.length > 0 && changes.length <= 10, 'CHANGE_COUNT_INVALID');
@@ -129,10 +198,24 @@ async function readCandidateTree({ get, base, tree, manifest }) {
   }
   const changes = changesFor(oldFiles, newFiles);
   check(digest('sha256', Buffer.from(JSON.stringify(changes), 'utf8')) === cmd.manifest, 'MANIFEST_MISMATCH');
-  const additions = [];
+  const additions = [], docs = new Map();
   for (const [path, , newSha] of changes) {
     const contents = blobOK(await read('/git/blobs/' + newSha), newFiles.get(path));
     additions.push({ path, contents });
+    if (isReadmePath(path)) docs.set(path, Buffer.from(contents, 'base64'));
+  }
+  if (docs.size) {
+    // Read both immutable candidate README blobs, including the unchanged
+    // counterpart. Never rely on a mutable PR page or an untrusted test.
+    for (const path of README_PATHS) {
+      const entry = newFiles.get(path);
+      check(entry && oldFiles.has(path) && entry.size > 0 && entry.size <= MAX_README, 'README_CHANGE_NOT_ALLOWED');
+      if (!docs.has(path)) {
+        const content = blobOK(await read('/git/blobs/' + entry.sha), entry);
+        docs.set(path, Buffer.from(content, 'base64'));
+      }
+    }
+    checkReadmePair(docs.get(README_PATHS[0]), docs.get(README_PATHS[1]));
   }
   return { changes, additions };
 }
@@ -158,4 +241,4 @@ async function validateCandidate({ env, event, get, now = Date.now }) {
   await verifyCandidateContext(context);
   return { ...cmd, changes };
 }
-module.exports = { validateCandidate, verifyCandidateContext, validateCandidateTree, loadCandidateAdditions, permitted };
+module.exports = { validateCandidate, verifyCandidateContext, validateCandidateTree, loadCandidateAdditions, permitted, isReadmePath, readmeText, architectureBlock, checkReadmePair };
