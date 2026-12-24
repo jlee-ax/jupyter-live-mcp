@@ -10,6 +10,9 @@ const APP_ID = 6373254;
 const INSTALLATION_ID = 196826775;
 const BOT_ID = 373008157;
 const BOT_LOGIN = 'grace-maintainer[bot]';
+// Fixed, account-linked public no-reply identity for the owner-directed maintenance stream.
+const OWNER_COAUTHOR = 'Co-authored-by: jlee-ax <298689536+jlee-ax@users.noreply.github.com>';
+const BOT_COAUTHOR = 'Co-authored-by: grace-maintainer[bot] <373008157+grace-maintainer[bot]@users.noreply.github.com>';
 const PERMISSIONS = Object.freeze({ contents: 'write', pull_requests: 'write' });
 const SHA = /^[a-f0-9]{40}$/;
 const LIVE_BRANCH = /^grace\/candidate-[a-f0-9]{32}$/;
@@ -25,6 +28,23 @@ function requireLive(condition, code) {
 const isSha = s => typeof s === 'string' && SHA.test(s) && s.length === 40;
 const isBranch = s => typeof s==='string' && s.length===48 && LIVE_BRANCH.test(s);
 const isBot = u => u?.id === BOT_ID && u.login === BOT_LOGIN && u.type === 'Bot';
+const isHeadline = title => typeof title==='string' && title.length>0 && title.length<=100 &&
+  title===title.trim() && !/[^\p{L}\p{M}\p{N}\p{P}\p{S} ]/u.test(title) && !/[@#<>\r\n]|:\/\//.test(title);
+const exactKeys = (obj,keys) => obj && typeof obj==='object' && !Array.isArray(obj) &&
+  Object.keys(obj).sort().join(',')===keys.slice().sort().join(',');
+const normalizedMessage = msg => typeof msg==='string' ? (msg.endsWith('\n')?msg.slice(0,-1):msg) : null;
+const squashTitle = (title,pr) => title+' (#'+pr+')';
+function ownerMessageMatches(raw,display,title,squash=false) {
+  const message=normalizedMessage(raw);
+  if (message===null || message!==normalizedMessage(display)) return false;
+  const prefix=title+'\n\n';
+  if (message===prefix+OWNER_COAUTHOR) return true;
+  // GitHub may add its known, redundant bot co-author trailer during squash.
+  // Permit only that exact extra identity, once; never accept arbitrary trailers.
+  return squash && (message===prefix+OWNER_COAUTHOR+'\n'+BOT_COAUTHOR ||
+    message===prefix+BOT_COAUTHOR+'\n'+OWNER_COAUTHOR);
+}
+
 function action(event) {
   const body = event?.comment?.body;
   requireLive(typeof body === 'string', 'LIVE_COMMAND_INVALID');
@@ -61,6 +81,23 @@ async function preflight({env,event,get,now=Date.now,gates=nativeGates()}) {
   } else {
     requireLive(Number.isSafeInteger(receipt.pr) && receipt.pr > 0 &&
       isSha(receipt.head) && receipt.method === 'squash', 'LIVE_MERGE_RECEIPT_INVALID');
+    // Bind the future squash message to the exact signed candidate commit, not
+    // an editable PR title. These reads run before key retrieval and again before PUT.
+    const raw=await get(ROOT+'/git/commits/'+receipt.head);
+    const display=await get(ROOT+'/commits/'+receipt.head);
+    const pr=await get(ROOT+'/pulls/'+receipt.pr);
+    const title=normalizedMessage(raw?.message)?.split('\n',1)[0];
+    requireLive(raw?.sha===receipt.head && raw.tree?.sha===receipt.tree &&
+      raw.parents?.length===1 && raw.parents[0].sha===receipt.base &&
+      display?.sha===receipt.head && display.commit?.tree?.sha===receipt.tree &&
+      pr?.number===receipt.pr && pr.state==='open' && pr.draft===false && pr.merged===false &&
+      pr.head?.sha===receipt.head && pr.head?.repo?.id===REPO_ID &&
+      pr.base?.sha===receipt.base && pr.base?.repo?.id===REPO_ID && pr.base.ref==='main' &&
+      isHeadline(title) && pr.title===title,'LIVE_MERGE_TITLE_OR_TUPLE_INVALID');
+    require('./grace-merge-gate.cjs').checkCommitAttribution(display);
+    requireLive(ownerMessageMatches(raw.message,display.commit.message,title),
+      'LIVE_MERGE_CANDIDATE_COAUTHOR_INVALID');
+    return {mode,receipt:{...receipt,title}};
   }
   return {mode,receipt};
 }
@@ -74,14 +111,13 @@ function jwtForApp(key, now=Date.now) {
 function checkGraphqlRequest(body) {
   const input=body?.variables?.input;
   const additions=input?.fileChanges?.additions;
-  const isExact=(obj,keys)=>obj&&typeof obj==='object'&&!Array.isArray(obj)&&
-    Object.keys(obj).sort().join(',')===keys.slice().sort().join(',');
+  const isExact=exactKeys;
   requireLive(isExact(body,['query','variables'])&&body.query===CREATE_COMMIT &&
     isExact(body.variables,['input'])&&isExact(input,['branch','expectedHeadOid','clientMutationId','fileChanges','message']) &&
     isExact(input.branch,['repositoryNameWithOwner','branchName'])&&input.branch.repositoryNameWithOwner===REPO &&
     isBranch(input.branch.branchName)&&input.clientMutationId===input.branch.branchName.slice(16) &&
-    isSha(input.expectedHeadOid)&&isExact(input.message,['headline'])&&typeof input.message.headline==='string'&&
-    input.message.headline.length>0&&input.message.headline.length<=100&&!/[@#<>\r\n]|:\/\//.test(input.message.headline) &&
+    isSha(input.expectedHeadOid)&&isExact(input.message,['headline','body'])&&isHeadline(input.message.headline)&&
+    input.message.body===OWNER_COAUTHOR &&
     isExact(input.fileChanges,['additions'])&&Array.isArray(additions)&&additions.length>0&&additions.length<=10,
   'LIVE_GRAPHQL_SCOPE_INVALID');
   const {permitted}=require('./grace-candidate-gate.cjs');
@@ -124,8 +160,14 @@ function makeRequest(fetcher=fetch, monotonic=()=>performance.now()) {
     if (method==='POST' && url.pathname===ROOT+'/pulls')
       requireLive(isBranch(body?.head) && body.base==='main' && body.draft===true,
         'LIVE_PR_SCOPE_INVALID');
-    if (method==='PUT')
-      requireLive(isSha(body?.sha) && body.merge_method==='squash','LIVE_MERGE_REQUEST_INVALID');
+    if (method==='PUT') {
+      const pr=url.pathname.split('/').at(-2);
+      const suffix=' (#'+pr+')';
+      requireLive(exactKeys(body,['sha','merge_method','commit_title','commit_message']) &&
+        isSha(body.sha) && body.merge_method==='squash' && typeof body.commit_title==='string' &&
+        body.commit_title.endsWith(suffix) && isHeadline(body.commit_title.slice(0,-suffix.length)) &&
+        body.commit_message===OWNER_COAUTHOR,'LIVE_MERGE_REQUEST_INVALID');
+    }
     if (method==='POST' && new RegExp('^'+ROOT+'/issues/[1-9][0-9]*/comments$').test(url.pathname))
       requireLive(typeof body?.body==='string' &&
         /^Grace maintainer creation receipt: head=[a-f0-9]{40} base=[a-f0-9]{40} tree=[a-f0-9]{40} manifest=[a-f0-9]{64} nonce=[a-f0-9]{32}$/.test(body.body) &&
@@ -177,7 +219,7 @@ async function createPull({ctx,receipt,gates,request,token,get,now}) {
   const additions=await gates.loadCandidateAdditions({get,base:receipt.base,tree:receipt.tree,manifest:receipt.manifest});
   const bodyInput={branch:{repositoryNameWithOwner:REPO,branchName:receipt.branch},
     expectedHeadOid:receipt.base,clientMutationId:receipt.nonce,
-    fileChanges:{additions},message:{headline:receipt.title}};
+    fileChanges:{additions},message:{headline:receipt.title,body:OWNER_COAUTHOR}};
   const graphqlBody={query:CREATE_COMMIT,variables:{input:bodyInput}};
   checkGraphqlRequest(graphqlBody);
   equalReceipt(receipt,(await preflight(ctx)).receipt);
@@ -219,6 +261,9 @@ async function createPull({ctx,receipt,gates,request,token,get,now}) {
     committerId:Number.isSafeInteger(display.committer?.id)?display.committer.id:null,
     verified:display.commit?.verification?.verified===true}));
   require('./grace-merge-gate.cjs').checkCommitAttribution(display);
+  requireLive(ownerMessageMatches(git.message,display.commit?.message,receipt.title),
+    'LIVE_COMMIT_OWNER_COAUTHOR_INVALID');
+  ctx.report('LIVE_OWNER_COAUTHOR_VERIFIED');
   // Recheck exact current branch and owner before opening a draft. A failed
   // mutation can leave a nonce branch, but no unverified PR is allowed.
   await confirmContext();await confirmRef(sha);
@@ -258,13 +303,15 @@ async function submitMerge({ctx,receipt,request,token,get}) {
   const before=await get(ROOT+'/git/commits/'+receipt.head);
   requireLive(before?.sha===receipt.head && isSha(before.tree?.sha) &&
     before.parents?.length===1 && before.parents[0].sha===receipt.base,'LIVE_MERGE_TREE_INVALID');
+  requireLive(ownerMessageMatches(before.message,before.message,receipt.title),'LIVE_MERGE_CANDIDATE_COAUTHOR_INVALID');
   equalReceipt(receipt,(await preflight(ctx)).receipt);
   // Native strict current-base rules and single parent protect against a concurrent
   // main advance; the API atomically verifies head. Never update the ref directly.
   let response;
   try {
     response=await request(token,'PUT',ROOT+'/pulls/'+receipt.pr+'/merge',
-      {sha:receipt.head,merge_method:'squash'});
+      {sha:receipt.head,merge_method:'squash',commit_title:squashTitle(receipt.title,receipt.pr),
+        commit_message:OWNER_COAUTHOR});
   } catch (err) {
     // Local route/authorization/deadline validation failed before transport.
     if (err instanceof LiveError) throw err;
@@ -348,6 +395,9 @@ async function reconcileMerge({ctx,receipt,submission,get,sleep,gates}) {
       }
       try { require('./grace-merge-gate.cjs').checkCommitAttribution(display); }
       catch { throw new LiveError('LIVE_MERGE_ATTRIBUTION_CONFLICT'); }
+      requireLive(ownerMessageMatches(commit.message,display.commit?.message,
+        squashTitle(receipt.title,receipt.pr),true),'LIVE_MERGE_OWNER_COAUTHOR_CONFLICT');
+      ctx.report('LIVE_OWNER_COAUTHOR_VERIFIED');
       // Record exact verified historical merge even if a later observation
       // of current main or rules fails. This is not a completion receipt.
       if (!committedSha) ctx.report('LIVE_MERGE_COMMITTED_SHA',sha);

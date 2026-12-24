@@ -11,6 +11,10 @@ const BOT={id:C.BOT_ID,login:C.BOT_LOGIN,type:'Bot'};
 const WEB_SIGNER={id:19864447,login:'web-flow',type:'User'};
 const SHA='e'.repeat(40), MERGED='9'.repeat(40);
 const TOKEN='fixture-app-token';
+const OWNER_COAUTHOR='Co-authored-by: jlee-ax <298689536+jlee-ax@users.noreply.github.com>';
+const BOT_COAUTHOR='Co-authored-by: grace-maintainer[bot] <373008157+grace-maintainer[bot]@users.noreply.github.com>';
+const candidateMessage=title=>title+'\n\n'+OWNER_COAUTHOR;
+const squashMessage=(title,pr)=>title+' (#'+pr+')\n\n'+OWNER_COAUTHOR;
 
 function scenario(mode, overrides={}) {
   const f=mode==='create'?candidateFixture():mergeFixture();
@@ -18,6 +22,9 @@ function scenario(mode, overrides={}) {
   const now=mode==='create'?f.now:()=>f.clock;
   const base=f.env.GITHUB_SHA;
   const title='Candidate review';
+  if(mode==='merge'){
+    f.pr.title=title;f.commit.message=candidateMessage(title);f.commitAuthor.commit.message=candidateMessage(title);
+  }
   const tree=mode==='create'?'c'.repeat(40):f.commit.tree.sha;
   const head=mode==='create'?SHA:f.pr.head.sha;
   const branch=mode==='create'?'grace/candidate-'+'d'.repeat(32):f.pr.head.ref;
@@ -29,9 +36,9 @@ function scenario(mode, overrides={}) {
   const mergedEvent=()=>({id:40540797443,event:'merged',actor:BOT,commit_id:MERGED,
     url:'https://api.github.com'+C.ROOT+'/issues/events/40540797443',
     commit_url:'https://api.github.com'+C.ROOT+'/commits/'+MERGED,created_at:mergedAt});
-  const readbackCommit=()=>({sha:MERGED,tree:{sha:tree},parents:[{sha:base}]});
+  const readbackCommit=()=>({sha:MERGED,tree:{sha:tree},parents:[{sha:base}],message:squashMessage(title,f.pr.number)});
   const readbackDisplay=()=>({sha:MERGED,parents:[{sha:base}],author:BOT,committer:WEB_SIGNER,
-    commit:{tree:{sha:tree},verification:{verified:true,reason:'valid'}}});
+    commit:{tree:{sha:tree},verification:{verified:true,reason:'valid'},message:squashMessage(title,f.pr.number)}});
   const get=async path=>{
     if(mode==='merge'&&submitted){
       assert.equal(calls.at(-1)?.method,'DELETE','App token must be revoked before reconciliation');
@@ -67,16 +74,16 @@ function scenario(mode, overrides={}) {
         assert.equal(body.query,C.CREATE_COMMIT);
         assert.deepEqual(body.variables.input,{branch:{repositoryNameWithOwner:C.REPO,branchName:branch},
           expectedHeadOid:base,clientMutationId:branch.slice(16),
-          message:{headline:title},fileChanges:{additions:[{path:'tests/test_new.py',contents:Buffer.from('test\n').toString('base64')}]}});
+          message:{headline:title,body:OWNER_COAUTHOR},fileChanges:{additions:[{path:'tests/test_new.py',contents:Buffer.from('test\n').toString('base64')}]}});
         assert.equal(refSha,base);refSha=head;
         return ok(200,{data:{createCommitOnBranch:{clientMutationId:branch.slice(16),
           commit:{oid:head,signature:{isValid:true,state:'VALID',wasSignedByGitHub:true}},
           ref:{name:branch,target:{oid:head}}}}});
       }
       if(method==='GET'&&path===C.ROOT+'/git/commits/'+head)
-        return ok(200,{sha:head,tree:{sha:tree},parents:[{sha:base}]});
+        return ok(200,{sha:head,tree:{sha:tree},parents:[{sha:base}],message:candidateMessage(title)});
       if(method==='GET'&&path===C.ROOT+'/commits/'+head)
-        return ok(200,{sha:head,author:BOT,committer:WEB_SIGNER,commit:{tree:{sha:tree},verification:{verified:true,reason:'valid'}}});
+        return ok(200,{sha:head,author:BOT,committer:WEB_SIGNER,commit:{tree:{sha:tree},verification:{verified:true,reason:'valid'},message:candidateMessage(title)}});
       if(method==='POST'&&path===C.ROOT+'/git/refs'){
         assert.deepEqual(body,{ref:'refs/heads/'+branch,sha:base});
         f.routes['/git/matching-refs/heads/'+branch]=[{ref:body.ref}];
@@ -100,7 +107,7 @@ function scenario(mode, overrides={}) {
       if(method==='GET'&&path===C.ROOT+'/issues/comments/88')return ok(200,creationComment);
     } else {
       if(method==='PUT'&&path===C.ROOT+'/pulls/'+f.pr.number+'/merge'){
-        assert.deepEqual(body,{sha:head,merge_method:'squash'});
+        assert.deepEqual(body,{sha:head,merge_method:'squash',commit_title:title+' (#'+f.pr.number+')',commit_message:OWNER_COAUTHOR});
         return ok(200,{merged:true,sha:MERGED});
       }
     }
@@ -143,6 +150,94 @@ for(const [mode,name,mutate] of [
   test('E2E reject before key or token: '+mode+' '+name,async()=>{
     const s=scenario(mode);mutate(s);await assert.rejects(s.invoke());
     assert.deepEqual(s.counts(),{keyReads:0,mints:0});assert.equal(s.calls.length,0);
+  });
+}
+for(const [name,change,code] of [
+  ['missing credit',()=> 'Candidate review','LIVE_MERGE_CANDIDATE_COAUTHOR_INVALID'],
+  ['duplicate credit',m=>m+'\n'+OWNER_COAUTHOR,'LIVE_MERGE_CANDIDATE_COAUTHOR_INVALID'],
+  ['wrong identity',m=>m.replace('298689536+jlee-ax','999+jlee-ax'),'LIVE_MERGE_CANDIDATE_COAUTHOR_INVALID'],
+  ['injected extra credit',m=>m+'\nCo-authored-by: other <other@example.invalid>','LIVE_MERGE_CANDIDATE_COAUTHOR_INVALID'],
+  ['unexpected title',m=>m.replace('Candidate review','Changed title'),'LIVE_MERGE_TITLE_OR_TUPLE_INVALID'],
+]){
+  test('merge preflight refuses '+name+' before mint',async()=>{
+    const s=scenario('merge');s.f.commit.message=change(s.f.commit.message);s.f.commitAuthor.commit.message=s.f.commit.message;
+    await assert.rejects(s.invoke(),{message:code});assert.deepEqual(s.counts(),{keyReads:0,mints:0});assert.equal(s.calls.length,0);
+  });
+}
+test('merge preflight refuses raw/display message disagreement before mint',async()=>{
+  const s=scenario('merge');s.f.commitAuthor.commit.message='Candidate review';
+  await assert.rejects(s.invoke(),{message:'LIVE_MERGE_CANDIDATE_COAUTHOR_INVALID'});
+  assert.deepEqual(s.counts(),{keyReads:0,mints:0});assert.equal(s.calls.length,0);
+});
+test('merge preflight refuses an edited PR title instead of using mutable title',async()=>{
+  const s=scenario('merge');s.f.pr.title='Changed title';
+  await assert.rejects(s.invoke(),{message:'LIVE_MERGE_TITLE_OR_TUPLE_INVALID'});
+  assert.deepEqual(s.counts(),{keyReads:0,mints:0});assert.equal(s.calls.length,0);
+});
+test('changed title after mint fails before PUT and revokes',async()=>{
+  const s=scenario('merge',{onMint:f=>{f.pr.title='Changed title';}});
+  await assert.rejects(s.invoke(),{message:'LIVE_MERGE_TITLE_OR_TUPLE_INVALID'});
+  assert.equal(mutations(s).length,0);assert.equal(revoked(s),1);
+});
+for(const [name,change] of [
+  ['missing owner trailer',()=> 'Candidate review'],
+  ['wrong owner trailer',m=>m.replace('298689536+jlee-ax','999+jlee-ax')],
+  ['duplicate owner trailer',m=>m+'\n'+OWNER_COAUTHOR],
+  ['changed headline',m=>m.replace('Candidate review','Wrong title')],
+  ['unknown coauthor',m=>m+'\nCo-authored-by: other <other@example.invalid>'],
+  ['unexpected blank line',m=>m+'\n\n'],
+]){
+  test('create refuses '+name+' before PR and revokes',async()=>{
+    const s=scenario('create',{request:({method,path,head,tree,base})=>{
+      if(method==='GET'&&path.endsWith('/git/commits/'+head))return {status:200,data:{sha:head,tree:{sha:tree},parents:[{sha:base}],message:change(candidateMessage('Candidate review'))}};
+    }});
+    await assert.rejects(s.invoke(),{message:'LIVE_COMMIT_OWNER_COAUTHOR_INVALID'});
+    assert.equal(mutations(s).length,2);assert.equal(revoked(s),1);
+  });
+}
+test('create accepts a normal terminal newline difference only',async()=>{
+  const s=scenario('create',{request:({method,path,head,tree,base})=>{
+    if(method==='GET'&&path.endsWith('/git/commits/'+head))return {status:200,data:{sha:head,tree:{sha:tree},parents:[{sha:base}],message:candidateMessage('Candidate review')+'\n'}};
+  }});
+  assert.equal((await s.invoke()).result,'BOT_PR_CREATED');assert.equal(mutations(s).length,4);assert.equal(revoked(s),1);
+});
+for(const [name,change] of [
+  ['missing owner trailer',()=> 'Candidate review (#7)'],
+  ['wrong owner identity',m=>m.replace('298689536+jlee-ax','999+jlee-ax')],
+  ['duplicate owner trailer',m=>m+'\n'+OWNER_COAUTHOR],
+  ['duplicate bot trailer',m=>m+'\n'+BOT_COAUTHOR+'\n'+BOT_COAUTHOR],
+  ['unexpected extra coauthor',m=>m+'\nCo-authored-by: other <other@example.invalid>'],
+  ['unexpected title',m=>m.replace('Candidate review','Wrong title')],
+  ['unexpected PR suffix',m=>m.replace('(#7)','(#8)')],
+  ['unexpected extra blank line',m=>m+'\n\n'],
+]){
+  test('merge final readback rejects '+name+' without replay',async()=>{
+    const s=scenario('merge',{readback:({path,readbackCommit,readbackDisplay})=>{
+      if(path.endsWith('/git/commits/'+MERGED)){const c=readbackCommit();return {...c,message:change(c.message)};}
+      if(path.endsWith('/commits/'+MERGED)){const c=readbackDisplay();return {...c,commit:{...c.commit,message:change(c.commit.message)}};}
+    }});
+    await assert.rejects(s.invoke(),{message:'LIVE_MERGE_OWNER_COAUTHOR_CONFLICT'});
+    assert.equal(mutations(s).length,1);assert.equal(revoked(s),1);
+  });
+}
+test('merge final readback refuses raw/display trailer disagreement',async()=>{
+  const s=scenario('merge',{readback:({path,readbackDisplay})=>{
+    if(path.endsWith('/commits/'+MERGED)&&!path.includes('/git/')){const c=readbackDisplay();return {...c,commit:{...c.commit,message:c.commit.message+'\n'+BOT_COAUTHOR}};}
+  }});
+  await assert.rejects(s.invoke(),{message:'LIVE_MERGE_OWNER_COAUTHOR_CONFLICT'});
+  assert.equal(mutations(s).length,1);assert.equal(revoked(s),1);
+});
+for(const [name,change] of [
+  ['normal terminal newline',m=>m+'\n'],
+  ['known redundant bot trailer',m=>m+'\n'+BOT_COAUTHOR],
+  ['known bot trailer before owner',m=>m.replace(OWNER_COAUTHOR,BOT_COAUTHOR+'\n'+OWNER_COAUTHOR)],
+]){
+  test('merge final readback accepts only '+name,async()=>{
+    const s=scenario('merge',{readback:({path,readbackCommit,readbackDisplay})=>{
+      if(path.endsWith('/git/commits/'+MERGED)){const c=readbackCommit();return {...c,message:change(c.message)};}
+      if(path.endsWith('/commits/'+MERGED)){const c=readbackDisplay();return {...c,commit:{...c.commit,message:change(c.commit.message)}};}
+    }});
+    assert.equal((await s.invoke()).result,'BOT_PR_MERGED');assert.equal(mutations(s).length,1);assert.equal(revoked(s),1);
   });
 }
 test('minted token with unexpected rights is revoked and no writes happen',async()=>{
@@ -408,7 +503,7 @@ test('changed main after nonce branch creation stops before GraphQL mutation',as
   await assert.rejects(s.invoke());assert.equal(mutations(s).length,1);assert.equal(revoked(s),1);
 });
 test('transport permits only fixed GraphQL mutation, bounded exact repo nonce branch and additions',async()=>{
-  const valid={query:C.CREATE_COMMIT,variables:{input:{branch:{repositoryNameWithOwner:C.REPO,branchName:'grace/candidate-'+'d'.repeat(32)},expectedHeadOid:SHA,clientMutationId:'d'.repeat(32),message:{headline:'Fix behavior'},fileChanges:{additions:[{path:'tests/test_new.py',contents:'dGVzdAo='}]}}}};
+  const valid={query:C.CREATE_COMMIT,variables:{input:{branch:{repositoryNameWithOwner:C.REPO,branchName:'grace/candidate-'+'d'.repeat(32)},expectedHeadOid:SHA,clientMutationId:'d'.repeat(32),message:{headline:'Fix behavior',body:OWNER_COAUTHOR},fileChanges:{additions:[{path:'tests/test_new.py',contents:'dGVzdAo='}]}}}};
   let network=0;
   const request=makeRequest(async(url,opts)=>{network++;assert.equal(url,'https://api.github.com/graphql');assert.deepEqual(JSON.parse(opts.body),valid);return {status:200,ok:true,json:async()=>({data:{}})}});
   for(const edit of [
@@ -418,6 +513,11 @@ test('transport permits only fixed GraphQL mutation, bounded exact repo nonce br
     x=>x.variables.input.expectedHeadOid='short',
     x=>x.variables.input.clientMutationId='f'.repeat(32),
     x=>x.variables.input.message.body='extra',
+    x=>delete x.variables.input.message.body,
+    x=>x.variables.input.message.body=OWNER_COAUTHOR+'\n'+OWNER_COAUTHOR,
+    x=>x.variables.input.message.body='Co-authored-by: other <other@example.invalid>',
+    x=>x.variables.input.message.author='jlee-ax',
+    x=>x.variables.input.message.headline='title\n'+OWNER_COAUTHOR,
     x=>x.variables.input.fileChanges.deletions=[{path:'tests/test_new.py'}],
     x=>x.variables.input.fileChanges.additions[0].path='.github/workflows/evil.yml',
     x=>x.variables.input.fileChanges.additions[0].contents='dGVzdAo',
@@ -429,6 +529,19 @@ test('transport permits only fixed GraphQL mutation, bounded exact repo nonce br
   await assert.rejects(request(TOKEN,'POST',C.ROOT+'/git/commits',{}));
   assert.equal(network,0);
   await request(TOKEN,'POST',C.GRAPHQL,valid);assert.equal(network,1);
+});
+test('transport permits only exact SHA-bound squash title and fixed owner trailer',async()=>{
+  const valid={sha:SHA,merge_method:'squash',commit_title:'Fix behavior (#7)',commit_message:OWNER_COAUTHOR};
+  let calls=0;const request=makeRequest(async(url,opts)=>{calls++;assert.equal(url,'https://api.github.com'+C.ROOT+'/pulls/7/merge');assert.deepEqual(JSON.parse(opts.body),valid);return {status:200,ok:true,json:async()=>({merged:true,sha:MERGED})};});
+  for(const edit of [
+    x=>delete x.commit_title,x=>delete x.commit_message,x=>x.commit_message='',
+    x=>x.commit_message=OWNER_COAUTHOR+'\n'+OWNER_COAUTHOR,
+    x=>x.commit_message='Co-authored-by: other <other@example.invalid>',
+    x=>x.commit_title='Fix behavior (#8)',x=>x.commit_title='Fix behavior\n (#7)',
+    x=>x.commit_title=' (#7)',x=>x.commit_title='Fix behavior #6 (#7)',
+    x=>x.commit_title='Fix behavior\tthere (#7)',x=>x.author='jlee-ax',
+  ]){const bad=structuredClone(valid);edit(bad);await assert.rejects(request(TOKEN,'PUT',C.ROOT+'/pulls/7/merge',bad),{message:'LIVE_MERGE_REQUEST_INVALID'});}
+  assert.equal(calls,0);await request(TOKEN,'PUT',C.ROOT+'/pulls/7/merge',valid);assert.equal(calls,1);
 });
 test('JWT signature and bounded lifetime with synthetic in-memory key only',()=>{
   const {privateKey,publicKey}=crypto.generateKeyPairSync('rsa',{modulusLength:2048});
