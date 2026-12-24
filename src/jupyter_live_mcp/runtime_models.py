@@ -1,9 +1,11 @@
 # Copyright (c) 2026 jlee-ax
 """Typed Jupyter session metadata; authentication secrets are never serialized."""
 
-from typing import ClassVar
+from typing import ClassVar, Final, Literal
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
+
+REGISTRY_VERSION: Final = 2
 
 
 class SessionInfo(BaseModel):
@@ -18,6 +20,9 @@ class SessionInfo(BaseModel):
     kernel_id: str
     kernel_name: str
     state_dir: str
+    registry_version: Literal[1, 2] = 1
+    kernel_generation: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{1,128}$")
+    environment_fingerprint: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
 
 
 class KernelInfo(BaseModel):
@@ -26,6 +31,7 @@ class KernelInfo(BaseModel):
     model_config: ClassVar[ConfigDict] = ConfigDict(frozen=True)
     id: str
     name: str
+    execution_state: str | None = None
 
 
 class SessionRuntimeError(RuntimeError):

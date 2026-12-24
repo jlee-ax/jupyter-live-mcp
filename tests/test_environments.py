@@ -125,6 +125,10 @@ def test_discovers_project_environment_when_name_is_dotvenv(
     matches = [info for info in environments if Path(info.prefix).resolve() == target.resolve()]
     assert len(matches) == 1
     assert Path(matches[0].python).parent.parent == target
+    # Discovery is a bounded readiness probe; fingerprint only the selected interpreter.
+    assert matches[0].fingerprint is None
+    selected = inspect_environment(Path(matches[0].python))
+    assert selected.fingerprint is not None
 
 
 def test_reports_interpreter_failure_when_explicit_path_missing(tmp_path: Path) -> None:
@@ -191,3 +195,14 @@ def test_checks_package_bounds_when_metadata_is_available(
     # Then version bounds, not just distribution presence, determine readiness.
     assert inspected.ready is ready
     assert bool(inspected.missing_packages) is not ready
+    assert inspected.fingerprint is not None
+    # Real isolated package metadata changes alter provenance even when readiness is unchanged.
+    metadata = Path(result.stdout.strip()) / "continuity_fixture-1.0.dist-info"
+    metadata.mkdir()
+    _ = (metadata / "METADATA").write_text(
+        "Metadata-Version: 2.1\nName: continuity-fixture\nVersion: 1.0\n",
+        encoding="utf-8",
+    )
+    changed = inspect_environment(Path(info.python))
+    assert changed.ready is inspected.ready
+    assert changed.fingerprint != inspected.fingerprint

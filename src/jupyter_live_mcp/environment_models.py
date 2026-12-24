@@ -17,6 +17,7 @@ class EnvironmentInfo(BaseModel):
     name: str
     missing_packages: tuple[str, ...]
     ready: bool
+    fingerprint: str | None = None
 
 
 class InterpreterProbe(BaseModel):
@@ -27,6 +28,7 @@ class InterpreterProbe(BaseModel):
     prefix: str
     version: str
     packages: dict[str, str | None]
+    fingerprint: str | None = None
 
 
 class CondaEnvironments(BaseModel):

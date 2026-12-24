@@ -29,18 +29,38 @@ REQUIRED_PACKAGES: Final = (
 MINIMUM_PYTHON: Final = Version("3.11")
 MAX_CANDIDATES: Final = 32
 PROBE: Final = """
+import hashlib
 import importlib.metadata
 import json
+import os
+import re
 import sys
 packages = {}
-for name in sys.argv[1:]:
+for name in sys.argv[2:]:
     try:
         packages[name] = importlib.metadata.version(name)
     except importlib.metadata.PackageNotFoundError:
         packages[name] = None
+fingerprint = None
+if sys.argv[1] == "1":
+    distributions = []
+    for distribution in importlib.metadata.distributions():
+        metadata = distribution.metadata
+        distributions.append((
+            re.sub(r"[-_.]+", "-", metadata.get("Name") or "").lower(),
+            metadata.get("Version") or "",
+        ))
+    identity = json.dumps({
+        "prefix": os.path.realpath(sys.prefix),
+        "executable": os.path.realpath(sys.executable),
+        "version": ".".join(map(str, sys.version_info[:3])),
+        "platform": sys.platform,
+        "distributions": sorted(distributions),
+    }, sort_keys=True, separators=(",", ":"))
+    fingerprint = hashlib.sha256(identity.encode("utf-8")).hexdigest()
 print(json.dumps({"prefix": sys.prefix,
                   "version": ".".join(map(str, sys.version_info[:3])),
-                  "packages": packages}))
+                  "packages": packages, "fingerprint": fingerprint}))
 """
 
 
@@ -65,11 +85,21 @@ def _run(command: list[str], timeout: int) -> str:
     return result.stdout
 
 
-def inspect_environment(python: Path) -> EnvironmentInfo:
+def inspect_environment(python: Path, *, include_fingerprint: bool = True) -> EnvironmentInfo:
     """Inspect a Python path without resolving away a virtualenv's symlink."""
     invocation = python.expanduser().absolute()
     requirements = tuple(Requirement(value) for value in REQUIRED_PACKAGES)
-    raw = _run([str(invocation), "-I", "-c", PROBE, *(r.name for r in requirements)], 10)
+    raw = _run(
+        [
+            str(invocation),
+            "-I",
+            "-c",
+            PROBE,
+            "1" if include_fingerprint else "0",
+            *(r.name for r in requirements),
+        ],
+        10,
+    )
     try:
         probe = InterpreterProbe.model_validate_json(raw)
         missing: list[str] = []
@@ -90,6 +120,7 @@ def inspect_environment(python: Path) -> EnvironmentInfo:
         name=Path(probe.prefix).name,
         missing_packages=tuple(missing),
         ready=not missing,
+        fingerprint=probe.fingerprint,
     )
 
 
@@ -128,7 +159,7 @@ def discover_environments(project: Path) -> list[EnvironmentInfo]:
             continue
         seen_paths.add(path)
         try:
-            info = inspect_environment(Path(path))
+            info = inspect_environment(Path(path), include_fingerprint=False)
         except EnvironmentOperationError:
             continue  # Stale registrations must not hide other usable environments.
         if info.prefix not in seen_prefixes:
