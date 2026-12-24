@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import shlex
+import shutil
 import sys
 from datetime import timedelta
 from pathlib import Path
@@ -138,14 +139,40 @@ async def test_selected_environment_executes_notebook_cells(
 ) -> None:
     # Given a real venv whose name differs from the legacy fixed name.
     prefix = tmp_path / environment_name
+    requirements = os.environ.get("JUPYTER_LIVE_TEST_REQUIREMENTS")
+    # A nested virtualenv inherits the base interpreter's site-packages,
+    # not its parent virtualenv's. CI prepares both selected environments
+    # independently with the same locked dependencies.
+    venv_option = "--without-pip" if requirements else "--system-site-packages"
     with fail_after(120):
         _ = await run_process(
-            [sys.executable, "-m", "venv", "--system-site-packages", str(prefix)],
+            [sys.executable, "-m", "venv", venv_option, str(prefix)],
             check=True,
         )
     python = prefix / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    if requirements:
+        uv = shutil.which("uv")
+        assert uv is not None, "The locked integration fixture requires uv."
+        with fail_after(120):
+            _ = await run_process(
+                [
+                    uv,
+                    "pip",
+                    "install",
+                    "--python",
+                    str(python),
+                    "--require-hashes",
+                    "--strict",
+                    "-r",
+                    requirements,
+                ],
+                check=True,
+            )
+            _ = await run_process([uv, "pip", "check", "--python", str(python)], check=True)
     inspected = await run_sync(inspect_environment, python)
-    if not inspected.ready:
+    if requirements:
+        assert inspected.ready, inspected.missing_packages
+    elif not inspected.ready:
         _ = await run_sync(install_dependencies, python)
     async with (
         stdio_client(_parameters(tmp_path)) as (reader, writer),

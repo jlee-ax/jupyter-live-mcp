@@ -60,9 +60,8 @@ jobs:
         env:
           XDG_STATE_HOME: ${{ runner.temp }}/jupyter-live-ci-state
           PIP_NO_INDEX: "1"
-          UV_OFFLINE: "1"
         run: |
-          JUPYTER_LIVE_TEST_PYTHON="$PWD/.venv/bin/python" uv run --locked --no-sync pytest -m integration --junitxml=test-results/integration.xml
+          JUPYTER_LIVE_TEST_PYTHON="$PWD/.venv/bin/python" JUPYTER_LIVE_TEST_REQUIREMENTS="$PWD/ci/integration-requirements.txt" uv run --locked --no-sync pytest -m integration --junitxml=test-results/integration.xml
           # pytest treats skipped/xfail tests as successful. Require every
           # scheduled integration case to execute, not merely collect.
           uv run --locked --no-sync python - <<'PYTHON'
