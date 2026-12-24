@@ -28,13 +28,13 @@ def saved_sessions() -> list[SessionInfo]:
     root = user_state_path("jupyter-live-mcp")
     sessions: list[SessionInfo] = []
     for path in sorted(root.glob("session-*/session.json")):
-        if not (path.parent / "token").is_file():
-            continue
         try:
+            if not (path.parent / "token").is_file():
+                continue
             info = SessionInfo.model_validate_json(path.read_text(encoding="utf-8"))
         except (OSError, UnicodeError, ValidationError):
             # Do not log validation details: malformed metadata can contain secrets.
-            LOGGER.warning("Skipping unreadable or invalid saved session metadata: %s", path.parent)
+            LOGGER.warning("Skipping inaccessible or invalid saved session: %s", path.parent)
             continue
         sessions.append(info)
     return sessions
