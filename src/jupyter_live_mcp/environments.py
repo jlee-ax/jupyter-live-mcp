@@ -5,6 +5,7 @@ import os
 import shutil
 import subprocess
 import sys
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Final
 
@@ -28,6 +29,7 @@ REQUIRED_PACKAGES: Final = (
 )
 MINIMUM_PYTHON: Final = Version("3.11")
 MAX_CANDIDATES: Final = 32
+connection_working_dir: ContextVar[Path | None] = ContextVar("connection_working_dir", default=None)
 PROBE: Final = """
 import hashlib
 import importlib.metadata
@@ -64,8 +66,19 @@ print(json.dumps({"prefix": sys.prefix,
 """
 
 
+def _which(name: str) -> str | None:
+    """Resolve PATH relative to the calling relay, never the daemon state directory."""
+    cwd = connection_working_dir.get()
+    if cwd is None:
+        return shutil.which(name)
+    path = os.pathsep.join(str(cwd / entry) for entry in os.get_exec_path())
+    return shutil.which(name, path=path)
+
+
 def _run(command: list[str], timeout: int) -> str:
     """Run an explicit executable with bounded duration and isolated input."""
+    cwd = connection_working_dir.get()
+    env = None if cwd is None else {**os.environ, "PWD": str(cwd)}
     try:
         result = subprocess.run(  # noqa: S603 - argv, never a shell; user selects executable.
             command,
@@ -74,6 +87,8 @@ def _run(command: list[str], timeout: int) -> str:
             check=True,
             stdin=subprocess.DEVNULL,
             timeout=timeout,
+            cwd=cwd,
+            env=env,
         )
     except FileNotFoundError as exc:
         message = "Executable not found. Check the path or select a different Python."
@@ -133,28 +148,32 @@ def _environment_python(prefix: Path) -> Path:
 
 def discover_environments(project: Path) -> list[EnvironmentInfo]:
     """Inspect bounded known locations; do not walk unrelated directories."""
-    candidates = [_environment_python(project / name) for name in (".venv", "venv")]
+    cwd = connection_working_dir.get() or Path.cwd()
+    candidates = [_environment_python(cwd / project / name) for name in (".venv", "venv")]
     candidates.extend(
-        _environment_python(Path(prefix))
+        _environment_python(cwd / Path(prefix).expanduser())
         for key in ("VIRTUAL_ENV", "CONDA_PREFIX")
         if (prefix := os.environ.get(key))
     )
     candidates.append(Path(sys.executable))
-    if path_python := shutil.which("python"):
+    if path_python := _which("python"):
         candidates.append(Path(path_python))
-    if conda := shutil.which("conda"):
+    if conda := _which("conda"):
         try:
             conda_envs = CondaEnvironments.model_validate_json(
                 _run([conda, "env", "list", "--json"], 10)
             )
         except (EnvironmentOperationError, ValidationError):
             conda_envs = CondaEnvironments(envs=())
-        candidates.extend(_environment_python(Path(p)) for p in conda_envs.envs[:MAX_CANDIDATES])
+        candidates.extend(
+            _environment_python(cwd / Path(p).expanduser())
+            for p in conda_envs.envs[:MAX_CANDIDATES]
+        )
     environments: list[EnvironmentInfo] = []
     seen_paths: set[str] = set()
     seen_prefixes: set[str] = set()
     for candidate in candidates[:MAX_CANDIDATES]:
-        path = str(candidate.expanduser().absolute())
+        path = str(cwd / candidate.expanduser())
         if path in seen_paths or not candidate.is_file():
             continue
         seen_paths.add(path)
@@ -208,7 +227,7 @@ def install_dependencies(python: Path) -> EnvironmentInfo:
         raise EnvironmentOperationError(
             info.python, f"Python>=3.11 required (found {info.version})"
         )
-    uv = shutil.which("uv")
+    uv = _which("uv")
     if uv is None:
         raise EnvironmentOperationError(info.python, "uv is required to install dependencies")
     _ = _run([uv, "pip", "install", "--python", info.python, *REQUIRED_PACKAGES], 600)

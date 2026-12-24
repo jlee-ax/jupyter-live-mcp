@@ -30,10 +30,14 @@ flowchart TB
     end
 
     subgraph ToolEnv["uv-managed tool environment"]
+        Relay["Optional thin stdio relay"]
+        Daemon["Preloaded local controller daemon<br/>One independent controller per connection"]
         Controller["Jupyter Live MCP Controller<br/>Discover / Inspect / Start / Attach / Detach / Stop"]
     end
 
     CLI["Separate uv session CLI<br/>sessions / stop"]
+    Admin["Optional daemon CLI<br/>daemon-status / stop-daemon"]
+    DaemonState["Private daemon state<br/>endpoint / capability / ownership locks"]
 
     subgraph AnalysisEnv["User-selected Python environment"]
         Backend["Datalayer Jupyter MCP Backend"]
@@ -46,7 +50,14 @@ flowchart TB
 
     User <-->|"Select Python / notebook tools"| Codex
     User <-->|"Explicit sessions / stop"| CLI
-    Codex <-->|"MCP / STDIO"| Controller
+    Codex <-->|"Default: MCP / stdio"| Controller
+    Codex <-->|"Optional: MCP / stdio"| Relay
+    Relay <-->|"Authenticated loopback TCP<br/>Per-client working directory"| Daemon
+    Daemon -->|"Fresh connection lifecycle"| Controller
+    Relay <-->|"Private descriptor / capability"| DaemonState
+    Daemon <-->|"Publish endpoint / ownership"| DaemonState
+    User <-->|"Inspect / idle-only stop"| Admin
+    Admin <-->|"Authenticated admin request"| Daemon
     Codex -->|"session_info: URL + token_file path"| Browser
     Browser -->|"Host credential file access"| State
     Controller <-->|"Verified registry / controller lock"| State
@@ -60,6 +71,18 @@ flowchart TB
     Server <-->|"Kernel start / execution / results"| Kernel
     Server <-->|"Read / write notebooks"| Project
 ```
+
+## Optional persistent controller
+
+The opt-in controller daemon preloads the tool environment across MCP connections and requires POSIX-private state. It is verified through Linux tests. Direct `serve` remains the default. To choose persistent mode for a new MCP registration, use:
+
+```sh
+codex mcp add jupyterLive -- jupyter-live-mcp serve --persistent
+jupyter-live-mcp daemon-status
+jupyter-live-mcp stop-daemon
+```
+
+The relay and daemon mutually authenticate over loopback before exchanging project or MCP data, without sending the private capability itself. Reuse requires the same tool interpreter, source version and inherited tool environment (shell bookkeeping is excluded). The relay passes its own working directory to each independent connection; the daemon does not change process-wide working directory. A changed tool environment or code version requires direct `serve` or an explicit idle daemon stop before reconnecting. `stop-daemon` refuses while clients are connected; the daemon exits automatically after 15 minutes idle. Neither path stops Jupyter or its kernels. Explicit verified session attachment remains required after reconnect. The daemon preloads the controller only: the backend remains connection-scoped, and in-flight execution is not durably retained by this mode. Windows continues to use direct `serve`.
 
 ## Python environments
 

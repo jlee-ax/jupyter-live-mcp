@@ -13,6 +13,7 @@ from mcp.types import CallToolResult, TextContent, Tool, ToolAnnotations
 from pydantic import BaseModel, JsonValue
 
 from jupyter_live_mcp.environments import (
+    connection_working_dir,
     create_environment,
     discover_environments,
     inspect_environment,
@@ -74,7 +75,7 @@ def result(value: BaseModel | Sequence[BaseModel] | dict[str, JsonValue]) -> Cal
     return CallToolResult(content=[TextContent(type="text", text=data)])
 
 
-def management_tools() -> list[Tool]:
+def management_tools(working_dir: Path | None = None) -> list[Tool]:
     """Publish only selection and lifecycle actions before Jupyter starts."""
     definitions = [
         (
@@ -133,15 +134,20 @@ def management_tools() -> list[Tool]:
         ),
         ("stop_session", "Stop this session only on explicit user request.", EmptyInput, False),
     ]
-    return [
-        Tool(
-            name=name,
-            description=description,
-            inputSchema=model.model_json_schema(),
-            annotations=ToolAnnotations(readOnlyHint=readonly, openWorldHint=False),
+    tools: list[Tool] = []
+    for name, description, model, readonly in definitions:
+        schema = model.model_json_schema()
+        if name in {"discover_environments", "start_session", "attach_session"}:
+            schema["properties"]["project"]["default"] = str(working_dir or Path.cwd())
+        tools.append(
+            Tool(
+                name=name,
+                description=description,
+                inputSchema=schema,
+                annotations=ToolAnnotations(readOnlyHint=readonly, openWorldHint=False),
+            )
         )
-        for name, description, model, readonly in definitions
-    ]
+    return tools
 
 
 class Controller:
@@ -152,10 +158,11 @@ class Controller:
         self.backend: BackendConnection = backend
         self.runtime: SessionManager = runtime
         self._lock: anyio.Lock = anyio.Lock()
+        self._working_dir: Path = connection_working_dir.get() or Path.cwd()
 
     def tools(self) -> list[Tool]:
         """Expose notebook operations only when a backend is connected."""
-        return management_tools() + [
+        return management_tools(self._working_dir) + [
             tool for tool in self.backend.tools if tool.name in NOTEBOOK_TOOLS
         ]
 
@@ -164,7 +171,15 @@ class Controller:
         async with self._lock:
             return await self._dispatch(name, args)
 
+    def _path(self, value: str, *, expand_user: bool = False) -> Path:
+        path = Path(value)
+        if expand_user:
+            path = path.expanduser()
+        return self._working_dir / path
+
     async def _dispatch(self, name: str, args: dict[str, JsonValue]) -> CallToolResult:
+        if name in {"discover_environments", "start_session", "attach_session"}:
+            args = {"project": str(self._working_dir), **args}
         if name in {
             "discover_environments",
             "inspect_environment",
@@ -206,7 +221,7 @@ class Controller:
                 request = ProjectInput.model_validate(args)
                 environments = await run_sync(
                     discover_environments,
-                    Path(request.project),
+                    self._path(request.project),
                 )
                 return result(list(environments))
             case "inspect_environment":
@@ -214,7 +229,7 @@ class Controller:
                 return result(
                     await run_sync(
                         inspect_environment,
-                        Path(request.python_path),
+                        self._path(request.python_path, expand_user=True),
                     )
                 )
             case "create_environment":
@@ -222,8 +237,8 @@ class Controller:
                 return result(
                     await run_sync(
                         create_environment,
-                        Path(request.base_python),
-                        Path(request.target_path),
+                        self._path(request.base_python, expand_user=True),
+                        self._path(request.target_path, expand_user=True),
                     )
                 )
             case "install_dependencies":
@@ -234,7 +249,7 @@ class Controller:
                 return result(
                     await run_sync(
                         install_dependencies,
-                        Path(request.python_path),
+                        self._path(request.python_path, expand_user=True),
                     )
                 )
             case _:
@@ -242,9 +257,11 @@ class Controller:
                 raise RuntimeError(message)
 
     async def _start(self, request: StartInput) -> CallToolResult:
-        environment = await run_sync(inspect_environment, Path(request.python_path))
+        environment = await run_sync(
+            inspect_environment, self._path(request.python_path, expand_user=True)
+        )
         already_owned = self.runtime.info is not None
-        info = await self.runtime.start(Path(request.project), environment)
+        info = await self.runtime.start(self._path(request.project), environment)
         if already_owned:
             if environment.fingerprint != info.environment_fingerprint:
                 message = "Selected Python environment provenance changed."
@@ -275,9 +292,13 @@ class Controller:
         return result(info)
 
     async def _attach(self, request: AttachInput) -> CallToolResult:
-        environment = await run_sync(inspect_environment, Path(request.python_path))
+        environment = await run_sync(
+            inspect_environment, self._path(request.python_path, expand_user=True)
+        )
         info = await self.runtime.attach(
-            Path(request.state_dir), Path(request.project), environment
+            self._path(request.state_dir, expand_user=True),
+            self._path(request.project),
+            environment,
         )
         success = False
         try:
