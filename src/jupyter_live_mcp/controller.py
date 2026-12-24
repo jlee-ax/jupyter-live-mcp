@@ -34,6 +34,7 @@ from jupyter_live_mcp.tool_models import (
     TrackedListInput,
     TrackedOperationInput,
     TrackedReceiptInput,
+    TrackedSavedInput,
     TrackedSubmitInput,
 )
 from jupyter_live_mcp.tracked_execution import TrackedExecutions
@@ -184,6 +185,17 @@ def management_tools(working_dir: Path | None = None) -> list[Tool]:
             TrackedOperationInput,
             False,
         ),
+        (
+            "reconcile_saved_execution",
+            (
+                "Observe one persisted queue UID in an explicitly selected saved session, "
+                "while idle or, in a supported managed runtime, even while busy, "
+                "with a temporary exclusive lease. No notebook backend, "
+                "new execution, restart or input reply. Terminal result may be consumed."
+            ),
+            TrackedSavedInput,
+            False,
+        ),
     ]
     tools: list[Tool] = []
     for name, description, model, readonly in definitions:
@@ -262,6 +274,7 @@ class Controller:
                         "read_execution_receipt",
                         "list_execution_receipts",
                         "reconcile_execution",
+                        "reconcile_saved_execution",
                         "recover_receipt_storage",
                     }
                     else self._notebook
@@ -278,6 +291,16 @@ class Controller:
                 case "reconcile_execution":
                     operation = TrackedOperationInput.model_validate(args)
                     return result(await self._tracked.reconcile(operation.operation_id))
+                case "reconcile_saved_execution":
+                    saved = TrackedSavedInput.model_validate(args)
+                    return result(
+                        await self._tracked.reconcile_saved(
+                            saved.operation_id,
+                            self._path(saved.state_dir, expand_user=True),
+                            self._path(saved.project),
+                            self._path(saved.python_path, expand_user=True),
+                        )
+                    )
                 case "recover_receipt_storage":
                     recovery = TrackedListInput.model_validate(args)
                     state = self.runtime.receipt_state(

@@ -8,9 +8,10 @@ import os
 import secrets
 import subprocess
 import tempfile
+from contextlib import asynccontextmanager
 from http import HTTPStatus
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 import anyio
 import httpx2
@@ -18,8 +19,14 @@ from anyio.abc import SocketAttribute
 from anyio.to_thread import run_sync
 from platformdirs import user_state_path
 
+from jupyter_live_mcp.environments import inspect_environment
 from jupyter_live_mcp.http_client import create_client
-from jupyter_live_mcp.kernel_identity import kernel_generation
+from jupyter_live_mcp.kernel_identity import (
+    RECEIPT_CONTROL_ARGS,
+    RECEIPT_CONTROL_PROFILE,
+    kernel_generation,
+    receipt_control_supported,
+)
 from jupyter_live_mcp.runtime_models import (
     REGISTRY_VERSION,
     KernelInfo,
@@ -35,6 +42,8 @@ from jupyter_live_mcp.session_registry import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import AsyncGenerator
+
     from jupyter_live_mcp.environment_models import EnvironmentInfo
 
 
@@ -51,6 +60,7 @@ class SessionManager:
         self._lock: anyio.Lock = anyio.Lock()
         self._lease: SessionLease | None = None
         self._attached: bool = False
+        self._receipt_control_profile: Literal["local-pinned-v1"] | None = None
 
     @property
     def info(self) -> SessionInfo | None:
@@ -86,6 +96,11 @@ class SessionManager:
             success = False
             try:
                 self._lease = SessionLease.acquire(self._state)
+                self._receipt_control_profile = (
+                    RECEIPT_CONTROL_PROFILE
+                    if await run_sync(receipt_control_supported, environment.python)
+                    else None
+                )
                 self._prepare(project, environment)
                 for _attempt in range(3):
                     async with await anyio.create_tcp_listener(
@@ -121,6 +136,7 @@ class SessionManager:
                     kernel_name=kernel.name,
                     state_dir=str(self._state),
                     registry_version=REGISTRY_VERSION,
+                    receipt_control_profile=self._receipt_control_profile,
                 )
                 write_session(self._state, self._info)
                 success = True
@@ -199,30 +215,7 @@ class SessionManager:
             lease = SessionLease.acquire(state)
             keep = False
             try:
-                info, token = await run_sync(load_saved_session, state)
-                if (
-                    info.registry_version != REGISTRY_VERSION
-                    or info.kernel_generation is None
-                    or info.environment_fingerprint is None
-                ):
-                    message = (
-                        "Legacy or incomplete session; its original generation was not verified."
-                    )
-                    raise SessionRuntimeError(message)
-                matching = await run_sync(
-                    lambda: (
-                        str(project.resolve(strict=True)) == info.project
-                        and Path(environment.prefix).resolve() == Path(info.prefix).resolve()
-                    )
-                )
-                if (
-                    not environment.ready
-                    or not matching
-                    or environment.python != info.python
-                    or environment.fingerprint != info.environment_fingerprint
-                ):
-                    message = "Saved project or Python environment provenance does not match."
-                    raise SessionRuntimeError(message)
+                info, token = await self._selected_saved(state, project, environment)
                 if await kernel_generation(info, token) != info.kernel_generation:
                     message = "Saved kernel generation changed; its previous memory is unavailable."
                     raise SessionRuntimeError(message)
@@ -236,6 +229,72 @@ class SessionManager:
             finally:
                 if not keep:
                     lease.close()
+
+    async def _selected_saved(
+        self, state: Path, project: Path, environment: EnvironmentInfo
+    ) -> tuple[SessionInfo, str]:
+        """Validate exact saved selection while its cooperative lease is owned."""
+        info, token = await run_sync(load_saved_session, state)
+        if (
+            info.registry_version != REGISTRY_VERSION
+            or info.kernel_generation is None
+            or info.environment_fingerprint is None
+        ):
+            message = "Legacy or incomplete session; its original generation was not verified."
+            raise SessionRuntimeError(message)
+        matching = await run_sync(
+            lambda: (
+                str(project.resolve(strict=True)) == info.project
+                and Path(environment.prefix).resolve() == Path(info.prefix).resolve()
+            )
+        )
+        if (
+            not environment.ready
+            or not matching
+            or environment.python != info.python
+            or environment.fingerprint != info.environment_fingerprint
+        ):
+            message = "Saved project or Python environment provenance does not match."
+            raise SessionRuntimeError(message)
+        return info, token
+
+    @asynccontextmanager
+    async def receipt_context(
+        self, state_dir: Path, project: Path, python: Path
+    ) -> AsyncGenerator[tuple[SessionInfo, str]]:
+        """Lease one saved session without adopting it, starting a backend or changing selection."""
+        async with self._lock:
+            if self._info is not None:
+                message = "Detach the current session before standalone receipt observation."
+                raise SessionRuntimeError(message)
+            state = managed_state(self._root, state_dir)
+            lease = SessionLease.acquire(state)
+            try:
+                # Before invoking an interpreter, bind the explicit selection to the
+                # exact saved runtime. Do not run a mismatched caller-supplied path.
+                saved, credential = await run_sync(load_saved_session, state)
+                selected = await run_sync(
+                    lambda: (
+                        str(project.resolve(strict=True)) == saved.project
+                        and str(python.expanduser().absolute()) == saved.python
+                    )
+                )
+                if (
+                    not selected
+                    or saved.registry_version != REGISTRY_VERSION
+                    or saved.kernel_generation is None
+                    or saved.environment_fingerprint is None
+                ):
+                    message = "Saved project or Python environment provenance does not match."
+                    raise SessionRuntimeError(message)
+                environment = await run_sync(inspect_environment, Path(saved.python))
+                current, token = await self._selected_saved(state, project, environment)
+                if (current, token) != (saved, credential):
+                    message = "Saved session metadata changed during receipt selection."
+                    raise SessionRuntimeError(message)
+                yield current, token
+            finally:
+                lease.close()
 
     async def detach(self) -> None:
         """Release controller ownership without deleting credentials or stopping Jupyter."""
@@ -251,6 +310,7 @@ class SessionManager:
         self._state = None
         self._process = None
         self._attached = False
+        self._receipt_control_profile = None
 
     def _prepare(self, project: Path, environment: EnvironmentInfo) -> None:
         state = self._state
@@ -329,6 +389,7 @@ class SessionManager:
                 "--collaborative",
                 f"--config={state / 'config' / 'jupyter_config.py'}",
                 f"--ServerApp.port={port}",
+                *(RECEIPT_CONTROL_ARGS if self._receipt_control_profile else ()),
             ],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,

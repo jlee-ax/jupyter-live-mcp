@@ -8,6 +8,7 @@ import os
 import re
 import subprocess
 import uuid
+from functools import partial
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Final, cast
 from urllib.parse import urlsplit
@@ -22,6 +23,80 @@ from jupyter_live_mcp.runtime_models import KernelInfo, SessionRuntimeError
 
 if TYPE_CHECKING:
     from jupyter_live_mcp.runtime_models import SessionInfo
+
+# Busy control probes publish status frames. Only the tested local stack,
+# launched with the pinned manager and untracked policy, is admitted. The
+# list is the Jupyter Server 2.21.3 MappingKernelManager default; preserve
+# its other defaults while explicitly preventing kernel_info status from
+# overwriting the server's busy state.
+RECEIPT_CONTROL_PROFILE: Final = "local-pinned-v1"
+_RECEIPT_CONTROL_VERSIONS: Final = {
+    "ipykernel": "7.4.0",
+    "jupyter-server": "2.21.3",
+    "jupyter-client": "8.10.0",
+    "jupyter-server-nbmodel": "0.2.10",
+}
+_RECEIPT_UNTRACKED: Final = (
+    "comm_info_request",
+    "comm_info_reply",
+    "kernel_info_request",
+    "kernel_info_reply",
+    "shutdown_request",
+    "shutdown_reply",
+    "interrupt_request",
+    "interrupt_reply",
+    "debug_request",
+    "debug_reply",
+    "stream",
+    "display_data",
+    "update_display_data",
+    "execute_input",
+    "execute_result",
+    "error",
+    "status",
+    "clear_output",
+    "debug_event",
+    "input_request",
+    "input_reply",
+)
+RECEIPT_CONTROL_ARGS: Final = (
+    "--ServerApp.kernel_manager_class=jupyter_server.services.kernels.kernelmanager.AsyncMappingKernelManager",
+    *(f"--MappingKernelManager.untracked_message_types={name}" for name in _RECEIPT_UNTRACKED),
+)
+
+_RECEIPT_CONTROL_VERSION_PROBE: Final = """
+from importlib.metadata import version
+import json, sys
+print(json.dumps({p:version(p) for p in sys.argv[1:]}))
+"""
+
+
+def receipt_control_supported(python: str) -> bool:
+    """Check the selected installed stack, without installation or executing notebook code."""
+    cwd = connection_working_dir.get()
+    env = None if cwd is None else {**os.environ, "PWD": str(cwd)}
+    try:
+        # diff-guard-ok: verified selected interpreter, fixed read-only package metadata probe.
+        result = subprocess.run(  # noqa: S603 - fixed argv, no shell.
+            [
+                python,
+                "-I",
+                "-c",
+                _RECEIPT_CONTROL_VERSION_PROBE,
+                *_RECEIPT_CONTROL_VERSIONS,
+            ],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=10,
+            cwd=cwd,
+            env=env,
+        )
+        return cast("object", json.loads(result.stdout)) == _RECEIPT_CONTROL_VERSIONS
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return False
+
 
 # This selected-interpreter probe uses Jupyter's existing private kernel
 # connection file, not a new server WebSocket frontend. A fresh WS frontend
@@ -144,7 +219,10 @@ def read_connection(config):
     if (any(type(port) is not int or not 1024 <= port <= 65535 for port in ports)
             or len(set(ports)) != 5):
         raise ValueError("invalid native ports")
-    return value["shell_port"], key.encode("ascii")
+    channel = config.get("channel", "shell")
+    if channel not in ("shell", "control"):
+        raise ValueError("invalid native observation channel")
+    return value[channel + "_port"], key.encode("ascii")
 
 def reply_generation(message, request):
     parent, header = message.get("parent_header", {}), message.get("header", {})
@@ -228,16 +306,19 @@ def _validate_credential(token: str) -> None:
         raise SessionRuntimeError(message)
 
 
-def native_generation_probe(info: SessionInfo, token: str) -> str:
-    """Observe a signed native shell reply without connecting a browser frontend."""
+def native_generation_probe(info: SessionInfo, token: str, *, control: bool = False) -> str:
+    """Observe a signed native reply without connecting a browser frontend."""
     _validate_endpoint(info)
     _validate_credential(token)
     cwd = connection_working_dir.get()
     env = None if cwd is None else {**os.environ, "PWD": str(cwd)}
+    request = {"state_dir": info.state_dir, "kernel_id": info.kernel_id}
+    if control:
+        request["channel"] = "control"
     try:
         process = subprocess.run(  # noqa: S603 - explicitly selected Python, no shell.
             [info.python, "-I", "-c", _PROBE],
-            input=json.dumps({"state_dir": info.state_dir, "kernel_id": info.kernel_id}),
+            input=json.dumps(request),
             capture_output=True,
             text=True,
             check=True,
@@ -254,12 +335,8 @@ def native_generation_probe(info: SessionInfo, token: str) -> str:
     raise SessionRuntimeError(message)
 
 
-async def kernel_generation(info: SessionInfo, token: str, *, starting: bool = False) -> str:
-    """Verify the exact authenticated kernel model and a fresh native reply.
-
-    Busy existing kernels are not interrupted or probed behind ongoing execution.
-    A newly launched kernel may still be transitioning to idle.
-    """
+async def _kernel_model(info: SessionInfo, token: str) -> KernelInfo:
+    """Read the exact authenticated, unchanged kernel model."""
     _validate_endpoint(info)
     _validate_credential(token)
     try:
@@ -279,7 +356,40 @@ async def kernel_generation(info: SessionInfo, token: str, *, starting: bool = F
     if kernel.id != info.kernel_id or kernel.name != info.kernel_name:
         message = "Saved Jupyter kernel identity does not match the current runtime."
         raise SessionRuntimeError(message)
+    return kernel
+
+
+async def kernel_generation(info: SessionInfo, token: str, *, starting: bool = False) -> str:
+    """Verify the exact authenticated kernel model and a fresh native shell reply.
+
+    Busy existing kernels are not interrupted or probed behind ongoing execution.
+    A newly launched kernel may still be transitioning to idle.
+    """
+    kernel = await _kernel_model(info, token)
     if not starting and kernel.execution_state != "idle":
         message = "Kernel is busy or not ready; wait before verifying its generation."
         raise SessionRuntimeError(message)
     return await run_sync(native_generation_probe, info, token, abandon_on_cancel=True)
+
+
+async def receipt_generation(info: SessionInfo, token: str) -> str:
+    """Use the native control channel only for explicit receipt observation.
+
+    This does not authorize a busy notebook attachment or a new execution.
+    Do not abandon the bounded probe on cancellation: the transient lease
+    must remain owned until its private socket has closed.
+    """
+    kernel = await _kernel_model(info, token)
+    if kernel.execution_state not in {"idle", "busy"}:
+        message = "Kernel is not ready for receipt observation."
+        raise SessionRuntimeError(message)
+    if info.receipt_control_profile == RECEIPT_CONTROL_PROFILE:
+        if not await run_sync(receipt_control_supported, info.python):
+            message = "The saved busy receipt observation stack no longer matches."
+            raise SessionRuntimeError(message)
+        return await run_sync(partial(native_generation_probe, info, token, control=True))
+    if kernel.execution_state != "idle":
+        message = "Busy receipt observation requires a supported managed runtime; wait for idle."
+        raise SessionRuntimeError(message)
+    # Older or incompatible sessions retain safe standalone *idle* observation.
+    return await run_sync(native_generation_probe, info, token)
