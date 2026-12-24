@@ -23,72 +23,181 @@ from jupyter_live_mcp.runtime_models import KernelInfo, SessionRuntimeError
 if TYPE_CHECKING:
     from jupyter_live_mcp.runtime_models import SessionInfo
 
-# Run with the explicitly selected interpreter, which already has Tornado through
-# Jupyter Server. The authentication token crosses stdin, never argv or logs.
-# Only a correlated shell kernel_info_reply may supply the process-generation ID.
+# This selected-interpreter probe uses Jupyter's existing private kernel
+# connection file, not a new server WebSocket frontend. A fresh WS frontend
+# can discard the offline output buffer of another JupyterLab client.
+# The worker returns only the generation from a signed, correlated
+# kernel_info_reply. The server token and native HMAC key never cross argv,
+# worker stdout or the controller's error message.
 _PROBE: Final = """
-import asyncio
-import datetime
 import json
+import os
 import re
+import stat
 import sys
+import time
 import uuid
-from urllib.parse import quote
-from tornado.httpclient import HTTPRequest
-from tornado.websocket import websocket_connect
+from pathlib import Path
 
-async def probe(config):
-    client_id = uuid.uuid4().hex
-    request_id = uuid.uuid4().hex
-    uri = config["url"].replace("http://", "ws://", 1).rstrip("/")
-    uri += "/api/kernels/" + quote(config["kernel_id"], safe="")
-    uri += "/channels?session_id=" + client_id
-    request = HTTPRequest(
-        uri,
-        headers={"Authorization": "token " + config["token"]},
-        follow_redirects=False,
-        connect_timeout=5,
-        request_timeout=8,
+LIMIT = 16384
+
+def private(info, directory):
+    kind = stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode)
+    reparse = getattr(info, "st_file_attributes", 0) & getattr(
+        stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0
     )
-    socket = await websocket_connect(request)
+    if not kind or reparse:
+        raise ValueError("invalid native connection path")
+    if os.name == "posix" and (
+        info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) & 0o077
+    ):
+        raise ValueError("nonprivate native connection path")
+
+def read_fd(fd, current):
+    before = os.fstat(fd)
+    private(before, False)
+    if not 0 < before.st_size <= LIMIT:
+        raise ValueError("invalid native connection size")
+    with os.fdopen(os.dup(fd), "rb") as stream:
+        data = stream.read(LIMIT + 1)
+    after, path = os.fstat(fd), current()
+    private(path, False)
+    fields = ("st_dev", "st_ino", "st_size", "st_mtime_ns", "st_ctime_ns")
+    if len(data) != before.st_size or any(
+        getattr(before, field) != getattr(after, field)
+        or getattr(after, field) != getattr(path, field)
+        for field in fields
+    ):
+        raise ValueError("native connection changed while reading")
+    return data
+
+def unique_object(items):
+    obj = {}
+    for key, value in items:
+        if key in obj:
+            raise ValueError("duplicate native connection field")
+        obj[key] = value
+    return obj
+
+def read_connection(config):
+    kernel = config["kernel_id"]
+    if str(uuid.UUID(kernel)) != kernel:
+        raise ValueError("invalid kernel id")
+    state = Path(config["state_dir"])
+    runtime = state / "runtime"
+    if not state.is_absolute() or state.resolve(strict=True) != state:
+        raise ValueError("noncanonical state")
+    name = "kernel-" + kernel + ".json"
+    if os.name == "posix":
+        # Directory descriptors and no-follow prevent final-component and
+        # runtime-directory symlink redirection. The state directory itself
+        # was admitted by the controller's private session registry.
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        state_fd = os.open(state, flags)
+        try:
+            private(os.fstat(state_fd), True)
+            runtime_fd = os.open("runtime", flags, dir_fd=state_fd)
+            try:
+                private(os.fstat(runtime_fd), True)
+                fd = os.open(
+                    name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                    dir_fd=runtime_fd,
+                )
+                try:
+                    data = read_fd(fd, lambda: os.stat(
+                        name, dir_fd=runtime_fd, follow_symlinks=False
+                    ))
+                finally:
+                    os.close(fd)
+            finally:
+                os.close(runtime_fd)
+        finally:
+            os.close(state_fd)
+    else:
+        # Windows does not implement POSIX chmod or directory fd traversal.
+        # Jupyter writes its connection file with its own user-restricted
+        # DACL. Do not follow reparse points, and confirm the opened file
+        # identity before and after reading. This does not inspect the DACL.
+        for path in (state, runtime):
+            private(path.lstat(), True)
+            if path.resolve(strict=True) != path:
+                raise ValueError("noncanonical runtime")
+        path = runtime / name
+        private(path.lstat(), False)
+        if path.resolve(strict=True) != path:
+            raise ValueError("noncanonical native connection")
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_BINARY", 0))
+        try:
+            data = read_fd(fd, path.lstat)
+        finally:
+            os.close(fd)
+    value = json.loads(data, object_pairs_hook=unique_object)
+    if (value.get("transport") != "tcp" or value.get("ip") != "127.0.0.1"
+            or value.get("signature_scheme") != "hmac-sha256"):
+        raise ValueError("untrusted native transport")
+    key = value.get("key")
+    if not isinstance(key, str) or not re.fullmatch(r"[!-~]{1,1024}", key):
+        raise ValueError("invalid native signing key")
+    ports = [value.get(field) for field in (
+        "shell_port", "iopub_port", "stdin_port", "control_port", "hb_port"
+    )]
+    if (any(type(port) is not int or not 1024 <= port <= 65535 for port in ports)
+            or len(set(ports)) != 5):
+        raise ValueError("invalid native ports")
+    return value["shell_port"], key.encode("ascii")
+
+def reply_generation(message, request):
+    parent, header = message.get("parent_header", {}), message.get("header", {})
+    if (parent.get("msg_id") != request["header"]["msg_id"]
+            or parent.get("session") != request["header"]["session"]):
+        return None
+    if (header.get("msg_type") != "kernel_info_reply"
+            or message.get("content", {}).get("status", "ok") != "ok"):
+        raise ValueError("invalid native generation reply")
+    generation = header.get("session")
+    if not isinstance(generation, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", generation):
+        raise ValueError("invalid native generation")
+    return generation
+
+def probe(config):
+    # These packages are part of the selected Jupyter analysis environment,
+    # not new dependencies of the tool environment.
+    from jupyter_client.session import Session
+    import zmq
+
+    port, key = read_connection(config)
+    session = Session(key=key, signature_scheme="hmac-sha256")
+    context = zmq.Context()
+    sock = context.socket(zmq.DEALER)
     try:
-        await socket.write_message(json.dumps({
-            "header": {
-                "msg_id": request_id, "msg_type": "kernel_info_request",
-                "session": client_id, "username": "jupyter-live",
-                "date": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-                "version": "5.3",
-            },
-            "parent_header": {}, "metadata": {}, "content": {},
-            "channel": "shell", "buffers": [],
-        }))
-        while True:
-            raw = await socket.read_message()
-            if raw is None:
-                raise RuntimeError("closed")
-            if not isinstance(raw, str):
+        sock.setsockopt(zmq.IDENTITY, session.bsession)
+        sock.setsockopt(zmq.LINGER, 0)
+        sock.setsockopt(zmq.IMMEDIATE, 1)
+        sock.setsockopt(zmq.SNDTIMEO, 4000)
+        sock.setsockopt(zmq.RCVHWM, 16)
+        sock.setsockopt(zmq.SNDHWM, 4)
+        sock.setsockopt(zmq.MAXMSGSIZE, 1024 * 1024)
+        sock.connect("tcp://127.0.0.1:" + str(port))
+        request = session.msg("kernel_info_request")
+        session.send(sock, request)
+        end = time.monotonic() + 8
+        while time.monotonic() < end:
+            if not sock.poll(max(1, int((end - time.monotonic()) * 1000)), zmq.POLLIN):
+                break
+            # Session.recv verifies HMAC and rejects invalid/repeated signatures.
+            _, message = session.recv(sock)
+            if message is None:
                 continue
-            message = json.loads(raw)
-            parent, header = message.get("parent_header", {}), message.get("header", {})
-            if (message.get("channel") == "shell"
-                and header.get("msg_type") == "kernel_info_reply"
-                and parent.get("msg_id") == request_id
-                and parent.get("session") == client_id
-                and message.get("content", {}).get("status", "ok") == "ok"):
-                generation = header.get("session")
-                if isinstance(generation, str) and re.fullmatch(
-                    r"[A-Za-z0-9_-]{1,128}", generation
-                ):
-                    return generation
-                raise RuntimeError("invalid generation")
+            generation = reply_generation(message, request)
+            if generation is not None:
+                return generation
+        raise TimeoutError("native generation unavailable")
     finally:
-        socket.close()
+        sock.close(linger=0)
+        context.term()
 
-async def main():
-    generation = await asyncio.wait_for(probe(json.load(sys.stdin)), timeout=12)
-    print(json.dumps(generation))
-
-asyncio.run(main())
+if __name__ == "__main__":
+    print(json.dumps(probe(json.load(sys.stdin))))
 """
 
 
@@ -120,7 +229,7 @@ def _validate_credential(token: str) -> None:
 
 
 def native_generation_probe(info: SessionInfo, token: str) -> str:
-    """Probe the selected Python runtime through a bounded authenticated channel."""
+    """Observe a signed native shell reply without connecting a browser frontend."""
     _validate_endpoint(info)
     _validate_credential(token)
     cwd = connection_working_dir.get()
@@ -128,7 +237,7 @@ def native_generation_probe(info: SessionInfo, token: str) -> str:
     try:
         process = subprocess.run(  # noqa: S603 - explicitly selected Python, no shell.
             [info.python, "-I", "-c", _PROBE],
-            input=json.dumps({"url": info.url, "kernel_id": info.kernel_id, "token": token}),
+            input=json.dumps({"state_dir": info.state_dir, "kernel_id": info.kernel_id}),
             capture_output=True,
             text=True,
             check=True,

@@ -21,6 +21,53 @@ if TYPE_CHECKING:
     from jupyter_live_mcp.runtime_models import SessionInfo
 
 
+def _backend_environment(info: SessionInfo, token: str) -> dict[str, str]:
+    """Isolate the selected local runtime from inherited backend routing options."""
+    # Datalayer treats a nonempty inherited RUNTIME_ID or DOCUMENT_ID as
+    # permission for eager startup/enrollment even with START_NEW_RUNTIME=false.
+    # Its missing-ID client may try to create another kernel. Do not inherit
+    # provider, remote sandbox, proxy or automatic-reconnect controls. This is
+    # only the child backend environment, not the user's global/kernel env.
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if not key.upper().startswith(
+            ("PYTHON", "JUPYTER_", "CONDA_", "VIRTUAL_ENV", "RUNTIME_", "DOCUMENT_", "SANDBOX_")
+        )
+        and key.upper()
+        not in {
+            "PROVIDER",
+            "RECONNECT_INTERVAL",
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "NO_PROXY",
+        }
+    }
+    env.update(
+        {
+            "PATH": os.pathsep.join([str(Path(info.python).parent), env.get("PATH", "")]),
+            "JUPYTER_URL": info.url,
+            "JUPYTER_TOKEN": token,
+            "RUNTIME_URL": info.url,
+            "RUNTIME_TOKEN": token,
+            "DOCUMENT_URL": info.url,
+            "DOCUMENT_TOKEN": token,
+            "START_NEW_RUNTIME": "false",
+            "JUPYTERLAB": "true",
+            "OPEN_NOTEBOOK_IN_UI": "false",
+            "ALLOW_IMG_OUTPUT": "true",
+            "PROVIDER": "jupyter",
+            "SANDBOX_VARIANT": "jupyter",
+            "RECONNECT_INTERVAL": "0",
+            # requests-based upstream clients otherwise honor inherited
+            # transport proxies, potentially forwarding the local bearer token.
+            "NO_PROXY": "127.0.0.1,localhost",
+        }
+    )
+    return env
+
+
 class BackendConnection:
     """Mutable connection state; its transport remains owned by the lifespan task."""
 
@@ -38,26 +85,7 @@ class BackendConnection:
             return
         self._stop = anyio.Event()
         self._closed = anyio.Event()
-        env = {
-            key: value
-            for key, value in os.environ.items()
-            if not key.startswith(("PYTHON", "JUPYTER_", "CONDA_", "VIRTUAL_ENV"))
-        }
-        env.update(
-            {
-                "PATH": os.pathsep.join([str(Path(info.python).parent), env.get("PATH", "")]),
-                "JUPYTER_URL": info.url,
-                "JUPYTER_TOKEN": token,
-                "RUNTIME_URL": info.url,
-                "RUNTIME_TOKEN": token,
-                "DOCUMENT_URL": info.url,
-                "DOCUMENT_TOKEN": token,
-                "START_NEW_RUNTIME": "false",
-                "JUPYTERLAB": "true",
-                "OPEN_NOTEBOOK_IN_UI": "false",
-                "ALLOW_IMG_OUTPUT": "true",
-            }
-        )
+        env = _backend_environment(info, token)
         params = StdioServerParameters(
             command=info.python,
             args=["-I", "-m", "jupyter_mcp_server", "start", "--transport", "stdio"],

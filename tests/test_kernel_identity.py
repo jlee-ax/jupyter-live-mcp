@@ -3,8 +3,10 @@
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
+import sys
 import uuid
 from pathlib import Path
 
@@ -15,7 +17,11 @@ from pydantic import ValidationError
 
 from jupyter_live_mcp.environments import inspect_environment
 from jupyter_live_mcp.http_client import create_client
-from jupyter_live_mcp.kernel_identity import kernel_generation, native_generation_probe
+from jupyter_live_mcp.kernel_identity import (
+    _PROBE,  # pyright: ignore[reportPrivateUsage]
+    kernel_generation,
+    native_generation_probe,
+)
 from jupyter_live_mcp.runtime import SessionManager
 from jupyter_live_mcp.runtime_models import SessionInfo, SessionRuntimeError
 
@@ -91,7 +97,11 @@ def test_native_probe_never_includes_token_in_argv_or_error(
 
     def failed(command: list[str], **options: object) -> subprocess.CompletedProcess[str]:
         assert all(marker not in item for item in command)
-        assert marker in str(options["input"])
+        assert marker not in str(options["input"])
+        assert json.loads(str(options["input"])) == {
+            "state_dir": record.state_dir,
+            "kernel_id": record.kernel_id,
+        }
         raise subprocess.CalledProcessError(1, command, stderr=marker)
 
     monkeypatch.setattr(subprocess, "run", failed)
@@ -100,10 +110,171 @@ def test_native_probe_never_includes_token_in_argv_or_error(
     assert marker not in str(error.value)
 
 
+_VALIDATE_WORKER = """
+import json, sys
+scope = {"__name__": "fixture"}
+exec(sys.argv[1], scope)
+try:
+    port, key = scope["read_connection"](json.load(sys.stdin))
+except (OSError, ValueError, KeyError, TypeError):
+    print("REJECTED")
+else:
+    assert port == 50101 and key == b"fixture-signing-key"
+    print("VALIDATED")
+"""
+
+_REPLY_WORKER = """
+import sys
+scope = {"__name__": "fixture"}
+exec(sys.argv[1], scope)
+request = {"header": {"msg_id": "request", "session": "frontend"}}
+reply = {"header": {"msg_type": "kernel_info_reply", "session": "actual-generation"},
+         "parent_header": dict(request["header"]), "content": {"status": "ok"}}
+observe = scope["reply_generation"]
+assert observe(reply, request) == "actual-generation"
+assert observe({**reply, "parent_header": {"msg_id":"foreign","session":"frontend"}},
+               request) is None
+assert observe({**reply, "parent_header": {"msg_id":"request","session":"foreign"}},
+               request) is None
+for wrong in (
+    {**reply, "header": {"msg_type":"execute_reply","session":"actual-generation"}},
+    {**reply, "content":{"status":"error"}},
+    {**reply, "header":{"msg_type":"kernel_info_reply","session":"invalid/path"}},
+):
+    try:
+        observe(wrong, request)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("invalid correlation accepted")
+print("CORRELATION_VALIDATED")
+"""
+
+
+def alter_fixture_paths(
+    root: Path, runtime: Path, path: Path, kernel_id: str, damage: str
+) -> tuple[Path, str]:
+    if damage == "file_mode":
+        path.chmod(0o644)
+    elif damage == "state_mode":
+        root.chmod(0o755)
+    elif damage == "runtime_mode":
+        runtime.chmod(0o755)
+    elif damage == "file_symlink":
+        target = path.with_name("other.json")
+        _ = path.rename(target)
+        path.symlink_to(target)
+    elif damage == "runtime_symlink":
+        target = runtime.with_name("other")
+        _ = runtime.rename(target)
+        runtime.symlink_to(target, target_is_directory=True)
+    elif damage == "state_symlink":
+        target = root.with_name("alias")
+        target.symlink_to(root, target_is_directory=True)
+        root = target
+    elif damage == "fifo":
+        path.unlink()
+        os.mkfifo(path, mode=0o600)
+    elif damage == "wrong_kernel":
+        kernel_id = "../other"
+    return root, kernel_id
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX file modes and no-follow regression")
+@pytest.mark.parametrize(
+    "damage",
+    [
+        "valid",
+        "remote_ip",
+        "ipc",
+        "wrong_scheme",
+        "empty_key",
+        "bad_key",
+        "repeated_port",
+        "bool_port",
+        "privileged_port",
+        "file_mode",
+        "state_mode",
+        "runtime_mode",
+        "file_symlink",
+        "runtime_symlink",
+        "state_symlink",
+        "fifo",
+        "wrong_kernel",
+        "duplicate",
+        "oversized",
+        "malformed",
+    ],
+)
+def test_native_connection_file_is_exact_private_loopback_path(tmp_path: Path, damage: str) -> None:
+    root = tmp_path / "state"
+    root.mkdir(mode=0o700)
+    runtime = root / "runtime"
+    runtime.mkdir(mode=0o700)
+    kernel_id = str(uuid.uuid4())
+    path = runtime / f"kernel-{kernel_id}.json"
+    values: dict[str, str | int | bool] = {
+        "ip": "127.0.0.1",
+        "transport": "tcp",
+        "signature_scheme": "hmac-sha256",
+        "key": "fixture-signing-key",
+        "shell_port": 50101,
+        "iopub_port": 50102,
+        "stdin_port": 50103,
+        "control_port": 50104,
+        "hb_port": 50105,
+    }
+    replacement: dict[str, dict[str, str | int | bool]] = {
+        "remote_ip": {"ip": "192.0.2.1"},
+        "ipc": {"transport": "ipc"},
+        "wrong_scheme": {"signature_scheme": "hmac-md5"},
+        "empty_key": {"key": ""},
+        "bad_key": {"key": "bad\nkey"},
+        "repeated_port": {"hb_port": 50101},
+        "bool_port": {"hb_port": True},
+        "privileged_port": {"shell_port": 22},
+    }
+    values.update(replacement.get(damage, {}))
+    content = json.dumps(values)
+    if damage == "duplicate":
+        content = content[:-1] + ', "ip": "127.0.0.1"}'
+    elif damage == "oversized":
+        content = " " * 17000
+    elif damage == "malformed":
+        content = "{"
+    _ = path.write_text(content, encoding="utf-8")
+    path.chmod(0o600)
+    root, kernel_id = alter_fixture_paths(root, runtime, path, kernel_id, damage)
+
+    proc = subprocess.run(  # noqa: S603 - fixed source, invented test configuration.
+        [sys.executable, "-I", "-c", _VALIDATE_WORKER, _PROBE],
+        input=json.dumps({"state_dir": str(root), "kernel_id": kernel_id}),
+        capture_output=True,
+        text=True,
+        timeout=5,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout.strip() == ("VALIDATED" if damage == "valid" else "REJECTED")
+    assert "fixture-signing-key" not in proc.stdout + proc.stderr
+
+
+def test_native_reply_rejects_foreign_uncorrelated_or_invalid_generation() -> None:
+    proc = subprocess.run(  # noqa: S603 - fixed synthetic reply fixture.
+        [sys.executable, "-I", "-c", _REPLY_WORKER, _PROBE],
+        capture_output=True,
+        text=True,
+        timeout=5,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout.strip() == "CORRELATION_VALIDATED"
+
+
 @pytest.mark.anyio
 @pytest.mark.integration
 async def test_real_native_generation_observes_same_id_kernel_restart(tmp_path: Path) -> None:
-    """Real Jupyter server and native WebSocket identity, before exposing attachment."""
+    """Real Jupyter server and signed direct native identity, including restart."""
     python = os.environ.get("JUPYTER_LIVE_TEST_PYTHON")
     if python is None:
         pytest.skip("Set JUPYTER_LIVE_TEST_PYTHON to run real Jupyter kernel verification.")
@@ -124,7 +295,7 @@ async def test_real_native_generation_observes_same_id_kernel_restart(tmp_path: 
             _ = restarted.raise_for_status()
         new = await kernel_generation(record, manager.token, starting=True)
         assert new != first
-        # A rejected credential never opens the native WebSocket probe.
+        # A rejected HTTP credential never opens the native socket or key file.
         with pytest.raises(SessionRuntimeError, match="authentication"):
             _ = await kernel_generation(record, "z" * 43, starting=True)
     finally:

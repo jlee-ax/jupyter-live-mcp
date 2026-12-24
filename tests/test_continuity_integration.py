@@ -192,7 +192,7 @@ def wrap_async(owner, name, label):
     setattr(owner, name, wrapped)
 
 wrap_sync(controller, "inspect_environment", "inspect_environment")
-wrap_sync(kernel_identity, "native_generation_probe", "native_ws_probe")
+wrap_sync(kernel_identity, "native_generation_probe", "native_generation_probe")
 wrap_async(runtime, "kernel_generation", "kernel_generation")
 wrap_async(runtime.SessionManager, "attach", "registry_attach")
 wrap_async(backend.BackendConnection, "start", "backend_start")
@@ -514,7 +514,7 @@ def profile_components(snapshot: ProfileSnapshot, times: dict[str, float]) -> di
     env = span_cost(snapshot, "attach_session", "inspect_environment", 1)
     registry = span_cost(snapshot, "attach_session", "registry_attach", 1)
     gen = span_cost(snapshot, "attach_session", "kernel_generation", 2)
-    probe = span_cost(snapshot, "attach_session", "native_ws_probe", 2)
+    probe = span_cost(snapshot, "attach_session", "native_generation_probe", 2)
     backend_start = span_cost(snapshot, "attach_session", "backend_start", 1)
     attach_generations = [
         span.wall_ms
@@ -525,7 +525,7 @@ def profile_components(snapshot: ProfileSnapshot, times: dict[str, float]) -> di
     assert gen >= probe
     lease_registry = registry - attach_generations[0]
     read_gen = span_cost(snapshot, "execute_code", "kernel_generation", 1)
-    read_probe = span_cost(snapshot, "execute_code", "native_ws_probe", 1)
+    read_probe = span_cost(snapshot, "execute_code", "native_generation_probe", 1)
     backend_read = span_cost(snapshot, "execute_code", "backend_call", 1)
     backend_stop = span_cost(snapshot, "detach_session", "backend_stop", 1)
     assert read_gen >= read_probe
@@ -533,10 +533,10 @@ def profile_components(snapshot: ProfileSnapshot, times: dict[str, float]) -> di
         "attach_inspect": env,
         "attach_registry_excluding_generation": lease_registry,
         "attach_rest_and_scheduling": gen - probe,
-        "attach_native_ws_probes": probe,
+        "attach_native_generation_probes": probe,
         "attach_backend_start": backend_start,
         "read_rest_and_scheduling": read_gen - read_probe,
-        "read_native_ws_probe": read_probe,
+        "read_native_generation_probe": read_probe,
         "read_backend_call": backend_read,
         "detach_backend_stop": backend_stop,
     }

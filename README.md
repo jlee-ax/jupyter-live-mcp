@@ -41,11 +41,12 @@ flowchart TB
 
     subgraph AnalysisEnv["User-selected Python environment"]
         Backend["Datalayer Jupyter MCP Backend"]
+        Probe["Read-only native generation probe<br/>Selected interpreter"]
         Server["JupyterLab / Jupyter Server<br/>127.0.0.1"]
         Kernel["Python Kernel"]
     end
 
-    State["Persistent private local state<br/>session.json (nonsecret), token,<br/>config / kernelspec / controller lock"]
+    State["Persistent private local state<br/>session.json (nonsecret), token,<br/>config / kernelspec / kernel connection file / controller lock"]
     Project["Selected project filesystem<br/>.ipynb files"]
 
     User <-->|"Select Python / notebook tools"| Codex
@@ -61,11 +62,15 @@ flowchart TB
     Codex -->|"session_info: URL + token_file path"| Browser
     Browser -->|"Host credential file access"| State
     Controller <-->|"Verified registry / controller lock"| State
-    Controller <-->|"Process launch / stop<br/>Authenticated REST: readiness, kernels, notebooks<br/>WebSocket: native kernel generation"| Server
+    Controller <-->|"Process launch / stop<br/>Authenticated REST: readiness, kernels, notebooks"| Server
     Controller <-->|"MCP / STDIO"| Backend
+    Controller -->|"Bounded local subprocess"| Probe
+    State -->|"Private kernel connection metadata"| Probe
+    Probe <-->|"Signed loopback ZeroMQ: kernel_info"| Kernel
     Backend <-->|"Token-authenticated<br/>HTTP / WebSocket"| Server
     Browser <-->|"Authenticated HTTP / WebSocket"| Server
     State -->|"Config / token / kernelspec"| Server
+    Server -->|"Writes kernel connection file"| State
     CLI -->|"sessions: metadata + marker<br/>stop: validate / clear token"| State
     CLI <-->|"Authenticated HTTP:<br/>POST shutdown / GET status"| Server
     Server <-->|"Kernel start / execution / results"| Kernel
@@ -104,7 +109,7 @@ Dependencies are checked in the selected environment. Environment creation and p
 
 Jupyter, its kernels, and private saved session state remain after the MCP connection closes. Reconnection is explicit: call `list_preserved_sessions`, then `attach_session` with the selected state directory, project and Python interpreter. Attachment verifies the saved project, interpreter and package-version fingerprint, authenticated kernel ID and native kernel-process generation. It does not start a replacement on failure, interrupt a busy kernel, or restore a dead or restarted kernel's memory. Older records without a verified generation cannot be attached.
 
-Use `use_notebook` to select an existing notebook after attachment. Generation is checked before notebook mutations and execution; independent JupyterLab clients are not fenced, so their concurrent actions can still change the state. The package fingerprint is not a complete reproducibility snapshot.
+Use `use_notebook` to select an existing notebook after attachment. Generation is checked before notebook mutations and execution; independent JupyterLab clients are not fenced, so their concurrent actions can still change the state. The package fingerprint is not a complete reproducibility snapshot. Generation verification uses the selected interpreter and the managed private kernel connection file for a signed loopback ZeroMQ request. It does not open another Jupyter Server WebSocket frontend or consume the existing browser's offline message buffer. If the private connection identity cannot be verified, the operation fails rather than falling back to a new frontend. The backend child is kept on the selected local Jupyter route instead of inheriting external runtime or document IDs or proxy routes. These checks are not a lock against an external client restarting the kernel between verification and execution.
 
 Use `detach_session` to release the controller without stopping Jupyter. Use `stop_session` to explicitly stop the selected runtime before changing environments. The standalone CLI lists readable saved metadata whose token marker exists (not proven health) and stops a selected detached session with authenticated loopback shutdown and status polling; its token is removed only after shutdown is confirmed.
 

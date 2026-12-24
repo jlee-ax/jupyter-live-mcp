@@ -9,19 +9,25 @@ import subprocess
 import sys
 import time
 import traceback
+from datetime import timedelta
 from pathlib import Path
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Final, cast
 
 import anyio
 import pytest
 from anyio.to_thread import run_sync
+from mcp import ClientSession, StdioServerParameters
+from mcp.client.stdio import stdio_client
+from mcp.types import TextContent
 
 from jupyter_live_mcp.environments import inspect_environment
 from jupyter_live_mcp.kernel_identity import _PROBE  # pyright: ignore[reportPrivateUsage]
 from jupyter_live_mcp.runtime import SessionManager
+from jupyter_live_mcp.runtime_models import SessionInfo
+from jupyter_live_mcp.saved_sessions import stop_saved_session
 
 if TYPE_CHECKING:
-    from jupyter_live_mcp.runtime_models import SessionInfo
+    from mcp.types import CallToolResult
 
 # Only the explicitly selected analysis interpreter has the locked Jupyter
 # dependencies. The quality job executes the stdlib-only self-test.
@@ -220,6 +226,18 @@ class ZMQ:
                 assert actual == self.c["generation"], "kernel generation changed"
                 return actual
         raise TimeoutError("kernel_info")
+
+    def control_probe(self):
+        request = self.client.session.msg("kernel_info_request")
+        self.client.control_channel.send(request)
+        end = time.monotonic() + 3
+        while time.monotonic() < end:
+            msg = self.client.get_control_msg(timeout=max(0.01, end - time.monotonic()))
+            if matched(msg, request["header"]["msg_id"], self.frontend, self.c["generation"]):
+                assert msg["header"]["msg_type"] == "kernel_info_reply"
+                assert msg["content"].get("status", "ok") == "ok"
+                return self.c["generation"]
+        raise TimeoutError("busy control generation")
 
     def execute(self, code):
         request = self.client.execute(code, silent=False, store_history=True, allow_stdin=False)
@@ -477,17 +495,20 @@ async def offline_control(c, http, zmq, root, mode):
         a.close()
         await http.wait_model(connections=1 if b else 0)
         await release_and_wait(http, root, label)
+        probe_ms = None
         if mode == "current-product-probe":
+            started = time.perf_counter_ns()
             result = await asyncio.to_thread(
                 subprocess.run,
                 [sys.executable, "-I", "-c", c["product_probe"]],
-                input=canonical({"url": c["url"], "kernel_id": c["kernel"], "token": c["token"]}),
+                input=canonical({"state_dir": c["state"], "kernel_id": c["kernel"]}),
                 capture_output=True,
                 text=True,
                 timeout=15,
                 check=True,
             )
             assert json.loads(result.stdout) == c["generation"]
+            probe_ms = elapsed(started)
             await http.wait_model(connections=0, idle=True)
         elif mode == "direct-zmq-probe":
             assert zmq.probe() == c["generation"]
@@ -497,8 +518,8 @@ async def offline_control(c, http, zmq, root, mode):
         late = {"text": "", "shell": False, "idle": False}
         await a.observe(request, late, timeout=3)
         preserved = late["text"] == f"late:{label}\n" and late["shell"] and late["idle"]
-        if mode in ("same-session-control", "direct-zmq-probe"):
-            assert preserved, "same-session baseline or direct probe lost output"
+        if mode in ("same-session-control", "current-product-probe", "direct-zmq-probe"):
+            assert preserved, "generation observer discarded browser buffered output"
         assert effect_count(root, label) == 1
         return {
             "mode": mode,
@@ -507,12 +528,100 @@ async def offline_control(c, http, zmq, root, mode):
             "idle": late["idle"],
             "preserved": preserved,
             "effects": 1,
+            "product_probe_ms": probe_ms,
         }
     finally:
         a.close()
         if b:
             b.close()
         # Ensure held fixture cannot leak work if a test raises.
+        (root / (label + ".release")).touch()
+        await http.wait_model(connections=0, idle=True)
+
+
+async def offline_attach_worker(c):
+    validate_endpoint(c)
+    root = Path(c["fixture"])
+    label = "full-attach-browser"
+    http = HTTP(c)
+    a = WS(c)
+    request = uuid.uuid4().hex
+    try:
+        await a.open()
+        await a.probe()
+        await http.wait_model(connections=1, idle=True)
+        await a.send(effect_code(root, label, held=True), request)
+        early = {"text": "", "shell": False, "idle": False}
+        assert await a.observe(request, early, until=f"early:{label}\n")
+        assert early["text"] == f"early:{label}\n" and not early["idle"]
+        a.close()
+        await http.wait_model(connections=0)
+        await release_and_wait(http, root, label)
+        # This is the exact original browser frontend, offline with a
+        # buffered terminal execution. The parent now performs actual MCP
+        # attach/detach, not only the native probe.
+        (root / "offline-ready").touch()
+        await wait_file(root / "reconnect-browser", timeout=45)
+        await http.wait_model(connections=0, idle=True)
+        await a.open()
+        late = {"text": "", "shell": False, "idle": False}
+        assert await a.observe(request, late, timeout=5)
+        assert late == {"text": f"late:{label}\n", "shell": True, "idle": True}
+        assert effect_count(root, label) == 1
+        return {
+            "same_frontend_recovered": True,
+            "late_output": True,
+            "shell": True,
+            "idle": True,
+            "effects": 1,
+        }
+    finally:
+        a.close()
+        (root / (label + ".release")).touch()
+        http.close()
+
+
+async def busy_control_observation(c, http, z, root):
+    # Research only. Product still intentionally refuses busy attach.
+    label = "busy-control-observation"
+    a = WS(c)
+    request = uuid.uuid4().hex
+    try:
+        await a.open()
+        await a.probe()
+        await http.wait_model(connections=1, idle=True)
+        await a.send(effect_code(root, label, held=True), request)
+        record = {"text": "", "shell": False, "idle": False}
+        assert await a.observe(request, record, until=f"early:{label}\n")
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            before = await http.model()
+            if before["execution_state"] == "busy":
+                break
+            await asyncio.sleep(0.02)
+        assert before["execution_state"] == "busy" and before["connections"] == 1
+        started = time.perf_counter_ns()
+        assert z.control_probe() == c["generation"]
+        proof_ms = elapsed(started)
+        after = await http.model()
+        assert after["execution_state"] == "busy" and after["connections"] == 1
+        assert not (root / (label + ".done")).exists()
+        (root / (label + ".release")).touch()
+        assert await a.observe(request, record)
+        assert record["shell"] and record["idle"] and record["text"] == expected(label)
+        assert effect_count(root, label) == 1
+        return {
+            "same_generation": True,
+            "actual_control_probe_ms": proof_ms,
+            "before_server_state": "busy",
+            "after_server_state": "busy",
+            "before_connections": 1,
+            "after_connections": 1,
+            "browser_correlated_output_preserved": True,
+            "effects": 1,
+        }
+    finally:
+        a.close()
         (root / (label + ".release")).touch()
         await http.wait_model(connections=0, idle=True)
 
@@ -1028,6 +1137,7 @@ async def suite(c):
                 "second-frontend",
             )
         ]
+        result["busy_control_observation"] = await busy_control_observation(c, http, z, root)
         result["benchmark"] = await benchmark(c, http, z, root, c["cohort"])
         # Distribute real child SIGKILL cases across the three fixture kernels.
         matrix = (
@@ -1042,12 +1152,47 @@ async def suite(c):
         if c["cohort"] == 0:
             result["concurrent_claim"] = await concurrent_claim(c, http, root)
         if c["cohort"] == 2:
-            # Actual same REST ID with new native process generation. The old
-            # identity must fail closed before any workload is submitted.
+            # Deliberately restart the disposable fixture in the exact gap
+            # between a successful old-generation probe and a simulated
+            # stale dispatch. This counterfactual bypasses the product's normal
+            # validation solely to expose the TOCTOU limit; it must not accept
+            # a result from the replacement or retry the harmless marker code.
+            import queue
+            import zmq as zmq_module
+
+            before_metadata = validate_connection(c)
+            assert z.probe() == c["generation"]
             restarted = await http.request(http.base + "/restart", "POST", {})
             assert restarted.code == 200
             await http.wait_model(idle=True)
-            z.close()
+            after_metadata = validate_connection(c)
+            same_connection = before_metadata == after_metadata
+            label = "deliberate-replacement-race"
+            try:
+                _ = z.execute(effect_code(root, label))
+            except AssertionError as e:
+                assert str(e) == "matched wrong generation"
+                observation = "wrong-generation-reply-rejected"
+            except (queue.Empty, TimeoutError, zmq_module.ZMQError):
+                observation = "no-valid-reply-observed"
+            else:
+                raise AssertionError("stale generation accepted replacement execution")
+            finally:
+                z.close()
+            await http.wait_model(idle=True)
+            effects = effect_count(root, label)
+            assert effects in (0, 1)
+            if effects:
+                await wait_file(root / (label + ".done"))
+            result["deliberate_generation_race"] = {
+                "exact_rest_id_preserved": True,
+                "connection_metadata_unchanged": same_connection,
+                "stale_route_receipt_rejected": True,
+                "controlled_fixture_effects": effects,
+                "observation": observation,
+                "automatic_replays": 0,
+                "counterfactual_not_product_dispatch": True,
+            }
             try:
                 wrong = ZMQ(c)
             except AssertionError as e:
@@ -1163,6 +1308,14 @@ if __name__ == "__main__":
     try:
         if sys.argv[1:] == ["--selftest"]:
             selftest()
+        elif sys.argv[1:] == ["--offline-attach-worker"]:
+            print(
+                canonical(
+                    asyncio.run(
+                        asyncio.wait_for(offline_attach_worker(json.load(sys.stdin)), timeout=65)
+                    )
+                )
+            )
         elif sys.argv[1:] == ["--fault-worker"]:
             asyncio.run(asyncio.wait_for(fault_worker(json.load(sys.stdin)), timeout=50))
         else:
@@ -1292,4 +1445,195 @@ def test_real_native_local_queue_routes_and_interruption(
             raw = str(exc)
             if raw.startswith("ROUTE_FIXTURE_FAILURE:"):
                 reason = raw.splitlines()[0]
+        pytest.fail(reason + " at " + ",".join(frames), pytrace=False)
+
+
+def tool_text(response: CallToolResult) -> str:
+    return "\n".join(item.text for item in response.content if isinstance(item, TextContent))
+
+
+async def start_detached_fixture(
+    params: StdioServerParameters, project: Path, selected: str
+) -> SessionInfo:
+    async with (
+        stdio_client(params) as (reader, writer),
+        ClientSession(reader, writer, read_timeout_seconds=timedelta(seconds=90)) as session,
+    ):
+        _ = await session.initialize()
+        result = await session.call_tool(
+            "start_session", {"project": str(project), "python_path": selected}
+        )
+        assert not result.isError, "actual fixture start was refused"
+        try:
+            info = SessionInfo.model_validate_json(tool_text(result))
+            detached = await session.call_tool("detach_session", {})
+            assert not detached.isError
+        except BaseException:
+            with anyio.CancelScope(shield=True):
+                _ = await session.call_tool("stop_session", {})
+            raise
+        return info
+
+
+async def actual_attach_detach(params: StdioServerParameters, info: SessionInfo) -> None:
+    async with (
+        stdio_client(params) as (reader, writer),
+        ClientSession(reader, writer, read_timeout_seconds=timedelta(seconds=90)) as session,
+    ):
+        _ = await session.initialize()
+        attached = await session.call_tool(
+            "attach_session",
+            {"state_dir": info.state_dir, "project": info.project, "python_path": info.python},
+        )
+        assert not attached.isError, "verified attach was refused"
+        assert SessionInfo.model_validate_json(tool_text(attached)) == info
+        detached = await session.call_tool("detach_session", {})
+        assert not detached.isError
+
+
+def launch_offline_browser(
+    worker: Path, info: SessionInfo, token: str, fixture: Path
+) -> subprocess.Popen[str]:
+    assert info.kernel_generation is not None
+    assert info.environment_fingerprint is not None
+    config = {
+        "url": info.url,
+        "kernel": info.kernel_id,
+        "generation": info.kernel_generation,
+        "environment": info.environment_fingerprint,
+        "token": token,
+        "state": info.state_dir,
+        "fixture": str(fixture),
+    }
+    process = subprocess.Popen(  # noqa: S603 - selected interpreter, fixed fixture.
+        [info.python, "-I", str(worker), "--offline-attach-worker"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    assert process.stdin is not None
+    try:
+        _ = process.stdin.write(json.dumps(config))
+        process.stdin.close()
+    except BaseException:
+        process.kill()
+        _ = process.wait(timeout=5)
+        raise
+    return process
+
+
+async def observe_full_attach(
+    params: StdioServerParameters,
+    info: SessionInfo,
+    worker: Path,
+    fixture: Path,
+    *,
+    inherited_runtime: bool,
+) -> float:
+    process: subprocess.Popen[str] | None = None
+    try:
+        token = await anyio.Path(info.token_file).read_text(encoding="utf-8")
+        process = await run_sync(launch_offline_browser, worker, info, token, fixture)
+        with anyio.fail_after(30):
+            while not (fixture / "offline-ready").is_file():
+                assert process.poll() is None, "browser fixture failed before offline marker"
+                await anyio.sleep(0.02)
+        started = time.perf_counter_ns()
+        assert params.env is not None
+        actual = (
+            params.model_copy(update={"env": {**params.env, "RUNTIME_ID": info.kernel_id}})
+            if inherited_runtime
+            else params
+        )
+        await actual_attach_detach(actual, info)
+        attach_ms = (time.perf_counter_ns() - started) / 1e6
+        (fixture / "reconnect-browser").touch()
+        finished = await run_sync(lambda: process.wait(timeout=30))
+        assert process.stdout is not None
+        assert process.stderr is not None
+        diagnostics = cast("str", process.stderr.read())
+        assert finished == 0, diagnostics
+        result = cast("object", json.loads(cast("str", process.stdout.read())))
+        assert result == {
+            "same_frontend_recovered": True,
+            "late_output": True,
+            "shell": True,
+            "idle": True,
+            "effects": 1,
+        }
+        # The worker's observation is verified before the elapsed value is used.
+        return attach_ms
+    finally:
+        (fixture / "reconnect-browser").touch()
+        if process is not None:
+            if process.poll() is None:
+                process.kill()
+                _ = await run_sync(lambda: process.wait(timeout=5))
+            if process.stdout is not None:
+                process.stdout.close()
+            if process.stderr is not None:
+                process.stderr.close()
+        await stop_saved_session(Path(info.state_dir))
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(os.name != "posix", reason="POSIX private local fixture")
+@pytest.mark.parametrize("inherited_runtime", [False, True])
+def test_real_full_controller_attach_preserves_offline_browser(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    *,
+    inherited_runtime: bool,
+) -> None:
+    """Real full start/attach/detach, same offline frontend's output is retained."""
+    python = os.environ.get("JUPYTER_LIVE_TEST_PYTHON")
+    if python is None:
+        pytest.skip("Select the locked Jupyter analysis environment.")
+    project = tmp_path / "project"
+    project.mkdir()
+    fixture = tmp_path / "browser"
+    fixture.mkdir(mode=0o700)
+    worker = tmp_path / "worker.py"
+    _ = worker.write_text(_WORKER, encoding="utf-8")
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    env = {**os.environ, "PYTHONPATH": str(Path(__file__).parents[1] / "src")}
+    # Always begin with a clean selected runtime. The second attach case
+    # deliberately presents an inherited identity matching this fixture;
+    # a local-only backend must not use it to eagerly open a new frontend.
+    _ = env.pop("RUNTIME_ID", None)
+    _ = env.pop("DOCUMENT_ID", None)
+    params = StdioServerParameters(
+        command=sys.executable,
+        args=["-m", "jupyter_live_mcp", "serve"],
+        cwd=str(project),
+        env=env,
+    )
+
+    async def scenario() -> None:
+        selected = await run_sync(inspect_environment, Path(python))
+        assert selected.ready
+        info = await start_detached_fixture(params, project, selected.python)
+        attach_ms = await observe_full_attach(
+            params, info, worker, fixture, inherited_runtime=inherited_runtime
+        )
+        prefix = f"JUPYTER_FULL_ATTACH_BROWSER inherited_runtime={inherited_runtime}"
+        with capsys.disabled():
+            print(  # noqa: T201 - bounded proof only.
+                prefix, f"attach_detach_ms={attach_ms:.3f}", "recovered=1 effects=1"
+            )
+
+    try:
+        anyio.run(scenario)
+    except Exception as exc:  # noqa: BLE001 - actual test failure, no captured credentials.
+        frames = [
+            f"{frame.name}:{frame.lineno}"
+            for frame in traceback.extract_tb(exc.__traceback__)
+            if Path(frame.filename).name == "test_native_routes.py"
+        ]
+        reason = type(exc).__name__
+        if isinstance(exc, AssertionError) and str(exc).startswith("ROUTE_FIXTURE_FAILURE:"):
+            reason = str(exc).splitlines()[0]
         pytest.fail(reason + " at " + ",".join(frames), pytrace=False)
