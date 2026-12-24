@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import shlex
 import sys
 from datetime import timedelta
 from pathlib import Path
@@ -14,6 +15,7 @@ from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 from mcp.types import TextContent
 
+from jupyter_live_mcp.environment_models import EnvironmentInfo
 from jupyter_live_mcp.environments import inspect_environment, install_dependencies
 
 if TYPE_CHECKING:
@@ -72,6 +74,59 @@ async def test_inspect_reports_stale_python_path_and_keeps_session_usable(tmp_pa
         assert "Executable not found. Check the path or select a different Python." in _text(failed)
         valid = await session.call_tool("inspect_environment", {"python_path": sys.executable})
         assert not valid.isError, _text(valid)
+
+
+@pytest.mark.anyio
+@pytest.mark.skipif(os.name != "posix", reason="Uses a POSIX executable wrapper")
+async def test_create_environment_failure_reports_target_and_allows_new_target(
+    tmp_path: Path,
+) -> None:
+    selected = tmp_path / "failing-python"
+    target = tmp_path / "requested-environment"
+    retry = tmp_path / "new-environment"
+    # The wrapper uses the real Python for inspection, but simulates a failing
+    # venv command that has already written data.
+    _ = selected.write_text(
+        "\n".join(
+            [
+                "#!/bin/sh",
+                'if [ "$2" = "-m" ] && [ "$3" = "venv" ]; then',
+                '  printf partial > "$4/partial.txt"',
+                "  exit 17",
+                "fi",
+                f'exec {shlex.quote(sys.executable)} "$@"',
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    selected.chmod(0o700)
+    async with (
+        stdio_client(_parameters(tmp_path)) as (reader, writer),
+        ClientSession(reader, writer, read_timeout_seconds=timedelta(seconds=120)) as session,
+    ):
+        _ = await session.initialize()
+        failed = await session.call_tool(
+            "create_environment",
+            {"base_python": str(selected), "target_path": str(target)},
+        )
+        assert failed.isError
+        message = _text(failed)
+        assert str(target) in message
+        assert "Virtual environment creation failed" in message
+        assert "CalledProcessError" in message
+        assert "Choose a new unused target path to retry" in message
+        assert (target / "partial.txt").read_text(encoding="utf-8") == "partial"
+
+        # The same live MCP connection can safely retry with a fresh path.
+        recovered = await session.call_tool(
+            "create_environment",
+            {"base_python": sys.executable, "target_path": str(retry)},
+        )
+        assert not recovered.isError, _text(recovered)
+        info = EnvironmentInfo.model_validate_json(_text(recovered))
+        assert await run_sync(Path(info.prefix).resolve) == await run_sync(retry.resolve)
+        assert (target / "partial.txt").read_text(encoding="utf-8") == "partial"
 
 
 @pytest.mark.anyio

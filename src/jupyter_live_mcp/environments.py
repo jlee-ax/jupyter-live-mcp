@@ -151,8 +151,23 @@ def create_environment(base_python: Path, target: Path) -> EnvironmentInfo:
         raise EnvironmentOperationError(
             str(destination), "cannot create target; choose a new writable path"
         ) from exc
-    _ = _run([base.python, "-I", "-m", "venv", str(destination)], 120)
-    return inspect_environment(_environment_python(destination))
+    # Preserve any partial environment: a failed command does not prove that
+    # the target is safe to remove or reuse.
+    recovery = (
+        "The target may contain a partial environment. Choose a new unused target path to retry."
+    )
+    try:
+        _ = _run([base.python, "-I", "-m", "venv", str(destination)], 120)
+    except EnvironmentOperationError as exc:
+        raise EnvironmentOperationError(
+            str(destination), f"Virtual environment creation failed: {exc.reason}. {recovery}"
+        ) from exc
+    try:
+        return inspect_environment(_environment_python(destination))
+    except EnvironmentOperationError as exc:
+        raise EnvironmentOperationError(
+            str(destination), f"Virtual environment inspection failed: {exc.reason}. {recovery}"
+        ) from exc
 
 
 def install_dependencies(python: Path) -> EnvironmentInfo:
