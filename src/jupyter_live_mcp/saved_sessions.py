@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -10,19 +11,33 @@ import anyio
 import httpx2
 from anyio.to_thread import run_sync
 from platformdirs import user_state_path
+from pydantic import ValidationError
 
 from jupyter_live_mcp.http_client import create_client
 from jupyter_live_mcp.runtime_models import SessionInfo, SessionRuntimeError
 
+LOGGER = logging.getLogger(__name__)
+
 
 def saved_sessions() -> list[SessionInfo]:
-    """List nonsecret metadata for sessions preserved after MCP disconnect."""
+    """List readable preserved-session metadata without reading tokens.
+
+    Warn about damaged records without hiding other usable sessions or removing
+    files that may belong to a still-running Jupyter process.
+    """
     root = user_state_path("jupyter-live-mcp")
-    return [
-        SessionInfo.model_validate_json(path.read_text(encoding="utf-8"))
-        for path in root.glob("session-*/session.json")
-        if (path.parent / "token").is_file()
-    ]
+    sessions: list[SessionInfo] = []
+    for path in sorted(root.glob("session-*/session.json")):
+        if not (path.parent / "token").is_file():
+            continue
+        try:
+            info = SessionInfo.model_validate_json(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, ValidationError):
+            # Do not log validation details: malformed metadata can contain secrets.
+            LOGGER.warning("Skipping unreadable or invalid saved session metadata: %s", path.parent)
+            continue
+        sessions.append(info)
+    return sessions
 
 
 def _load(state_dir: Path) -> tuple[SessionInfo, str]:
