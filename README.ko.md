@@ -41,11 +41,12 @@ flowchart TB
 
     subgraph AnalysisEnv["User-selected Python environment"]
         Backend["Datalayer Jupyter MCP Backend"]
+        Probe["Read-only native generation probe<br/>Selected interpreter"]
         Server["JupyterLab / Jupyter Server<br/>127.0.0.1"]
         Kernel["Python Kernel"]
     end
 
-    State["Persistent private local state<br/>session.json (nonsecret), token,<br/>config / kernelspec / controller lock"]
+    State["Persistent private local state<br/>session.json (nonsecret), token,<br/>config / kernelspec / kernel connection file / controller lock"]
     Project["Selected project filesystem<br/>.ipynb files"]
 
     User <-->|"Select Python / notebook tools"| Codex
@@ -61,11 +62,15 @@ flowchart TB
     Codex -->|"session_info: URL + token_file path"| Browser
     Browser -->|"Host credential file access"| State
     Controller <-->|"Verified registry / controller lock"| State
-    Controller <-->|"Process launch / stop<br/>Authenticated REST: readiness, kernels, notebooks<br/>WebSocket: native kernel generation"| Server
+    Controller <-->|"Process launch / stop<br/>Authenticated REST: readiness, kernels, notebooks"| Server
     Controller <-->|"MCP / STDIO"| Backend
+    Controller -->|"Bounded local subprocess"| Probe
+    State -->|"Private kernel connection metadata"| Probe
+    Probe <-->|"Signed loopback ZeroMQ: kernel_info"| Kernel
     Backend <-->|"Token-authenticated<br/>HTTP / WebSocket"| Server
     Browser <-->|"Authenticated HTTP / WebSocket"| Server
     State -->|"Config / token / kernelspec"| Server
+    Server -->|"Writes kernel connection file"| State
     CLI -->|"sessions: metadata + marker<br/>stop: validate / clear token"| State
     CLI <-->|"Authenticated HTTP:<br/>POST shutdown / GET status"| Server
     Server <-->|"Kernel start / execution / results"| Kernel
@@ -104,7 +109,7 @@ Codex에서 프로젝트의 가상환경이나 Conda 환경을 선택하거나, 
 
 MCP 연결이 종료되어도 Jupyter 서버·커널·비공개 저장 세션 상태는 유지됩니다. 재연결은 명시적으로 수행합니다. `list_preserved_sessions`로 저장된 세션을 조회한 뒤 선택한 상태 경로·프로젝트·Python 실행 파일을 지정해 `attach_session`을 호출합니다. 이때 저장된 프로젝트, 인터프리터와 패키지 버전 지문, 인증된 커널 ID 및 실제 커널 프로세스의 세대 식별자를 검증합니다. 검증 실패 시 새 커널을 시작하거나 실행 중인 커널을 중단하지 않으며, 종료되거나 재시작된 커널의 메모리를 복원하지 않습니다. 세대 식별자가 검증되지 않은 이전 저장 세션은 재연결할 수 없습니다.
 
-재연결 후 `use_notebook`으로 기존 노트북을 선택합니다. 노트북 변경·실행 전에는 커널 세대를 확인하지만, 별도의 JupyterLab 클라이언트까지 잠그는 것은 아니므로 동시 작업으로 상태가 바뀔 수 있습니다. 패키지 지문은 완전한 재현성 스냅샷을 의미하지 않습니다.
+재연결 후 `use_notebook`으로 기존 노트북을 선택합니다. 노트북 변경·실행 전에는 커널 세대를 확인하지만, 별도의 JupyterLab 클라이언트까지 잠그는 것은 아니므로 동시 작업으로 상태가 바뀔 수 있습니다. 패키지 지문은 완전한 재현성 스냅샷을 의미하지 않습니다. 커널 세대는 선택한 인터프리터와 관리 대상 비공개 커널 연결 파일을 이용한 서명된 루프백 ZeroMQ 요청으로 검증합니다. 별도의 Jupyter Server WebSocket 프런트엔드를 열거나 기존 브라우저의 오프라인 메시지 버퍼를 소비하지 않습니다. 비공개 연결 식별 정보를 검증할 수 없다면 새 프런트엔드로 대체하지 않고 실패합니다. 백엔드는 외부 런타임·문서 ID 또는 프록시 경로를 상속하지 않고 선택한 로컬 Jupyter 경로에 한정됩니다. 이 검증은 다른 클라이언트가 검증과 실행 사이에 커널을 재시작하는 상황까지 막는 잠금은 아닙니다.
 
 `detach_session`은 Jupyter를 종료하지 않고 컨트롤러 연결을 해제합니다. 환경을 변경하기 전에는 선택한 세션을 `stop_session`으로 명시적으로 종료합니다. 별도 CLI의 `sessions`는 토큰 파일이 존재하는 읽을 수 있는 저장 메타데이터를 나열하며, 실제 서버의 실행 여부를 보장하지 않습니다. 연결 해제된 세션에 대한 `stop`은 인증된 루프백 종료 요청 및 상태 확인을 수행하고 종료 확인 후에만 토큰을 제거합니다.
 
