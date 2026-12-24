@@ -21,7 +21,8 @@ function command(p) {
   return '/grace-reviewer publish digest='+R.hash(bytes)+' packet='+bytes.toString('base64url');
 }
 function fixture(options={}){
-  const pkt={schema:1,repo:K.REPO,pr:PR,head:H,base:B,tree:T,reviewer:'gpt-6.2-astra-ultra',
+  const pkt={schema:2,repo:K.REPO,pr:PR,head:H,base:B,tree:T,reviewer:'gpt-6.2-astra-ultra',
+    registration:structuredClone(K.REGISTRATION),
     mode:'setup',verdict:'APPROVE',reviewed_at:new Date(NOW-2000).toISOString(),
     evidence_sha256:'e'.repeat(64),findings:[],
     body:'Independently reviewed exact source, actual CI, and system impact.',workflow_runs:{ci:101,validator:102},
@@ -62,11 +63,15 @@ function fixture(options={}){
     details_url:'https://github.com/'+K.REPO+'/actions/runs/'+runs[i].id+'/job/'+j.id})));
   const f={pkt,comment,env,event,pr,branch,commit,merge,ruleset,effective,runs,jobs,checks,
     history:[comment],reviews:[],posts:[],calls:[],keyReads:0,faults:new Set(),
-    app:{id:K.APP_ID,slug:K.APP_SLUG,owner:{...owner},public:false,permissions:{...K.PERMISSIONS}},
-    install:{id:K.INSTALLATION_ID,app_id:K.APP_ID,account:{...owner},repository_selection:'selected',
-      suspended_at:null,permissions:{...K.PERMISSIONS}},
+    app:{id:K.APP_ID,slug:K.APP_SLUG,owner:{...owner,type:'User'},public:false,installations_count:1,
+      events:[],permissions:{...K.PERMISSIONS}},
+    install:{id:K.INSTALLATION_ID,app_id:K.APP_ID,app_slug:K.APP_SLUG,account:{...owner,type:'User'},
+      target_id:K.OWNER_ID,target_type:'User',repository_selection:'selected',
+      suspended_at:null,suspended_by:null,events:[],permissions:{...K.PERMISSIONS}},
+    publicControl:{id:M.ACTIONS_ID,slug:'github-actions'},publicLookup:null,
     minted:{token:creds.token,expires_at:new Date(NOW+3600000).toISOString(),permissions:{...K.PERMISSIONS}},
     repos:{total_count:1,repositories:[{id:K.RID,full_name:K.REPO}]}};
+  f.installations=[structuredClone(f.install)];
   f.get=async full=>{
     f.calls.push(['READ',full]);
     const sub=full.slice(ROOT.length);
@@ -106,6 +111,9 @@ function fixture(options={}){
   f.request=async(method,p,credential,data)=>{
     f.calls.push([method,p]);
     if(method==='GET'&&p==='/app'){assert.equal(credential,creds.jwt);return structuredClone(f.app);}
+    if(method==='GET'&&p===K.PUBLIC_CONTROL){assert.equal(credential,undefined);return structuredClone(f.publicControl);}
+    if(method==='GET'&&p===K.PUBLIC_LOOKUP){assert.equal(credential,undefined);return structuredClone(f.publicLookup);}
+    if(method==='GET'&&p===K.APP_INSTALLATIONS){assert.equal(credential,creds.jwt);return structuredClone(f.installations);}
     if(method==='GET'&&p===APPPATH){assert.equal(credential,creds.jwt);return structuredClone(f.install);}
     if(method==='POST'&&p===APPPATH+'/access_tokens'){
       assert.equal(credential,creds.jwt);assert.deepEqual(data,{repository_ids:[K.RID],permissions:K.PERMISSIONS});
@@ -217,7 +225,7 @@ for(const [name,pkt,code] of [
 }
 for(const [name,mutate,code,shouldRevoke,posts] of [
   ['app identity conflict',f=>f.app.id=333,'APP_IDENTITY_SCOPE',false,0],
-  ['app contents write',f=>f.app.permissions.contents='write','APP_IDENTITY_SCOPE',false,0],
+  ['app contents write',f=>f.app.permissions.contents='write','APP_PERMISSION_OR_EVENT_SCOPE',false,0],
   ['installation all repositories',f=>f.install.repository_selection='all','APP_INSTALLATION_SCOPE',false,0],
   ['mint response lost',f=>f.faults.add('lost_mint'),'TOKEN_MINT_UNCERTAIN_DO_NOT_REPEAT',false,0],
   ['token expanded scope',f=>f.minted.permissions.contents='write','APP_TOKEN_SCOPE_OR_EXPIRY',true,0],
@@ -259,6 +267,11 @@ test('reviewer: real transport allowlist rejects all merge, other-repo, and broa
     ['POST',ROOT+'/git/refs',{},'REVIEWER_ROUTE_DENIED'],
     ['POST','/repos/jlee-ax/AI-Olympiad/pulls/1/reviews',{},'REVIEWER_ROUTE_DENIED'],
     ['GET','/app/installations/42',undefined,'REVIEWER_ROUTE_DENIED'],
+    ['GET','/app/installations?per_page=100&page=2',undefined,'REVIEWER_ROUTE_DENIED'],
+    ['GET','/app/installations',undefined,'REVIEWER_ROUTE_DENIED'],
+    ['GET','/apps/other',undefined,'REVIEWER_ROUTE_DENIED'],
+    ['GET',K.PUBLIC_CONTROL,undefined,'PUBLIC_PROBE_CREDENTIAL_DENIED'],
+    ['GET',K.PUBLIC_LOOKUP,undefined,'PUBLIC_PROBE_CREDENTIAL_DENIED'],
     ['POST','/app/installations/42/access_tokens',{},'REVIEWER_ROUTE_DENIED'],
     ['POST',APPPATH+'/access_tokens',{repository_ids:[K.RID,42],permissions:K.PERMISSIONS},'TOKEN_MINT_SCOPE_INVALID'],
     ['POST',APPPATH+'/access_tokens',{repository_ids:[K.RID],permissions:{...K.PERMISSIONS,contents:'write'}},'TOKEN_MINT_SCOPE_INVALID'],
@@ -305,16 +318,160 @@ test('reviewer: real HTTP allowlist traverses every positive exact workflow and 
     const p=url.slice('https://api.github.com'.length);
     assert.ok(url.startsWith('https://api.github.com/'));
     assert.equal(options.redirect,'error');
-    const token=options.headers.Authorization.slice('Bearer '.length);
+    const token=options.headers.Authorization?.slice('Bearer '.length);
     let payload,status;
     if(options.method==='GET'&&token==='read-only-fixture'){
       payload=await f.get(p);status=200;
     }else{
       payload=await f.request(options.method,p,token,options.body===undefined?undefined:JSON.parse(options.body));
-      status=options.method==='DELETE'?204:options.method==='POST'&&p.endsWith('/access_tokens')?201:200;
+      status=p===K.PUBLIC_LOOKUP?404:options.method==='DELETE'?204:options.method==='POST'&&p.endsWith('/access_tokens')?201:200;
     }
     return new Response(status===204?null:JSON.stringify(payload),{status});
   });
   const outcome=await R.publish({...f.ctx,request,get:p=>request('GET',p,'read-only-fixture')});
   assert.equal(outcome.result,'PUBLISHED');assert.equal(f.posts.length,1);assert.ok(revoked(f));
+});
+
+test('reviewer: documented authenticated App response can omit the public field',async()=>{
+  const f=fixture();delete f.app.public;delete f.app.installations_count;
+  const outcome=await R.publish(f.ctx);
+  assert.equal(outcome.result,'PUBLISHED');assert.equal(f.posts.length,1);assert.ok(revoked(f));
+});
+
+// The owner dispatch binds registration attestation independently of the
+// review evidence. Version 1 cannot publish but must still prevent replay.
+const rewritePacket=(f,p)=>{
+  f.comment.body=command(p);f.event.comment.body=f.comment.body;
+};
+const noMint=f=>{
+  assert.equal(has(f,'POST',APPPATH+'/access_tokens'),false);
+  assert.equal(f.posts.length,0);assert.equal(revoked(f),false);
+};
+for(const [name,mutate,code] of [
+  ['legacy v1',p=>{p.schema=1;delete p.registration;},'PACKET_FIELDS_OR_IDENTITY'],
+  ['missing attestation',p=>delete p.registration,'PACKET_FIELDS_OR_IDENTITY'],
+  ['public registration',p=>p.registration.visibility='public','OWNER_REGISTRATION_ATTESTATION'],
+  ['missing visibility',p=>delete p.registration.visibility,'OWNER_REGISTRATION_ATTESTATION'],
+  ['ill-typed visibility',p=>p.registration.visibility=false,'OWNER_REGISTRATION_ATTESTATION'],
+  ['wrong App',p=>p.registration.app_id=9,'OWNER_REGISTRATION_ATTESTATION'],
+  ['wrong App slug',p=>p.registration.app_slug='other','OWNER_REGISTRATION_ATTESTATION'],
+  ['wrong owner',p=>p.registration.owner_id=9,'OWNER_REGISTRATION_ATTESTATION'],
+  ['wrong installation',p=>p.registration.installation_id=9,'OWNER_REGISTRATION_ATTESTATION'],
+  ['all repositories',p=>p.registration.repository_selection='all','OWNER_REGISTRATION_ATTESTATION'],
+  ['active webhook',p=>p.registration.webhook_active=true,'OWNER_REGISTRATION_ATTESTATION'],
+  ['missing webhook attestation',p=>delete p.registration.webhook_active,'OWNER_REGISTRATION_ATTESTATION'],
+  ['ill-typed webhook state',p=>p.registration.webhook_active='false','OWNER_REGISTRATION_ATTESTATION'],
+  ['extra repo',p=>p.registration.repository_ids.push(4),'OWNER_REGISTRATION_ATTESTATION'],
+  ['missing repo',p=>p.registration.repository_ids.pop(),'OWNER_REGISTRATION_ATTESTATION'],
+  ['duplicate repo',p=>p.registration.repository_ids[2]=K.RID,'OWNER_REGISTRATION_ATTESTATION'],
+  ['malformed repo list',p=>p.registration.repository_ids=p.registration.repository_ids.join(','),'OWNER_REGISTRATION_ATTESTATION'],
+  ['unknown registration field',p=>p.registration.extra=true,'OWNER_REGISTRATION_ATTESTATION']
+])test('reviewer: owner registration '+name+' denied without key',async()=>{
+  const f=fixture();mutate(f.pkt);rewritePacket(f,f.pkt);
+  await check(f,code);assert.equal(f.keyReads,0);noMint(f);
+});
+for(const [name,head,nonce,accepted] of [
+  ['same head',H,'0'.repeat(32),false],
+  ['same nonce','0'.repeat(40),'f'.repeat(32),false],
+  ['different head and nonce','0'.repeat(40),'0'.repeat(32),true]
+])test('reviewer: legacy v1 dispatch history '+name,async()=>{
+  const f=fixture();const prior={...structuredClone(f.pkt),schema:1,head,nonce};delete prior.registration;
+  f.history.push({...structuredClone(f.comment),id:COMMENT-1,body:command(prior)});
+  if(accepted){assert.equal((await R.publish(f.ctx)).result,'PUBLISHED');assert.equal(f.posts.length,1);}
+  else{await check(f,'EARLIER_DISPATCH_DO_NOT_REPEAT');assert.equal(f.keyReads,0);noMint(f);}
+});
+for(const [label,value] of [['true',true],['null',null],['string false','false'],['numeric zero',0],['array',[]],['object',{}],['undefined own field',undefined]]){
+  test('reviewer: explicit App visibility '+label+' is not absence',async()=>{
+    const f=fixture();f.app.public=value;await check(f,'APP_VISIBILITY_CONFLICT');noMint(f);
+  });
+}
+for(const [label,mutate,code] of [
+  ['slug',a=>a.slug='other','APP_IDENTITY_SCOPE'],['owner id',a=>a.owner.id=9,'APP_IDENTITY_SCOPE'],
+  ['owner type',a=>a.owner.type='Organization','APP_IDENTITY_SCOPE'],
+  ['extra permission',a=>a.permissions.issues='write','APP_PERMISSION_OR_EVENT_SCOPE'],
+  ['missing metadata',a=>delete a.permissions.metadata,'APP_PERMISSION_OR_EVENT_SCOPE'],
+  ['missing events',a=>delete a.events,'APP_PERMISSION_OR_EVENT_SCOPE'],
+  ['subscribed event',a=>a.events=['pull_request'],'APP_PERMISSION_OR_EVENT_SCOPE'],
+  ['malformed events',a=>a.events='', 'APP_PERMISSION_OR_EVENT_SCOPE'],
+  ['zero installations',a=>a.installations_count=0,'APP_INSTALLATION_COUNT_SCOPE'],
+  ['extra installations',a=>a.installations_count=2,'APP_INSTALLATION_COUNT_SCOPE'],
+  ['malformed count',a=>a.installations_count='1','APP_INSTALLATION_COUNT_SCOPE']
+])test('reviewer: App '+label+' conflict denied pre-mint',async()=>{
+  const f=fixture();mutate(f.app);await check(f,code);noMint(f);
+});
+for(const [label,make] of [
+  ['empty',()=>[]],['extra account',i=>[i,{...i,id:9}]],['duplicate',i=>[i,i]],
+  ['unexpected object',i=>({total_count:1,installations:[i]})],['null',()=>null]
+])test('reviewer: installation list '+label+' denied pre-mint',async()=>{
+  const f=fixture();f.installations=make(f.install);await check(f,'APP_INSTALLATION_LIST_SCOPE');noMint(f);
+});
+for(const [label,mutate] of [
+  ['installation id',i=>i.id=9],['App id',i=>i.app_id=9],['App slug',i=>i.app_slug='other'],
+  ['account id',i=>i.account.id=9],['account login',i=>i.account.login='other'],
+  ['account type',i=>i.account.type='Organization'],['target id',i=>i.target_id=9],
+  ['target type',i=>i.target_type='Organization'],['repository selection',i=>i.repository_selection='all'],
+  ['suspended',i=>i.suspended_at=STAMP],['suspended actor',i=>i.suspended_by=owner],
+  ['missing suspended state',i=>delete i.suspended_at],['missing suspended actor',i=>delete i.suspended_by],
+  ['event subscription',i=>i.events=['issues']],
+  ['missing events',i=>delete i.events],['extra permission',i=>i.permissions.actions='write'],
+  ['wrong permission',i=>i.permissions.pull_requests='read']
+])for(const [origin,code] of [['list','APP_INSTALLATION_LIST_SCOPE'],['detail','APP_INSTALLATION_SCOPE']]){
+  test('reviewer: '+origin+' '+label+' rejects before mint',async()=>{
+    const f=fixture();mutate(origin==='list'?f.installations[0]:f.install);
+    await check(f,code);noMint(f);
+  });
+}
+test('reviewer: unexpected public control identity rejects pre-mint',async()=>{
+  const f=fixture();f.publicControl.id=9;await check(f,'PUBLIC_PROBE_CONTROL');noMint(f);
+});
+test('reviewer: unexpected public lookup object rejects pre-mint',async()=>{
+  const f=fixture();f.publicLookup={id:K.APP_ID};await check(f,'PUBLIC_PROBE_CONFLICT');noMint(f);
+});
+// Use the real request wrapper against in-memory responses: HTTP status,
+// pagination completeness, and credential omission must hold at the boundary.
+function mockHTTP(f,overrides={}){
+  return R.makeRequest(async(url,opt)=>{
+    const p=url.slice('https://api.github.com'.length);
+    assert.equal(opt.redirect,'error');assert.equal(opt.headers['X-GitHub-Api-Version'],'2022-11-28');
+    if(p===K.PUBLIC_CONTROL||p===K.PUBLIC_LOOKUP)assert.equal(Object.hasOwn(opt.headers,'Authorization'),false);
+    if(p===K.APP_INSTALLATIONS)assert.equal(opt.headers.Authorization,'Bearer '+creds.jwt);
+    if(Object.hasOwn(overrides,p)){
+      const o=overrides[p];if(o.transportError)throw Error('synthetic timeout');
+      return new Response(JSON.stringify(o.body??{}),{status:o.status,headers:o.headers});
+    }
+    const token=opt.headers.Authorization?.slice('Bearer '.length);
+    if(opt.method==='GET'&&token==='read-only-fixture')return new Response(JSON.stringify(await f.get(p)),{status:200});
+    const r=await f.request(opt.method,p,token,opt.body===undefined?undefined:JSON.parse(opt.body));
+    const status=p===K.PUBLIC_LOOKUP?404:opt.method==='DELETE'?204:opt.method==='POST'&&p.endsWith('/access_tokens')?201:200;
+    return new Response(status===204?null:JSON.stringify(r),{status});
+  });
+}
+for(const [name,route,override,code] of [
+  ['public App visible',K.PUBLIC_LOOKUP,{status:200,body:{id:K.APP_ID}},'API_HTTP_200'],
+  ['control absent',K.PUBLIC_CONTROL,{status:404},'API_HTTP_404'],
+  ['control denied',K.PUBLIC_CONTROL,{status:403},'API_HTTP_403'],
+  ['control rate limited',K.PUBLIC_CONTROL,{status:429},'API_HTTP_429'],
+  ['public lookup denied',K.PUBLIC_LOOKUP,{status:401},'API_HTTP_401'],
+  ['public lookup rate limited',K.PUBLIC_LOOKUP,{status:429},'API_HTTP_429'],
+  ['public lookup redirect',K.PUBLIC_LOOKUP,{status:302,headers:{Location:'https://example.invalid/'}},'API_HTTP_302'],
+  ['public lookup unavailable',K.PUBLIC_LOOKUP,{status:503},'API_HTTP_503'],
+  ['public lookup timeout',K.PUBLIC_LOOKUP,{transportError:true},'API_TRANSPORT_UNCERTAIN'],
+  ['missing app list',K.APP_INSTALLATIONS,{status:404},'API_HTTP_404'],
+  ['malformed app list link',K.APP_INSTALLATIONS,{status:200,body:[],headers:{Link:'malformed'}},'APP_INSTALLATION_LIST_INCOMPLETE'],
+  ['next page present',K.APP_INSTALLATIONS,{status:200,body:[{}],headers:{Link:'<https://api.github.com/app/installations?page=2>; rel="next"'}},'APP_INSTALLATION_LIST_INCOMPLETE'],
+  ['empty Link header',K.APP_INSTALLATIONS,{status:200,body:[{}],headers:{Link:''}},'APP_INSTALLATION_LIST_INCOMPLETE']
+])test('reviewer: actual HTTP '+name+' fails closed before mint',async()=>{
+  const f=fixture();delete f.app.public;
+  const request=mockHTTP(f,{[route]:override});
+  await assert.rejects(R.publish({...f.ctx,request,get:p=>request('GET',p,'read-only-fixture')}),{message:code});
+  noMint(f);
+});
+test('reviewer: actual HTTP documented App schema, complete singleton installation, exact token and no-auth probe',async()=>{
+  const f=fixture();delete f.app.public;
+  const request=mockHTTP(f);const result=await R.publish({...f.ctx,request,get:p=>request('GET',p,'read-only-fixture')});
+  assert.equal(result.result,'PUBLISHED');assert.equal(f.posts.length,1);assert.ok(revoked(f));
+  const mint=f.calls.findIndex(c=>c[0]==='POST'&&c[1]===APPPATH+'/access_tokens');
+  for(const route of ['/app',K.PUBLIC_CONTROL,K.PUBLIC_LOOKUP,K.APP_INSTALLATIONS,APPPATH]){
+    const k=f.calls.findIndex(c=>c[0]==='GET'&&c[1]===route);assert.ok(k>=0&&k<mint);
+  }
 });

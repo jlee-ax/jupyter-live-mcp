@@ -18,6 +18,13 @@ const APP_SLUG = 'grace-reviewer';
 const INSTALLATION_ID = 197035607;
 const BOT_ID = 373222178;
 const BOT_LOGIN = APP_SLUG + '[bot]';
+// Owner-verified registration; the App JWT's installation list has no repository set.
+const REGISTRATION = Object.freeze({ visibility:'private', app_id:APP_ID, app_slug:APP_SLUG,
+  owner_id:OWNER_ID, installation_id:INSTALLATION_ID, repository_selection:'selected', webhook_active:false,
+  repository_ids:Object.freeze([RID,1428589405,1452998752]) });
+const APP_INSTALLATIONS = '/app/installations?per_page=100&page=1';
+const PUBLIC_CONTROL = '/apps/github-actions';
+const PUBLIC_LOOKUP = '/apps/'+APP_SLUG;
 const PERMISSIONS = Object.freeze({ contents: 'read', pull_requests: 'write', metadata: 'read' });
 const MODE = { APPROVE: 'APPROVED', REQUEST_CHANGES: 'CHANGES_REQUESTED' };
 const TTL = 15 * 60 * 1000;
@@ -26,7 +33,7 @@ const SHA = /^[a-f0-9]{40}$/;
 const DIGEST = /^[a-f0-9]{64}$/;
 const NONCE = /^[a-f0-9]{32}$/;
 const PACKET_KEYS = ['schema','repo','pr','head','base','tree','reviewer','mode','verdict',
-  'reviewed_at','evidence_sha256','findings','body','workflow_runs','nonce'];
+  'reviewed_at','evidence_sha256','findings','body','workflow_runs','nonce','registration'];
 const COMMAND = /^\/grace-reviewer publish digest=([a-f0-9]{64}) packet=([A-Za-z0-9_-]{1,20000})$/;
 const SAFE_TEXT = text => typeof text === 'string' && !/[\x00-\x08\x0b-\x1f\x7f]/.test(text) &&
   !/-----BEGIN [A-Z ]*PRIVATE KEY-----|\bgh[pousr]_[A-Za-z0-9]{24,}|\bgithub_pat_[A-Za-z0-9_]{24,}/.test(text);
@@ -49,11 +56,15 @@ function samePermissions(p) {
   return exact(p, Object.keys(PERMISSIONS)) && Object.keys(PERMISSIONS).every(k => p[k] === PERMISSIONS[k]);
 }
 function validatePacket(p, commandTimestamp, now) {
-  requireReview(exact(p, PACKET_KEYS) && p.schema === 1 && p.repo === REPO && id(p.pr) &&
+  requireReview(exact(p, PACKET_KEYS) && p.schema === 2 && p.repo === REPO && id(p.pr) &&
     hex(p.head,SHA) && hex(p.base,SHA) && p.head !== p.base && hex(p.tree,SHA) &&
     p.reviewer === 'gpt-6.2-astra-ultra' && ['routine','setup'].includes(p.mode) &&
     Object.hasOwn(MODE,p.verdict) && hex(p.evidence_sha256,DIGEST) && hex(p.nonce,NONCE),
   'PACKET_FIELDS_OR_IDENTITY');
+  // The immutable, authenticated owner comment attests the separately checked
+  // registration. An omitted API field is not inferred to be private.
+  requireReview(exact(p.registration,Object.keys(REGISTRATION)) &&
+    encode(p.registration)===encode(REGISTRATION),'OWNER_REGISTRATION_ATTESTATION');
   const stamp = Date.parse(p.reviewed_at);
   requireReview(typeof p.reviewed_at === 'string' && Number.isFinite(stamp) &&
     new Date(stamp).toISOString() === p.reviewed_at &&
@@ -294,16 +305,18 @@ function jwtForKey(key, now) {
 function makeRequest(http=fetch) {
   const deadline=Date.now()+4*60*1000;
   return async(method,path,token,data)=>{
+    const anonymous=method==='GET'&&(path===PUBLIC_CONTROL||path===PUBLIC_LOOKUP);
     const allowedGet=method==='GET' && (
-      path==='/app' || path==='/app/installations/'+INSTALLATION_ID ||
+      path==='/app' || path===APP_INSTALLATIONS || path==='/app/installations/'+INSTALLATION_ID ||
       path==='/installation/repositories?per_page=100' ||
       (path.startsWith(ROOT+'/')&&!/[\\\r\n#]/.test(path)&&!path.includes('..')&&
        /^\/(?:issues\/comments\/[1-9]\d*|issues\/[1-9]\d*\/comments\?per_page=100&page=1|pulls\/[1-9]\d*(?:\/reviews(?:\/[1-9]\d*|\?per_page=100)?)?|branches\/main|git\/commits\/[a-f0-9]{40}|contents\/[A-Za-z0-9._/-]+\?ref=[a-f0-9]{40}|actions\/workflows\/[1-9]\d*|actions\/runs\?event=pull_request&head_sha=[a-f0-9]{40}&per_page=100|actions\/runs\/[1-9]\d*\/attempts\/[1-9]\d*\/jobs\?per_page=100|commits\/[a-f0-9]{40}\/check-runs\?filter=all&per_page=100|rules\/branches\/main\?per_page=100&page=1|rulesets\/[1-9]\d*|rulesets\?includes_parents=true&per_page=100&page=1)$/.test(path.slice(ROOT.length))));
     const allowedPost=method==='POST'&&(path==='/app/installations/'+INSTALLATION_ID+'/access_tokens'||
       new RegExp('^'+ROOT+'/pulls/[1-9][0-9]*/reviews$').test(path));
     const allowedDelete=method==='DELETE'&&path==='/installation/token';
-    requireReview(allowedGet||allowedPost||allowedDelete,'REVIEWER_ROUTE_DENIED');
-    requireReview(typeof token==='string'&&token.length>0&&!/[\r\n]/.test(token),'API_CREDENTIAL_MISSING');
+    requireReview(anonymous||allowedGet||allowedPost||allowedDelete,'REVIEWER_ROUTE_DENIED');
+    if(anonymous)requireReview(token===undefined,'PUBLIC_PROBE_CREDENTIAL_DENIED');
+    else requireReview(typeof token==='string'&&token.length>0&&!/[\r\n]/.test(token),'API_CREDENTIAL_MISSING');
     if(allowedPost){
       if(path.includes('/access_tokens')){
         requireReview(exact(data,['repository_ids','permissions'])&&Array.isArray(data.repository_ids)&&
@@ -318,13 +331,16 @@ function makeRequest(http=fetch) {
     let response;
     try {
       response=await http('https://api.github.com'+path,{method,redirect:'error',
-        headers:{Authorization:'Bearer '+token,Accept:'application/vnd.github+json',
+        headers:{...(anonymous?{}:{Authorization:'Bearer '+token}),Accept:'application/vnd.github+json',
           'X-GitHub-Api-Version':'2022-11-28','Content-Type':'application/json'},
         ...(data!==undefined?{body:JSON.stringify(data)}:{}),signal:AbortSignal.timeout(Math.min(15000,Math.max(1,deadline+(allowedDelete?20000:0)-Date.now())))});
     }catch{throw new ReviewError('API_TRANSPORT_UNCERTAIN');}
-    const expected=allowedDelete?204:allowedPost?(path.includes('/access_tokens')?201:200):200;
+    const expected=path===PUBLIC_LOOKUP?404:allowedDelete?204:allowedPost?(path.includes('/access_tokens')?201:200):200;
     requireReview(response.status===expected,'API_HTTP_'+response.status);
-    if(allowedDelete)return null;
+    // Exact first page, max page size, singleton body checked by the caller.
+    // A Link header means the complete-list proof does not hold; never follow it.
+    if(path===APP_INSTALLATIONS)requireReview(response.headers.get('link')===null,'APP_INSTALLATION_LIST_INCOMPLETE');
+    if(allowedDelete||path===PUBLIC_LOOKUP)return null;
     // Bound parser; avoid exposing API bodies or attacker-supplied diagnostics.
     try{
       const reader=response.body.getReader(), chunks=[];let size=0;
@@ -350,6 +366,36 @@ async function verifiedHistory(get,p,config){
     'CONFLICTING_REVIEW_FOR_HEAD');
   return identical[0]??null;
 }
+function noEvents(events){return Array.isArray(events)&&events.length===0;}
+function installationMatches(i,config){
+  return i?.id===config.installationId&&i.app_id===APP_ID&&i.app_slug===APP_SLUG&&
+    owner(i.account)&&i.account.type==='User'&&i.target_id===OWNER_ID&&i.target_type==='User'&&
+    i.repository_selection==='selected'&&i.suspended_at===null&&i.suspended_by===null&&
+    samePermissions(i.permissions)&&noEvents(i.events);
+}
+async function verifyAppScope(request,jwt,p,config){
+  requireReview(exact(p.registration,Object.keys(REGISTRATION))&&encode(p.registration)===encode(REGISTRATION),
+    'OWNER_REGISTRATION_ATTESTATION');
+  // GitHub REST API version 2022-11-28's integration schema does not expose
+  // public visibility. Independently attested owner registration is required
+  // even when an explicit false appears; contradicting/malformed values fail.
+  const identity=await request('GET','/app',jwt);
+  requireReview(identity?.id===APP_ID&&identity.slug===APP_SLUG&&owner(identity.owner)&&
+    identity.owner.type==='User','APP_IDENTITY_SCOPE');
+  requireReview(!Object.hasOwn(identity,'public')||identity.public===false,'APP_VISIBILITY_CONFLICT');
+  requireReview(!Object.hasOwn(identity,'installations_count')||identity.installations_count===1,'APP_INSTALLATION_COUNT_SCOPE');
+  requireReview(samePermissions(identity.permissions)&&noEvents(identity.events),'APP_PERMISSION_OR_EVENT_SCOPE');
+  // Anonymous availability is only corroboration, not a visibility assertion.
+  // Fail closed if public access, rate limits, redirects, or other errors occur.
+  const control=await request('GET',PUBLIC_CONTROL);
+  requireReview(control?.id===M.ACTIONS_ID&&control.slug==='github-actions','PUBLIC_PROBE_CONTROL');
+  requireReview(await request('GET',PUBLIC_LOOKUP)===null,'PUBLIC_PROBE_CONFLICT');
+  const installations=await request('GET',APP_INSTALLATIONS,jwt);
+  requireReview(Array.isArray(installations)&&installations.length===1&&
+    installationMatches(installations[0],config),'APP_INSTALLATION_LIST_SCOPE');
+  requireReview(installationMatches(await request('GET','/app/installations/'+config.installationId,jwt),config),
+    'APP_INSTALLATION_SCOPE');
+}
 async function publish({env,event,get,request,keyProvider,now=Date.now,sign=jwtForKey}) {
   const config=configFromEnv(env);
   const p=await preflight({env,event,get,now,config});
@@ -364,14 +410,8 @@ async function publish({env,event,get,request,keyProvider,now=Date.now,sign=jwtF
   await preflight({env,event,get,now,config});
   // Only now touch the environment-held App key; never output it or JWT.
   const jwt=sign(keyProvider(),now());
-  const identity=await request('GET','/app',jwt);
-  requireReview(identity?.id===APP_ID&&identity.slug===APP_SLUG&&owner(identity.owner)&&
-    identity.public===false&&samePermissions(identity.permissions),'APP_IDENTITY_SCOPE');
+  await verifyAppScope(request,jwt,p,config);
   const path='/app/installations/'+config.installationId;
-  const i=await request('GET',path,jwt);
-  requireReview(i?.id===config.installationId&&i.app_id===APP_ID&&owner(i.account)&&
-    i.repository_selection==='selected'&&i.suspended_at===null&&samePermissions(i.permissions),
-    'APP_INSTALLATION_SCOPE');
   let minted;
   try{minted=await request('POST',path+'/access_tokens',jwt,{repository_ids:[RID],permissions:PERMISSIONS});}
   catch{throw new ReviewError('TOKEN_MINT_UNCERTAIN_DO_NOT_REPEAT');}
@@ -434,5 +474,5 @@ async function main(){
   }
 }
 module.exports={preflight,publish,parse,encode,hash,body,makeRequest,configFromEnv,jwtForKey,ReviewError,
-  constants:{REPO,ROOT,RID,OWNER_ID,APP_ID,APP_SLUG,INSTALLATION_ID,BOT_ID,BOT_LOGIN,PERMISSIONS,MODE,TTL,REVIEW_TTL}};
+  constants:{REPO,ROOT,RID,OWNER_ID,APP_ID,APP_SLUG,INSTALLATION_ID,BOT_ID,BOT_LOGIN,REGISTRATION,APP_INSTALLATIONS,PUBLIC_CONTROL,PUBLIC_LOOKUP,PERMISSIONS,MODE,TTL,REVIEW_TTL}};
 if(require.main===module)main();
