@@ -8,6 +8,7 @@ import anyio
 import typer
 
 from jupyter_live_mcp.environments import discover_environments, inspect_environment
+from jupyter_live_mcp.runtime_models import SessionRuntimeError
 from jupyter_live_mcp.saved_sessions import saved_sessions, stop_saved_session
 from jupyter_live_mcp.server import serve as serve_mcp
 
@@ -46,5 +47,9 @@ def stop(
     state_dir: Annotated[Path, typer.Option(help="Exact state_dir from sessions output.")],
 ) -> None:
     """Explicitly shut down one preserved Jupyter session."""
-    anyio.run(stop_saved_session, state_dir)
+    try:
+        anyio.run(stop_saved_session, state_dir)
+    except SessionRuntimeError as exc:
+        typer.echo(exc.reason, err=True)
+        raise typer.Exit(code=1) from None
     typer.echo("Session stopped.")
