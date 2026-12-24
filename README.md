@@ -30,7 +30,7 @@ flowchart TB
     end
 
     subgraph ToolEnv["uv-managed tool environment"]
-        Controller["Jupyter Live MCP Controller<br/>Discover / Inspect / Start / Stop"]
+        Controller["Jupyter Live MCP Controller<br/>Discover / Inspect / Start / Attach / Detach / Stop"]
     end
 
     CLI["Separate uv session CLI<br/>sessions / stop"]
@@ -41,7 +41,7 @@ flowchart TB
         Kernel["Python Kernel"]
     end
 
-    State["Persistent private local state<br/>session.json (nonsecret), token,<br/>config / kernelspec"]
+    State["Persistent private local state<br/>session.json (nonsecret), token,<br/>config / kernelspec / controller lock"]
     Project["Selected project filesystem<br/>.ipynb files"]
 
     User <-->|"Select Python / notebook tools"| Codex
@@ -49,8 +49,8 @@ flowchart TB
     Codex <-->|"MCP / STDIO"| Controller
     Codex -->|"session_info: URL + token_file path"| Browser
     Browser -->|"Host credential file access"| State
-    Controller -->|"Write state / clear token on stop"| State
-    Controller <-->|"Process launch / stop<br/>Direct authenticated REST: readiness,<br/>kernels, notebooks"| Server
+    Controller <-->|"Verified registry / controller lock"| State
+    Controller <-->|"Process launch / stop<br/>Authenticated REST: readiness, kernels, notebooks<br/>WebSocket: native kernel generation"| Server
     Controller <-->|"MCP / STDIO"| Backend
     Backend <-->|"Token-authenticated<br/>HTTP / WebSocket"| Server
     Browser <-->|"Authenticated HTTP / WebSocket"| Server
@@ -79,7 +79,11 @@ Dependencies are checked in the selected environment. Environment creation and p
 
 ## Session management
 
-Jupyter, its kernels, and private saved session state remain after the MCP connection closes; a new connection does not automatically reconnect to a preserved session. Use `stop_session` to explicitly stop a connected session before changing environments. Use the separate CLI for a preserved session after disconnecting. The `sessions` command lists readable saved metadata whose token marker exists; it does not prove the corresponding server is alive. `stop` validates the selected state and token before authenticated loopback shutdown and status polling, and removes the token only after shutdown is confirmed.
+Jupyter, its kernels, and private saved session state remain after the MCP connection closes. Reconnection is explicit: call `list_preserved_sessions`, then `attach_session` with the selected state directory, project and Python interpreter. Attachment verifies the saved project, interpreter and package-version fingerprint, authenticated kernel ID and native kernel-process generation. It does not start a replacement on failure, interrupt a busy kernel, or restore a dead or restarted kernel's memory. Older records without a verified generation cannot be attached.
+
+Use `use_notebook` to select an existing notebook after attachment. Generation is checked before notebook mutations and execution; independent JupyterLab clients are not fenced, so their concurrent actions can still change the state. The package fingerprint is not a complete reproducibility snapshot.
+
+Use `detach_session` to release the controller without stopping Jupyter. Use `stop_session` to explicitly stop the selected runtime before changing environments. The standalone CLI lists readable saved metadata whose token marker exists (not proven health) and stops a selected detached session with authenticated loopback shutdown and status polling; its token is removed only after shutdown is confirmed.
 
 ```sh
 jupyter-live-mcp sessions
@@ -98,6 +102,9 @@ Use the `state_dir` value returned by `sessions` for `--state-dir`.
 | `install_dependencies` | `python_path` | Install required dependencies |
 | `start_session` | `project`, `python_path` | Start a session |
 | `session_info` | None | Get environment, kernel, and connection details |
+| `list_preserved_sessions` | None | List saved session metadata (not a liveness check) |
+| `attach_session` | `state_dir`, `project`, `python_path` | Reattach a verified live kernel generation |
+| `detach_session` | None | Release the controller without stopping Jupyter |
 | `stop_session` | None | Stop the current session |
 
 ## Development and verification

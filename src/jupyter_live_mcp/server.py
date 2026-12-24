@@ -24,15 +24,21 @@ if TYPE_CHECKING:
 @asynccontextmanager
 async def lifespan(_: Server[Controller, None]) -> AsyncGenerator[Controller]:
     """Keep the controller and backend transport inside one async lifespan."""
-    async with anyio.create_task_group() as tasks:
-        backend = BackendConnection(tasks)
-        controller = Controller(backend, SessionManager())
-        try:
-            yield controller
-        finally:
-            # Closing the MCP transport preserves the shared Jupyter process and kernel.
-            with anyio.CancelScope(shield=True):
-                await backend.stop()
+    runtime = SessionManager()
+    try:
+        async with anyio.create_task_group() as tasks:
+            backend = BackendConnection(tasks)
+            controller = Controller(backend, runtime)
+            try:
+                yield controller
+            finally:
+                # Closing the MCP transport preserves the shared Jupyter process and kernel.
+                with anyio.CancelScope(shield=True):
+                    await backend.stop()
+    finally:
+        # Release cooperative ownership only after the backend's task group has exited.
+        with anyio.CancelScope(shield=True):
+            await runtime.detach()
 
 
 server = Server[Controller, None](
@@ -41,7 +47,9 @@ server = Server[Controller, None](
     lifespan=lifespan,
     instructions=(
         "Before starting Jupyter, discover environments and ask the user which Python to use. "
-        "Only call start_session after explicit selection. Creation and package installation "
+        "Only start or attach after explicit selection of project and Python. To resume, "
+        "list preserved sessions, then attach the explicitly selected verified session. "
+        "Never replace a session after a failed attach. Creation and package installation "
         "require the user's request. Never stop or restart a kernel unless asked. "
         "After startup, list tools again. Use MCP for all notebook edits and read cells before "
         "and after changing them. Default to code cells. Never reveal authentication tokens."
@@ -66,7 +74,7 @@ async def call_tool(name: str, arguments: dict[str, JsonValue]) -> CallToolResul
             content=[TextContent(type="text", text=str(error))],
             isError=True,
         )
-    if name in {"start_session", "stop_session"}:
+    if name in {"start_session", "attach_session", "detach_session", "stop_session"}:
         await server.request_context.session.send_tool_list_changed()
     return response
 

@@ -19,7 +19,20 @@ from anyio.to_thread import run_sync
 from platformdirs import user_state_path
 
 from jupyter_live_mcp.http_client import create_client
-from jupyter_live_mcp.runtime_models import KernelInfo, SessionInfo, SessionRuntimeError
+from jupyter_live_mcp.kernel_identity import kernel_generation
+from jupyter_live_mcp.runtime_models import (
+    REGISTRY_VERSION,
+    KernelInfo,
+    SessionInfo,
+    SessionRuntimeError,
+)
+from jupyter_live_mcp.saved_sessions import load_saved_session, saved_sessions, stop_saved_session
+from jupyter_live_mcp.session_registry import (
+    SessionLease,
+    managed_state,
+    private_state_root,
+    write_session,
+)
 
 if TYPE_CHECKING:
     from jupyter_live_mcp.environment_models import EnvironmentInfo
@@ -36,6 +49,8 @@ class SessionManager:
         self._token: str = ""
         self._state: Path | None = None
         self._lock: anyio.Lock = anyio.Lock()
+        self._lease: SessionLease | None = None
+        self._attached: bool = False
 
     @property
     def info(self) -> SessionInfo | None:
@@ -58,15 +73,19 @@ class SessionManager:
                 if self._info.project != str(project) or self._info.python != environment.python:
                     reason = "Stop the active session explicitly before changing selection."
                     raise SessionRuntimeError(reason)
-                if self._process is None or self._process.poll() is not None:
+                if not self._attached and (
+                    self._process is None or self._process.poll() is not None
+                ):
                     reason = "The owned Jupyter process exited. Stop it before restarting."
                     raise SessionRuntimeError(reason)
                 return self._info
             self._root.mkdir(parents=True, exist_ok=True, mode=0o700)
+            self._root = private_state_root(self._root)
             self._state = Path(tempfile.mkdtemp(prefix="session-", dir=self._root))
             self._token = secrets.token_urlsafe(32)
             success = False
             try:
+                self._lease = SessionLease.acquire(self._state)
                 self._prepare(project, environment)
                 for _attempt in range(3):
                     async with await anyio.create_tcp_listener(
@@ -101,11 +120,9 @@ class SessionManager:
                     kernel_id=kernel.id,
                     kernel_name=kernel.name,
                     state_dir=str(self._state),
+                    registry_version=REGISTRY_VERSION,
                 )
-                _ = (self._state / "session.json").write_text(
-                    self._info.model_dump_json(),
-                    encoding="utf-8",
-                )
+                write_session(self._state, self._info)
                 success = True
                 return self._info
             finally:
@@ -113,6 +130,107 @@ class SessionManager:
                     with anyio.CancelScope(shield=True):
                         await self._terminate()
                         self._clear()
+
+    def preserved(self) -> list[SessionInfo]:
+        """List readable saved records; this is not a health check."""
+        return saved_sessions(self._root)
+
+    async def generation(self, *, starting: bool = False) -> str:
+        """Obtain an authenticated native generation without running notebook code."""
+        if self._info is None:
+            message = "No selected runtime is available."
+            raise SessionRuntimeError(message)
+        return await kernel_generation(self._info, self._token, starting=starting)
+
+    def record_verified(self, generation: str, environment: EnvironmentInfo) -> SessionInfo:
+        """Publish v2 only after the new kernel's interpreter and generation are verified."""
+        if self._info is None or self._state is None or environment.fingerprint is None:
+            message = "Could not establish the selected environment fingerprint."
+            raise SessionRuntimeError(message)
+        info = self._info.model_copy(
+            update={
+                "registry_version": REGISTRY_VERSION,
+                "kernel_generation": generation,
+                "environment_fingerprint": environment.fingerprint,
+            }
+        )
+        write_session(self._state, info)
+        self._info = info
+        return info
+
+    async def ensure_generation(self) -> None:
+        """Reject mutation when a known kernel generation was lost or replaced."""
+        if self._info is None or self._info.kernel_generation is None:
+            message = "The runtime has not been verified for tracked continuity."
+            raise SessionRuntimeError(message)
+        if await self.generation() != self._info.kernel_generation:
+            message = "Kernel generation changed; previous in-memory research state is lost."
+            raise SessionRuntimeError(message)
+
+    async def attach(
+        self, state_dir: Path, project: Path, environment: EnvironmentInfo
+    ) -> SessionInfo:
+        """Explicitly adopt only an authenticated, previously verified live generation."""
+        async with self._lock:
+            if self._info is not None:
+                message = "Detach or stop the current session before attaching another."
+                raise SessionRuntimeError(message)
+            state = managed_state(self._root, state_dir)
+            lease = SessionLease.acquire(state)
+            keep = False
+            try:
+                info, token = await run_sync(load_saved_session, state)
+                if (
+                    info.registry_version != REGISTRY_VERSION
+                    or info.kernel_generation is None
+                    or info.environment_fingerprint is None
+                ):
+                    message = (
+                        "Legacy or incomplete session; its original generation was not verified."
+                    )
+                    raise SessionRuntimeError(message)
+                matching = await run_sync(
+                    lambda: (
+                        str(project.resolve(strict=True)) == info.project
+                        and Path(environment.prefix).resolve() == Path(info.prefix).resolve()
+                    )
+                )
+                if (
+                    not environment.ready
+                    or not matching
+                    or environment.python != info.python
+                    or environment.fingerprint != info.environment_fingerprint
+                ):
+                    message = "Saved project or Python environment provenance does not match."
+                    raise SessionRuntimeError(message)
+                if await kernel_generation(info, token) != info.kernel_generation:
+                    message = "Saved kernel generation changed; its previous memory is unavailable."
+                    raise SessionRuntimeError(message)
+                self._state = state
+                self._info = info
+                self._token = token
+                self._lease = lease
+                self._attached = True
+                keep = True
+                return info
+            finally:
+                if not keep:
+                    lease.close()
+
+    async def detach(self) -> None:
+        """Release controller ownership without deleting credentials or stopping Jupyter."""
+        async with self._lock:
+            self._release()
+
+    def _release(self) -> None:
+        if self._lease is not None:
+            self._lease.close()
+        self._lease = None
+        self._token = ""
+        self._info = None
+        self._state = None
+        self._process = None
+        self._attached = False
 
     def _prepare(self, project: Path, environment: EnvironmentInfo) -> None:
         state = self._state
@@ -227,16 +345,25 @@ class SessionManager:
             self._process = None
 
     def _clear(self) -> None:
-        if self._state is not None:
-            (self._state / "token").unlink(missing_ok=True)
-        self._token = ""
-        self._info = None
+        try:
+            if self._state is not None:
+                (self._state / "token").unlink(missing_ok=True)
+        finally:
+            self._release()
 
     async def stop(self) -> None:
-        """Stop only this manager's owned process, with bounded escalation."""
+        """Stop the explicitly selected owned or adopted runtime."""
         async with self._lock:
             with anyio.CancelScope(shield=True):
-                await self._terminate()
+                if self._attached and self._state is not None:
+                    await stop_saved_session(
+                        self._state,
+                        controlled=True,
+                        expected_info=self._info,
+                        expected_token=self._token,
+                    )
+                else:
+                    await self._terminate()
                 self._clear()
 
 
