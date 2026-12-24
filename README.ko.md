@@ -19,19 +19,21 @@ codex mcp add jupyterLive -- jupyter-live-mcp serve
 
 ## 아키텍처
 
-Jupyter 실행 전에 Python 환경을 선택할 수 있도록 컨트롤러를 `uv`가 관리하는 도구 전용 환경에서 실행합니다. Jupyter 서버·MCP 백엔드·노트북 커널은 선택한 Python으로 실행합니다.
+Jupyter 실행 전에 Python 환경을 선택할 수 있도록 컨트롤러를 `uv`가 관리하는 도구 전용 환경에서 실행합니다. Jupyter 서버·MCP 백엔드·노트북 커널은 선택한 Python으로 실행합니다. 컨트롤러는 로컬 파일시스템에 비공개 세션 상태를 생성하며 MCP 백엔드뿐 아니라 인증된 루프백 REST를 통해 Jupyter에 접근합니다. `session_info`는 인증 토큰 자체가 아닌 URL과 로컬 토큰 파일 경로를 반환합니다. 지원되는 경우 호스트의 자격 증명 인식 브라우저 워크플로가 JupyterLab을 엽니다. MCP 서버 자체가 브라우저를 여는 것은 아닙니다.
 
 ```mermaid
 flowchart TB
     User["User"]
     subgraph CodexApp["Codex app"]
         Codex["Chat / MCP client"]
-        Browser["In-app browser<br/>JupyterLab"]
+        Browser["JupyterLab in-app browser<br/>Host credential workflow"]
     end
 
     subgraph ToolEnv["uv-managed tool environment"]
-        Controller["Jupyter Live MCP Controller<br/>Discover / Inspect / Start"]
+        Controller["Jupyter Live MCP Controller<br/>Discover / Inspect / Start / Stop"]
     end
+
+    CLI["Separate uv session CLI<br/>sessions / stop"]
 
     subgraph AnalysisEnv["User-selected Python environment"]
         Backend["Datalayer Jupyter MCP Backend"]
@@ -39,14 +41,24 @@ flowchart TB
         Kernel["Python Kernel"]
     end
 
-    User <-->|"Select Python"| Codex
-    Codex -->|"Open JupyterLab"| Browser
+    State["Persistent private local state<br/>session.json (nonsecret), token,<br/>config / kernelspec"]
+    Project["Selected project filesystem<br/>.ipynb files"]
+
+    User <-->|"Select Python / notebook tools"| Codex
+    User <-->|"Explicit sessions / stop"| CLI
     Codex <-->|"MCP / STDIO"| Controller
-    Controller -->|"Start session"| Server
+    Codex -->|"session_info: URL + token_file path"| Browser
+    Browser -->|"Host credential file access"| State
+    Controller -->|"Write state / clear token on stop"| State
+    Controller <-->|"Process launch / stop<br/>Direct authenticated REST: readiness,<br/>kernels, notebooks"| Server
     Controller <-->|"MCP / STDIO"| Backend
-    Backend <-->|"Token authentication<br/>HTTP / WebSocket"| Server
+    Backend <-->|"Token-authenticated<br/>HTTP / WebSocket"| Server
     Browser <-->|"Authenticated HTTP / WebSocket"| Server
-    Server -->|"Start kernel"| Kernel
+    State -->|"Config / token / kernelspec"| Server
+    CLI -->|"sessions: metadata + marker<br/>stop: validate / clear token"| State
+    CLI <-->|"Authenticated HTTP:<br/>POST shutdown / GET status"| Server
+    Server <-->|"Kernel start / execution / results"| Kernel
+    Server <-->|"Read / write notebooks"| Project
 ```
 
 ## Python 환경
@@ -67,7 +79,7 @@ Codex에서 프로젝트의 가상환경이나 Conda 환경을 선택하거나, 
 
 ## 세션 관리
 
-MCP 연결이 종료돼도 Jupyter와 커널은 유지됩니다. 새 MCP 연결에서 기존 세션으로 자동 재연결되지는 않습니다. 실행 환경을 바꾸려면 기존 Jupyter 세션을 종료합니다.
+MCP 연결을 종료해도 Jupyter 서버·커널·비공개 저장 세션 상태는 유지됩니다. 새 MCP 연결이 기존 세션에 자동으로 재연결되지는 않습니다. 환경을 변경하기 전에는 연결된 세션을 `stop_session`으로 명시적으로 종료합니다. 연결이 끊어진 뒤 보존된 세션은 별도의 CLI로 관리합니다. `sessions` 명령은 토큰 파일이 존재하는 읽을 수 있는 저장 메타데이터를 나열하며, 해당 서버가 실제로 살아 있음을 보장하지 않습니다. `stop`은 선택한 상태와 토큰을 검증한 뒤 인증된 루프백 종료 요청 및 상태 확인을 수행하고, 종료를 확인한 후에만 토큰을 제거합니다.
 
 ```sh
 jupyter-live-mcp sessions
