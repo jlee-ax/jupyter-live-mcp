@@ -339,6 +339,103 @@ test('lost merge response can reconcile missing SHA through exact merged event',
       path===eventPath?[mergedEvent()]:undefined});
   assert.equal((await s.invoke()).response,'reconciled');assert.equal(mutations(s).length,1);assert.equal(revoked(s),1);
 });
+// Actual #21: PR merged_at 14:37:37Z and unique merged event 14:37:38Z.
+// The two GitHub timestamps describe different causal points, not one clock sample.
+for(const lostResponse of [false,true]){
+  test('ordered PR and event timestamps may differ by one second; lost response='+lostResponse,async()=>{
+    let eventId;
+    const s=scenario('merge',{
+      request:({method})=>method==='PUT'&&lostResponse?{status:502,data:null}:undefined,
+      readback:({path,readbackPR,mergedEvent})=>{
+        if(path.endsWith('/pulls/7'))return {...readbackPR(),merge_commit_sha:null};
+        if(path===eventPath){
+          const event=mergedEvent();eventId=event.id;
+          return [{...event,created_at:new Date(Date.parse(event.created_at)+1000).toISOString()}];
+        }
+      }
+    });
+    const result=await s.invoke();assert.equal(result.result,'BOT_PR_MERGED');assert.equal(result.commit,MERGED);
+    assert.equal(mutations(s).length,1);assert.equal(revoked(s),1);
+    assert.ok(Number.isSafeInteger(eventId));
+    assert.ok(s.reports.some(x=>x[0]==='LIVE_MERGE_METADATA_EVENT'&&x[1]===eventId));
+    assert.ok(s.reports.some(x=>x[0]==='LIVE_MERGE_COMMITTED_SHA'&&x[1]===MERGED));
+  });
+}
+for(const [name,stamp] of [
+  ['before approval','2026-12-23T23:59:59Z'],
+  ['after event','2026-12-24T00:10:00Z'],
+  ['after observation','2026-12-24T00:10:01Z'],
+  ['invalid','not-a-timestamp'],
+]){
+  test('merged event fallback fails closed: PR merged_at '+name,async()=>{
+    const s=scenario('merge',{readback:({path,readbackPR,mergedEvent})=>path.endsWith('/pulls/7')?
+      {...readbackPR(),merge_commit_sha:null,merged_at:stamp}:path===eventPath?[mergedEvent()]:undefined});
+    await assert.rejects(s.invoke(),{message:'LIVE_MERGE_EVENT_TIME_CONFLICT'});
+    assert.equal(mutations(s).length,1);assert.equal(revoked(s),1);
+    assert.ok(!s.reports.some(x=>x[0]==='LIVE_MERGE_COMMITTED_SHA'));
+  });
+}
+// JSON timestamps must not acquire meaning through Date.parse coercion.
+for(const field of ['approval','event','merged']){
+  for(const [name,stamp] of [
+    ['single-element array',['2026-12-24T00:09:59Z']],
+    ['object',{timestamp:'2026-12-24T00:09:59Z'}],
+    ['number',Date.parse('2026-12-24T00:09:59Z')],
+    ['boolean',true],
+    ['empty string',''],
+    ['date only','2026-12-24'],
+    ['whitespace',' 2026-12-24T00:09:59Z '],
+    ['offset spelling','2026-12-24T00:09:59+00:00'],
+    ['space separator','2026-12-24 00:09:59Z'],
+    ['calendar rollover','2026-12-23T24:00:00Z'],
+    ...(field==='merged'?[]:[['null',null],['missing',undefined]]),
+  ]){
+    test('timestamp schema rejects '+field+' '+name+' after one submission',async()=>{
+      const s=scenario('merge',{readback:({path,f,readbackPR,mergedEvent})=>{
+        if(path.endsWith('/pulls/7')){
+          // Keep the command valid through preflight; exercise the readback check itself.
+          if(field==='approval')f.event.comment.created_at=stamp;
+          return {...readbackPR(),merge_commit_sha:null,...(field==='merged'?{merged_at:stamp}:{})};
+        }
+        if(path===eventPath)return [{...mergedEvent(),...(field==='event'?{created_at:stamp}:{})}];
+      }});
+      await assert.rejects(s.invoke(),{message:'LIVE_MERGE_EVENT_TIME_CONFLICT'});
+      assert.equal(mutations(s).length,1);assert.equal(revoked(s),1);
+      assert.ok(!s.reports.some(x=>x[0]==='LIVE_MERGE_COMMITTED_SHA'));
+    });
+  }
+}
+for(const field of ['approval','event','merged']){
+  test('timestamp schema rejects normalized February 30 in '+field,async()=>{
+    const valid='2026-03-02T00:09:58Z',invalid='2026-02-30T00:09:58Z';
+    const s=scenario('merge',{readback:({path,f,readbackPR,mergedEvent})=>{
+      if(path.endsWith('/pulls/7')){
+        f.event.comment.created_at=field==='approval'?invalid:valid;
+        return {...readbackPR(),merge_commit_sha:null,merged_at:field==='merged'?invalid:valid};
+      }
+      if(path===eventPath)return [{...mergedEvent(),created_at:field==='event'?invalid:valid}];
+    }});
+    await assert.rejects(s.invoke(),{message:'LIVE_MERGE_EVENT_TIME_CONFLICT'});
+    assert.equal(mutations(s).length,1);assert.equal(revoked(s),1);
+    assert.ok(!s.reports.some(x=>x[0]==='LIVE_MERGE_COMMITTED_SHA'));
+  });
+}
+for(const [name,merged,occurred] of [
+  ['second precision','2026-12-24T00:09:58Z','2026-12-24T00:09:59Z'],
+  ['millisecond precision','2026-12-24T00:09:58.123Z','2026-12-24T00:09:59.456Z'],
+  ['equal causal boundary','2026-12-24T00:00:00Z','2026-12-24T00:00:00Z'],
+  ['null PR time',null,'2026-12-24T00:09:59Z'],
+  ['missing PR time',undefined,'2026-12-24T00:09:59Z'],
+]){
+  test('timestamp schema preserves '+name+' and never replays',async()=>{
+    const s=scenario('merge',{request:({method})=>method==='PUT'?{status:502,data:null}:undefined,
+      readback:({path,readbackPR,mergedEvent})=>path.endsWith('/pulls/7')?
+        {...readbackPR(),merge_commit_sha:null,merged_at:merged}:path===eventPath?
+          [{...mergedEvent(),created_at:occurred}]:undefined});
+    const result=await s.invoke();assert.equal(result.result,'BOT_PR_MERGED');
+    assert.equal(result.response,'reconciled');assert.equal(mutations(s).length,1);assert.equal(revoked(s),1);
+  });
+}
 for(const [name,change,code] of [
   ['missing events',()=>[], 'LIVE_MERGE_ACCEPTED_UNCONFIRMED'],
   ['invalid page',()=>({events:[]}), 'LIVE_MERGE_EVENTS_INCOMPLETE'],
