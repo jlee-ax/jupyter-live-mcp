@@ -1,0 +1,389 @@
+'use strict';
+const test=require('node:test');
+const assert=require('node:assert/strict');
+const fs=require('node:fs');
+const crypto=require('node:crypto');
+const {spawnSync}=require('node:child_process');
+const {execute,makeRequest,jwtForApp,constants:C}=require('./grace-live-runner.cjs');
+const {fixture:candidateFixture}=require('./grace-candidate-gate.test.cjs');
+const {liveFixture:mergeFixture}=require('./grace-approval-gate.test.cjs');
+const BOT={id:C.BOT_ID,login:C.BOT_LOGIN,type:'Bot'};
+const WEB_SIGNER={id:19864447,login:'web-flow',type:'User'};
+const SHA='e'.repeat(40), MERGED='9'.repeat(40);
+const TOKEN='fixture-app-token';
+
+function scenario(mode, overrides={}) {
+  const f=mode==='create'?candidateFixture():mergeFixture();
+  const rules=mode==='create'?mergeFixture():f;
+  const now=mode==='create'?f.now:()=>f.clock;
+  const base=f.env.GITHUB_SHA;
+  const title='Candidate review';
+  const tree=mode==='create'?'c'.repeat(40):f.commit.tree.sha;
+  const head=mode==='create'?SHA:f.pr.head.sha;
+  const branch=mode==='create'?'grace/candidate-'+'d'.repeat(32):f.pr.head.ref;
+  const calls=[],reads=[],reports=[],sleeps=[];
+  let keyReads=0,mints=0,prBody,creationComment,refSha=base,submitted=false;
+  const readbackPR=()=>({...structuredClone(f.pr),number:f.pr.number,state:'closed',draft:false,
+    merged:true,merge_commit_sha:MERGED,merged_by:BOT});
+  const readbackCommit=()=>({sha:MERGED,tree:{sha:tree},parents:[{sha:base}]});
+  const readbackDisplay=()=>({sha:MERGED,parents:[{sha:base}],author:BOT,committer:WEB_SIGNER,
+    commit:{tree:{sha:tree},verification:{verified:true,reason:'valid'}}});
+  const get=async path=>{
+    if(mode==='merge'&&submitted){
+      assert.equal(calls.at(-1)?.method,'DELETE','App token must be revoked before reconciliation');
+      reads.push(path);
+      if(overrides.readback){
+        const result=overrides.readback({path,reads,f,base,tree,head,readbackPR,readbackCommit,readbackDisplay});
+        if(result!==undefined)return result;
+      }
+      if(path===C.ROOT+'/pulls/'+f.pr.number)return readbackPR();
+      if(path===C.ROOT+'/git/commits/'+MERGED)return readbackCommit();
+      if(path===C.ROOT+'/commits/'+MERGED)return readbackDisplay();
+      if(path===C.ROOT+'/branches/main')return {commit:{sha:MERGED},protected:true};
+    }
+    return mode==='create'&&(path.includes('/rulesets/')||path.includes('/rules/branches/'))
+      ?rules.get(path):f.get(path);
+  };
+  const metadata={token:TOKEN,permissions:{...C.PERMISSIONS,metadata:'read'},expires_at:new Date(now()+3600000).toISOString()};
+  const mock=async(token,method,path,body)=>{
+    assert.equal(token,TOKEN);
+    calls.push({method,path,body});
+    if(mode==='merge'&&method==='PUT')submitted=true;
+    if (overrides.request) {
+      const result=overrides.request({token,method,path,body,f,calls,base,tree,head,branch});
+      if(result!==undefined)return result;
+    }
+    const ok=(status,data)=>({status,data});
+    if(method==='DELETE'&&path===C.REVOKE_PATH)return ok(204,null);
+    if(method==='GET'&&path==='/installation/repositories?per_page=100')
+      return ok(200,{total_count:1,repositories:[{id:C.REPO_ID,full_name:C.REPO}]});
+    if(mode==='create'){
+      if(method==='POST'&&path===C.GRAPHQL){
+        assert.equal(body.query,C.CREATE_COMMIT);
+        assert.deepEqual(body.variables.input,{branch:{repositoryNameWithOwner:C.REPO,branchName:branch},
+          expectedHeadOid:base,clientMutationId:branch.slice(16),
+          message:{headline:title},fileChanges:{additions:[{path:'tests/test_new.py',contents:Buffer.from('test\n').toString('base64')}]}});
+        assert.equal(refSha,base);refSha=head;
+        return ok(200,{data:{createCommitOnBranch:{clientMutationId:branch.slice(16),
+          commit:{oid:head,signature:{isValid:true,state:'VALID',wasSignedByGitHub:true}},
+          ref:{name:branch,target:{oid:head}}}}});
+      }
+      if(method==='GET'&&path===C.ROOT+'/git/commits/'+head)
+        return ok(200,{sha:head,tree:{sha:tree},parents:[{sha:base}]});
+      if(method==='GET'&&path===C.ROOT+'/commits/'+head)
+        return ok(200,{sha:head,author:BOT,committer:WEB_SIGNER,commit:{tree:{sha:tree},verification:{verified:true,reason:'valid'}}});
+      if(method==='POST'&&path===C.ROOT+'/git/refs'){
+        assert.deepEqual(body,{ref:'refs/heads/'+branch,sha:base});
+        f.routes['/git/matching-refs/heads/'+branch]=[{ref:body.ref}];
+        return ok(201,{ref:body.ref,object:{sha:base}});
+      }
+      if(method==='GET'&&path===C.ROOT+'/git/ref/heads/'+branch)
+        return ok(200,{ref:'refs/heads/'+branch,object:{sha:refSha}});
+      if(method==='POST'&&path===C.ROOT+'/pulls'){
+        assert.equal(body.head,branch);assert.equal(body.base,'main');assert.equal(body.draft,true);prBody=body.body;
+        f.routes['/pulls?state=all&head='+encodeURIComponent('jlee-ax:'+branch)+'&per_page=100']=[{number:10}];
+        return ok(201,{number:10});
+      }
+      if(method==='GET'&&path===C.ROOT+'/pulls/10')return ok(200,{number:10,state:'open',draft:true,merged:false,
+        head:{sha:head,ref:branch,repo:{id:C.REPO_ID}},base:{sha:base,ref:'main',repo:{id:C.REPO_ID}},user:BOT,body:prBody,title});
+      if(method==='POST'&&path===C.ROOT+'/issues/10/comments'){
+        assert.match(body.body,/^Grace maintainer creation receipt: head=[a-f0-9]{40} base=[a-f0-9]{40} tree=[a-f0-9]{40} manifest=[a-f0-9]{64} nonce=[a-f0-9]{32}$/);
+        creationComment={id:88,user:BOT,issue_url:'https://api.github.com'+C.ROOT+'/issues/10',body:body.body,
+          created_at:new Date(now()).toISOString(),updated_at:new Date(now()).toISOString(),performed_via_github_app:{id:C.APP_ID}};
+        return ok(201,creationComment);
+      }
+      if(method==='GET'&&path===C.ROOT+'/issues/comments/88')return ok(200,creationComment);
+    } else {
+      if(method==='PUT'&&path===C.ROOT+'/pulls/'+f.pr.number+'/merge'){
+        assert.deepEqual(body,{sha:head,merge_method:'squash'});
+        return ok(200,{merged:true,sha:MERGED});
+      }
+    }
+    throw new Error('UNEXPECTED_MOCK_CALL');
+  };
+  const invoke=()=>execute({env:f.env,event:f.event,get,request:mock,now,
+    report:(...x)=>reports.push(x),sleep:async ms=>{sleeps.push(ms);},
+    keyProvider:()=>{keyReads++;return Buffer.from('synthetic fixture, not a private key');},
+    mintToken:async()=>{mints++;if(overrides.onMint)overrides.onMint(f,metadata);return metadata;}});
+  return {f,rules,calls,reads,reports,sleeps,invoke,counts:()=>({keyReads,mints}),metadata};
+}
+const mutations=s=>s.calls.filter(c=>['POST','PUT'].includes(c.method));
+const revoked=s=>s.calls.filter(c=>c.method==='DELETE'&&c.path===C.REVOKE_PATH).length;
+test('E2E local: real candidate gates + mock App writes produce one bot PR; second delivery fails before key',async()=>{
+  const s=scenario('create');
+  const result=await s.invoke();
+  assert.equal(result.result,'BOT_PR_CREATED');
+  assert.deepEqual(mutations(s).map(c=>c.path),[C.ROOT+'/git/refs',C.GRAPHQL,C.ROOT+'/pulls',C.ROOT+'/issues/10/comments']);
+  assert.deepEqual(s.counts(),{keyReads:1,mints:1});assert.equal(revoked(s),1);
+  await assert.rejects(s.invoke(),{message:'BRANCH_ALREADY_EXISTS_OR_COLLIDES'});
+  assert.deepEqual(s.counts(),{keyReads:1,mints:1});assert.equal(mutations(s).length,4);
+});
+test('E2E local: real merge gates + mock App merge exact head, verify bot and one revoke',async()=>{
+  const s=scenario('merge'),result=await s.invoke();
+  assert.equal(result.result,'BOT_PR_MERGED');assert.equal(result.commit,MERGED);
+  assert.equal(mutations(s).length,1);assert.equal(mutations(s)[0].method,'PUT');
+  assert.equal(revoked(s),1);assert.deepEqual(s.counts(),{keyReads:1,mints:1});
+});
+for(const [mode,name,mutate] of [
+  ['create','nonowner',s=>s.f.event.sender.id++],
+  ['create','edited comment',s=>s.f.routes['/issues/comments/20'].updated_at=new Date(s.f.now()).toISOString()],
+  ['create','wrong main',s=>s.f.routes['/branches/main'].commit.sha='f'.repeat(40)],
+  ['create','rules changed',s=>s.rules.ruleset.updated_at='2027-01-01T00:00:00Z'],
+  ['merge','nonowner',s=>s.f.event.sender.id++],
+  ['merge','failed CI',s=>s.f.runs.workflow_runs[0].conclusion='failure'],
+  ['merge','forged check source',s=>s.f.checkRuns.check_runs[0].app.id=1],
+  ['merge','wrong head',s=>s.f.pr.head.sha='f'.repeat(40)],
+  ['merge','bypass granted',s=>s.f.ruleset.bypass_actors=[{actor_id:C.APP_ID}]],
+]){
+  test('E2E reject before key or token: '+mode+' '+name,async()=>{
+    const s=scenario(mode);mutate(s);await assert.rejects(s.invoke());
+    assert.deepEqual(s.counts(),{keyReads:0,mints:0});assert.equal(s.calls.length,0);
+  });
+}
+test('minted token with unexpected rights is revoked and no writes happen',async()=>{
+  const s=scenario('create',{onMint:(_f,m)=>m.permissions.workflows='write'});
+  await assert.rejects(s.invoke(),{message:'LIVE_TOKEN_SCOPE_INVALID'});
+  assert.equal(mutations(s).length,0);assert.equal(revoked(s),1);
+});
+test('wrong repository scope is revoked before writes',async()=>{
+  const s=scenario('create',{request:({path})=>path.startsWith('/installation/repositories')?
+    {status:200,data:{total_count:1,repositories:[{id:42,full_name:'wrong/repo'}]}}:undefined});
+  await assert.rejects(s.invoke(),{message:'LIVE_TOKEN_REPOSITORY_SCOPE_INVALID'});
+  assert.equal(mutations(s).length,0);assert.equal(revoked(s),1);
+});
+test('late candidate comment edit after mint prevents every write and revokes',async()=>{
+  const s=scenario('create',{onMint:f=>f.routes['/issues/comments/20'].body+='changed'});
+  await assert.rejects(s.invoke());assert.equal(mutations(s).length,0);assert.equal(revoked(s),1);
+});
+test('wrong bot commit identity leaves nonce branch only, no PR, and revokes',async()=>{
+  const s=scenario('create',{request:({method,path,head,tree})=>method==='GET'&&path.endsWith('/commits/'+head)&&!path.includes('/git/')?
+    {status:200,data:{sha:head,author:{id:12,login:'not-bot'},committer:WEB_SIGNER,commit:{tree:{sha:tree},verification:{verified:true,reason:'valid'}}}}:undefined});
+  await assert.rejects(s.invoke(),{message:'COMMIT_NOT_BOT_AUTHORED'});
+  assert.equal(mutations(s).length,2);assert.equal(revoked(s),1);
+});
+test('base moves after commit creation; leave nonce branch and stop',async()=>{
+  const s=scenario('create',{request:({method,path,f})=>{
+    if(method==='POST'&&path===C.GRAPHQL)f.routes['/branches/main'].commit.sha='f'.repeat(40);
+  }});
+  await assert.rejects(s.invoke());assert.equal(mutations(s).length,2);assert.equal(revoked(s),1);
+});
+test('ref already exists at write (race); no update, retry, or PR',async()=>{
+  const s=scenario('create',{request:({method,path})=>method==='POST'&&path.endsWith('/git/refs')?{status:422,data:null}:undefined});
+  await assert.rejects(s.invoke(),{message:'LIVE_API_POST_HTTP_422'});
+  assert.equal(mutations(s).length,1);assert.equal(revoked(s),1);
+});
+test('PR creation denied after ref; no cleanup or retry; revoke',async()=>{
+  const s=scenario('create',{request:({method,path})=>method==='POST'&&path.endsWith('/pulls')?{status:403,data:null}:undefined});
+  await assert.rejects(s.invoke(),{message:'LIVE_API_POST_HTTP_403'});
+  assert.equal(mutations(s).length,3);assert.equal(revoked(s),1);
+});
+test('late merge CI failure after mint prevents merge and revokes',async()=>{
+  const s=scenario('merge',{onMint:f=>f.runs.workflow_runs[0].conclusion='failure'});
+  await assert.rejects(s.invoke());assert.equal(mutations(s).length,0);assert.equal(revoked(s),1);
+});
+test('merge conflict is one-shot, revoked, no retry',async()=>{
+  const s=scenario('merge',{request:({method})=>method==='PUT'?{status:409,data:null}:undefined});
+  await assert.rejects(s.invoke(),{message:'LIVE_API_PUT_HTTP_409'});
+  assert.equal(mutations(s).length,1);assert.equal(revoked(s),1);
+});
+test('merge readback tolerates stale PR and main, no new App-token calls or repeated PUT',async()=>{
+  let prReads=0,mainReads=0;
+  const s=scenario('merge',{readback:({path,base,f})=>{
+    if(path.endsWith('/pulls/7')&&++prReads===1)return {...f.pr,merged:false};
+    if(path.endsWith('/branches/main')&&++mainReads===1)return {commit:{sha:base},protected:true};
+  }});
+  const r=await s.invoke();
+  assert.equal(r.result,'BOT_PR_MERGED');assert.equal(r.response,'accepted');
+  assert.deepEqual(s.sleeps,[1000,2000]);assert.equal(mutations(s).length,1);assert.equal(revoked(s),1);
+  assert.deepEqual(s.reports[0],['LIVE_MERGE_ACCEPTED_SHA',MERGED]);
+  assert.deepEqual(s.reports[1],['LIVE_APP_TOKEN_REVOKED']);
+});
+test('merge transport response lost after commit: read-only exact proof reconciles without PUT replay',async()=>{
+  const s=scenario('merge',{request:({method})=>{if(method==='PUT')throw new Error('simulated transport loss');}});
+  const r=await s.invoke();assert.equal(r.result,'BOT_PR_MERGED');assert.equal(r.response,'reconciled');
+  assert.equal(r.commit,MERGED);assert.equal(mutations(s).length,1);assert.equal(revoked(s),1);
+  assert.deepEqual(s.reports[0],['LIVE_MERGE_RESPONSE_UNCERTAIN']);
+});
+test('merge response HTTP 502 reconciles only by independent read-only proof',async()=>{
+  const s=scenario('merge',{request:({method})=>method==='PUT'?{status:502,data:null}:undefined});
+  assert.equal((await s.invoke()).response,'reconciled');assert.equal(mutations(s).length,1);assert.equal(revoked(s),1);
+});
+test('transient read errors and missing merge actor recover through bounded GET only',async()=>{
+  let prReads=0,commitReads=0;
+  const s=scenario('merge',{readback:({path,readbackPR})=>{
+    if(path.endsWith('/pulls/7')&&++prReads===1)return {...readbackPR(),merged_by:null};
+    if(path.endsWith('/git/commits/'+MERGED)&&++commitReads===1)throw new Error('simulated replica lag');
+  }});
+  assert.equal((await s.invoke()).result,'BOT_PR_MERGED');assert.equal(mutations(s).length,1);assert.equal(revoked(s),1);
+  assert.deepEqual(s.sleeps,[1000,2000]);
+});
+for(const [accepted,code] of [[true,'LIVE_MERGE_ACCEPTED_UNCONFIRMED'],[false,'LIVE_MERGE_OUTCOME_UNCONFIRMED']]){
+  test('bounded stale PR readback: '+code+'; no false success or replay',async()=>{
+    const s=scenario('merge',{request:({method})=>{if(method==='PUT'&&!accepted)throw new Error('simulated timeout');},
+      readback:({path,f})=>path.endsWith('/pulls/7')?{...f.pr,merged:false}:undefined});
+    await assert.rejects(s.invoke(),{message:code});assert.equal(mutations(s).length,1);assert.equal(revoked(s),1);
+    assert.deepEqual(s.sleeps,[1000,2000,4000,6000]);assert.equal(s.reads.length,5);
+    assert.ok(s.reports.every(x=>x[0]!=='LIVE_MERGE_COMMITTED_SHA'));
+  });
+}
+for(const [name,readback,code] of [
+  ['wrong actor',({path,readbackPR})=>path.endsWith('/pulls/7')?{...readbackPR(),merged_by:{id:12,login:'wrong'}}:undefined,'LIVE_MERGE_ACTOR_CONFLICT'],
+  ['wrong PR head',({path,readbackPR})=>path.endsWith('/pulls/7')?{...readbackPR(),head:{...readbackPR().head,sha:SHA}}:undefined,'LIVE_MERGE_PR_TUPLE_CONFLICT'],
+  ['wrong PR base',({path,readbackPR})=>path.endsWith('/pulls/7')?{...readbackPR(),base:{...readbackPR().base,sha:SHA}}:undefined,'LIVE_MERGE_PR_TUPLE_CONFLICT'],
+  ['wrong PR repo',({path,readbackPR})=>path.endsWith('/pulls/7')?{...readbackPR(),head:{...readbackPR().head,repo:{id:12}}}:undefined,'LIVE_MERGE_PR_TUPLE_CONFLICT'],
+  ['wrong merge SHA',({path,readbackPR})=>path.endsWith('/pulls/7')?{...readbackPR(),merge_commit_sha:SHA}:undefined,'LIVE_MERGE_SHA_CONFLICT'],
+  ['wrong commit tree',({path,readbackCommit})=>path.endsWith('/git/commits/'+MERGED)?{...readbackCommit(),tree:{sha:'f'.repeat(40)}}:undefined,'LIVE_MERGE_COMMIT_CONFLICT'],
+  ['wrong commit parent',({path,readbackCommit})=>path.endsWith('/git/commits/'+MERGED)?{...readbackCommit(),parents:[{sha:SHA}]}:undefined,'LIVE_MERGE_COMMIT_CONFLICT'],
+  ['wrong display parent',({path,readbackDisplay})=>path.endsWith('/commits/'+MERGED)&&!path.includes('/git/')?{...readbackDisplay(),parents:[{sha:SHA}]}:undefined,'LIVE_MERGE_DISPLAY_CONFLICT'],
+  ['wrong commit author',({path,readbackDisplay})=>path.endsWith('/commits/'+MERGED)&&!path.includes('/git/')?{...readbackDisplay(),author:{id:12,login:'wrong'}}:undefined,'LIVE_MERGE_ATTRIBUTION_CONFLICT'],
+  ['wrong signing evidence',({path,readbackDisplay})=>path.endsWith('/commits/'+MERGED)&&!path.includes('/git/')?{...readbackDisplay(),commit:{...readbackDisplay().commit,verification:{verified:false,reason:'unsigned'}}}:undefined,'LIVE_MERGE_ATTRIBUTION_CONFLICT'],
+  ['main moved again',({path})=>path.endsWith('/branches/main')?{commit:{sha:SHA},protected:true}:undefined,'LIVE_MERGE_COMMITTED_MAIN_CHANGED'],
+  ['main unprotected',({path})=>path.endsWith('/branches/main')?{commit:{sha:MERGED},protected:false}:undefined,'LIVE_MERGE_COMMITTED_MAIN_UNPROTECTED'],
+  ['rules changed',({path,f})=>path.includes('/rulesets/')?{...f.ruleset,bypass_actors:[{actor_id:C.APP_ID}]}:undefined,'LIVE_MERGE_COMMITTED_RULES_UNCONFIRMED'],
+]){
+  test('merge readback fails closed: '+name,async()=>{
+    const s=scenario('merge',{readback});await assert.rejects(s.invoke(),{message:code});
+    assert.equal(mutations(s).length,1);assert.equal(revoked(s),1);assert.equal(s.sleeps.length,0);
+  });
+}
+test('verified commit with persistently stale main is distinct from unknown commit',async()=>{
+  const s=scenario('merge',{readback:({path,base})=>path.endsWith('/branches/main')?
+    {commit:{sha:base},protected:true}:undefined});
+  await assert.rejects(s.invoke(),{message:'LIVE_MERGE_COMMITTED_MAIN_UNCONFIRMED'});
+  assert.equal(mutations(s).length,1);assert.equal(revoked(s),1);
+  assert.equal(s.reports.filter(x=>x[0]==='LIVE_MERGE_COMMITTED_SHA').length,1);
+});
+test('duplicate delivery after successful reconciliation cannot mint or submit again',async()=>{
+  const s=scenario('merge');await s.invoke();await assert.rejects(s.invoke());
+  assert.deepEqual(s.counts(),{keyReads:1,mints:1});assert.equal(mutations(s).length,1);assert.equal(revoked(s),1);
+});
+test('uncertain response cannot switch to a different observed result SHA after read lag',async()=>{
+  let reads=0;
+  const s=scenario('merge',{request:({method})=>method==='PUT'?{status:502,data:null}:undefined,
+    readback:({path,readbackPR})=>{
+      if(path.endsWith('/pulls/7')&&++reads>1)return {...readbackPR(),merge_commit_sha:SHA};
+      if(path.endsWith('/git/commits/'+MERGED))throw new Error('simulated read lag');
+    }});
+  await assert.rejects(s.invoke(),{message:'LIVE_MERGE_SHA_CONFLICT'});assert.equal(mutations(s).length,1);assert.equal(revoked(s),1);
+});
+test('revocation error is reported without retry or false completion',async()=>{
+  const s=scenario('merge',{request:({method})=>method==='DELETE'?{status:503,data:null}:undefined});
+  await assert.rejects(s.invoke(),{message:'LIVE_TOKEN_REVOCATION_UNCONFIRMED'});
+  assert.equal(mutations(s).length,1);assert.equal(revoked(s),1);assert.equal(s.reads.length,0);
+});
+
+test('PR creation compare race is detected after mutation with no provenance receipt or retry',async()=>{
+  const s=scenario('create',{request:({method,path})=>method==='GET'&&path.endsWith('/pulls/10')?
+    {status:200,data:{number:10,state:'open',draft:true,merged:false,head:{sha:'f'.repeat(40)}}}:undefined});
+  await assert.rejects(s.invoke(),{message:'LIVE_PR_IDENTITY_OR_TUPLE_INVALID'});
+  assert.equal(mutations(s).length,3);assert.equal(revoked(s),1);
+});
+test('App receipt creation denied; leave draft unmergeable by this controller and revoke',async()=>{
+  const s=scenario('create',{request:({method,path})=>method==='POST'&&path.endsWith('/issues/10/comments')?
+    {status:403,data:null}:undefined});
+  await assert.rejects(s.invoke(),{message:'LIVE_API_POST_HTTP_403'});
+  assert.equal(mutations(s).length,4);assert.equal(revoked(s),1);
+});
+test('receipt readback forged user fails; no successful creation result',async()=>{
+  const s=scenario('create',{request:({method,path})=>method==='GET'&&path.endsWith('/issues/comments/88')?
+    {status:200,data:{id:88,user:{id:12,login:'wrong'}}}:undefined});
+  await assert.rejects(s.invoke(),{message:'LIVE_CREATION_RECEIPT_INVALID'});
+  assert.equal(mutations(s).length,4);assert.equal(revoked(s),1);
+});
+test('transport deadline blocks ordinary calls but reserves a revocation window',async()=>{
+  let clock=100, calls=0;
+  const request=makeRequest(async(_url,opts)=>{
+    calls++;assert.equal(opts.method,'DELETE');return {status:204,ok:true};
+  },()=>clock);
+  clock+=120001;
+  await assert.rejects(request(TOKEN,'GET',C.ROOT+'/pulls/7'),{message:'LIVE_API_TIME_BUDGET_EXCEEDED'});
+  assert.deepEqual(await request(TOKEN,'DELETE',C.REVOKE_PATH),{status:204,data:null});
+  clock+=20000;
+  await assert.rejects(request(TOKEN,'DELETE',C.REVOKE_PATH),{message:'LIVE_API_TIME_BUDGET_EXCEEDED'});
+  assert.equal(calls,1);
+});
+
+test('GraphQL expected head CAS refusal leaves nonce branch, no PR, revokes once',async()=>{
+  const s=scenario('create',{request:({method,path})=>method==='POST'&&path===C.GRAPHQL?
+    {status:200,data:{errors:[{type:'CONFLICT'}]}}:undefined});
+  await assert.rejects(s.invoke(),{message:'LIVE_GRAPHQL_COMMIT_NOT_CONFIRMED'});
+  assert.equal(mutations(s).length,2);assert.equal(revoked(s),1);
+});
+for(const [name,mutate,code] of [
+  ['wrong GraphQL nonce',r=>r.clientMutationId='wrong','LIVE_GRAPHQL_REF_RESULT_INVALID'],
+  ['wrong returned ref',r=>r.ref.name='main','LIVE_GRAPHQL_REF_RESULT_INVALID'],
+  ['wrong returned ref head',r=>r.ref.target.oid='f'.repeat(40),'LIVE_GRAPHQL_REF_RESULT_INVALID'],
+  ['missing signing proof',r=>r.commit.signature=null,'LIVE_GRAPHQL_SIGNATURE_INVALID'],
+  ['invalid signing proof',r=>r.commit.signature.isValid=false,'LIVE_GRAPHQL_SIGNATURE_INVALID'],
+  ['not GitHub-signed',r=>r.commit.signature.wasSignedByGitHub=false,'LIVE_GRAPHQL_SIGNATURE_INVALID'],
+]){
+  test('GraphQL commit rejects '+name+' and never opens PR',async()=>{
+    const s=scenario('create',{request:({method,path,head,branch})=>{
+      if(method!=='POST'||path!==C.GRAPHQL)return;
+      const r={clientMutationId:branch.slice(16),commit:{oid:head,signature:{isValid:true,state:'VALID',wasSignedByGitHub:true}},ref:{name:branch,target:{oid:head}}};
+      mutate(r);return {status:200,data:{data:{createCommitOnBranch:r}}};
+    }});
+    await assert.rejects(s.invoke(),{message:code});assert.equal(mutations(s).length,2);assert.equal(revoked(s),1);
+  });
+}
+test('signed GraphQL commit with wrong actual tree stops before PR',async()=>{
+  const s=scenario('create',{request:({method,path,head,base})=>method==='GET'&&path.endsWith('/git/commits/'+head)?
+    {status:200,data:{sha:head,tree:{sha:'f'.repeat(40)},parents:[{sha:base}]}}:undefined});
+  await assert.rejects(s.invoke(),{message:'LIVE_COMMIT_TREE_INVALID'});assert.equal(mutations(s).length,2);assert.equal(revoked(s),1);
+});
+test('changed main after nonce branch creation stops before GraphQL mutation',async()=>{
+  const s=scenario('create',{request:({method,path,f})=>{if(method==='POST'&&path.endsWith('/git/refs'))f.routes['/branches/main'].commit.sha='f'.repeat(40)}});
+  await assert.rejects(s.invoke());assert.equal(mutations(s).length,1);assert.equal(revoked(s),1);
+});
+test('transport permits only fixed GraphQL mutation, bounded exact repo nonce branch and additions',async()=>{
+  const valid={query:C.CREATE_COMMIT,variables:{input:{branch:{repositoryNameWithOwner:C.REPO,branchName:'grace/candidate-'+'d'.repeat(32)},expectedHeadOid:SHA,clientMutationId:'d'.repeat(32),message:{headline:'Fix behavior'},fileChanges:{additions:[{path:'tests/test_new.py',contents:'dGVzdAo='}]}}}};
+  let network=0;
+  const request=makeRequest(async(url,opts)=>{network++;assert.equal(url,'https://api.github.com/graphql');assert.deepEqual(JSON.parse(opts.body),valid);return {status:200,ok:true,json:async()=>({data:{}})}});
+  for(const edit of [
+    x=>x.query='mutation { deleteRef }',
+    x=>x.variables.input.branch.repositoryNameWithOwner='other/repo',
+    x=>x.variables.input.branch.branchName='main',
+    x=>x.variables.input.expectedHeadOid='short',
+    x=>x.variables.input.clientMutationId='f'.repeat(32),
+    x=>x.variables.input.message.body='extra',
+    x=>x.variables.input.fileChanges.deletions=[{path:'tests/test_new.py'}],
+    x=>x.variables.input.fileChanges.additions[0].path='.github/workflows/evil.yml',
+    x=>x.variables.input.fileChanges.additions[0].contents='dGVzdAo',
+    x=>x.variables.input.fileChanges.additions.push({...x.variables.input.fileChanges.additions[0]})
+  ]){
+    const bad=structuredClone(valid);edit(bad);await assert.rejects(request(TOKEN,'POST',C.GRAPHQL,bad));
+  }
+  assert.equal(network,0);
+  await assert.rejects(request(TOKEN,'POST',C.ROOT+'/git/commits',{}));
+  assert.equal(network,0);
+  await request(TOKEN,'POST',C.GRAPHQL,valid);assert.equal(network,1);
+});
+test('JWT signature and bounded lifetime with synthetic in-memory key only',()=>{
+  const {privateKey,publicKey}=crypto.generateKeyPairSync('rsa',{modulusLength:2048});
+  const t=1800000000000, jwt=jwtForApp(privateKey,()=>t);
+  const [h,p,sig]=jwt.split('.');
+  assert.deepEqual(JSON.parse(Buffer.from(h,'base64url')),{alg:'RS256',typ:'JWT'});
+  assert.deepEqual(JSON.parse(Buffer.from(p,'base64url')),{iat:t/1000-60,exp:t/1000+540,iss:String(C.APP_ID)});
+  assert.ok(crypto.verify('RSA-SHA256',Buffer.from(h+'.'+p),publicKey,Buffer.from(sig,'base64url')));
+});
+test('transport rejects other repository, direct main ref update, and wrong branch/method without any network',async()=>{
+  let network=0;
+  const request=makeRequest(async()=>{network++;throw new Error('unexpected network')});
+  for(const [method,path,body] of [
+    ['GET','/repos/other/repo/pulls/1'],['PATCH',C.ROOT+'/git/refs/heads/main',{sha:SHA}],
+    ['POST',C.ROOT+'/git/refs',{ref:'refs/heads/main',sha:SHA}],
+    ['POST',C.ROOT+'/pulls',{head:'other',base:'main',draft:true}],
+    ['PUT',C.ROOT+'/pulls/7/merge',{sha:SHA,merge_method:'merge'}],
+    ['POST',C.ROOT+'/actions/workflows/x/dispatches',{}],
+  ]) await assert.rejects(request(TOKEN,method,path,body));
+  assert.equal(network,0);
+});
+test('workflow exact immutable loader, no candidate checkout, no key until validated execute step',()=>{
+  const content=fs.readFileSync('.github/workflows/grace-maintainer-live.yml','utf8');
+  const expected="name: Grace maintainer live controller\non:\n  issue_comment:\n    types: [created]\n\npermissions:\n  contents: read\n  pull-requests: read\n  issues: read\n  actions: read\n  checks: read\n  statuses: read\n\njobs:\n  preflight:\n    if: >-\n      false &&\n      github.repository_id == '1412646681' &&\n      github.event.repository.owner.id == 298689536 &&\n      github.event.sender.id == 298689536 &&\n      github.run_attempt == '1' &&\n      (\n        (github.event.issue.number == 6 && github.event.issue.id == 7238728226 &&\n         !github.event.issue.pull_request && startsWith(github.event.comment.body, '/grace-maintainer create ')) ||\n        (github.event.issue.pull_request && startsWith(github.event.comment.body, '/grace-maintainer merge '))\n      )\n    runs-on: ubuntu-latest\n    timeout-minutes: 5\n    steps:\n      - name: Load immutable trusted controller (no candidate checkout)\n        env:\n          GH_TOKEN: ${{ github.token }}\n        shell: bash\n        run: |\n          set -euo pipefail\n          [[ \"$GITHUB_SHA\" =~ ^[a-f0-9]{40}$ ]]\n          [[ \"$GITHUB_REF\" == refs/heads/main ]]\n          [[ \"$GITHUB_REPOSITORY\" == jlee-ax/jupyter-live-mcp ]]\n          dir=\"$RUNNER_TEMP/grace-live-trusted\"\n          mkdir -m 700 -- \"$dir\"\n          for file in grace-approval-gate.cjs grace-merge-gate.cjs grace-candidate-gate.cjs grace-live-runner.cjs; do\n            curl --fail --silent --show-error --max-time 30 \\\n              --header \"Authorization: Bearer $GH_TOKEN\" \\\n              --header \"Accept: application/vnd.github.raw+json\" \\\n              --header \"X-GitHub-Api-Version: 2026-03-10\" \\\n              --output \"$dir/$file\" \\\n              \"https://api.github.com/repos/jlee-ax/jupyter-live-mcp/contents/.github/scripts/$file?ref=$GITHUB_SHA\"\n          done\n      - name: Validate owner command and exact evidence (no key)\n        env:\n          GH_TOKEN: ${{ github.token }}\n        run: node \"$RUNNER_TEMP/grace-live-trusted/grace-live-runner.cjs\" preflight\n\n  execute:\n    needs: preflight\n    # Serialize writes; if GitHub replaces a pending run, no retry is allowed.\n    concurrency:\n      group: grace-maintainer-jupyter\n      cancel-in-progress: false\n    if: needs.preflight.result == 'success'\n    runs-on: ubuntu-latest\n    timeout-minutes: 10\n    environment: grace-maintainer\n    steps:\n      - name: Independently load trusted controller at event main SHA\n        env:\n          GH_TOKEN: ${{ github.token }}\n        shell: bash\n        run: |\n          set -euo pipefail\n          [[ \"$GITHUB_SHA\" =~ ^[a-f0-9]{40}$ ]]\n          [[ \"$GITHUB_REF\" == refs/heads/main ]]\n          [[ \"$GITHUB_REPOSITORY\" == jlee-ax/jupyter-live-mcp ]]\n          dir=\"$RUNNER_TEMP/grace-live-trusted\"\n          mkdir -m 700 -- \"$dir\"\n          for file in grace-approval-gate.cjs grace-merge-gate.cjs grace-candidate-gate.cjs grace-live-runner.cjs; do\n            curl --fail --silent --show-error --max-time 30 \\\n              --header \"Authorization: Bearer $GH_TOKEN\" \\\n              --header \"Accept: application/vnd.github.raw+json\" \\\n              --header \"X-GitHub-Api-Version: 2026-03-10\" \\\n              --output \"$dir/$file\" \\\n              \"https://api.github.com/repos/jlee-ax/jupyter-live-mcp/contents/.github/scripts/$file?ref=$GITHUB_SHA\"\n          done\n      - name: Repeat preflight without key\n        env:\n          GH_TOKEN: ${{ github.token }}\n        run: node \"$RUNNER_TEMP/grace-live-trusted/grace-live-runner.cjs\" preflight\n      - name: Execute one exact operation and revoke App token\n        env:\n          GH_TOKEN: ${{ github.token }}\n          GRACE_APP_KEY: ${{ secrets.GRACE_MAINTAINER_PRIVATE_KEY }}\n        run: node \"$RUNNER_TEMP/grace-live-trusted/grace-live-runner.cjs\" execute\n";
+  assert.equal(content,expected,'review required for workflow change');
+  assert.equal((content.match(/secrets\.GRACE_MAINTAINER_PRIVATE_KEY/g)||[]).length,1);
+  const blocks=[...content.matchAll(/        run: \|\n((?: {10}.*\n)+)/g)].map(m=>m[1].split('\n').map(l=>l.slice(10)).join('\n'));
+  assert.equal(blocks.length,2);assert.equal(blocks[0],blocks[1]);
+  for(const script of blocks)assert.equal(spawnSync('bash',['-n'],{input:script}).status,0);
+});

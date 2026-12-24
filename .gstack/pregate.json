@@ -1,0 +1,14 @@
+{
+  "$schema": "https://github.com/garrytan/gstack/blob/main/docs/pregate.md#pregate-v1",
+  "dependencies": {
+    "src/jupyter_live_mcp/saved_sessions.py": [
+      "tests/test_session_control.py"
+    ],
+    ".github/scripts/grace-merge-gate.cjs": [
+      ".github/scripts/grace-approval-gate.test.cjs"
+    ],
+    ".github/workflows/grace-*.yml": [
+      ".github/scripts/grace-approval-gate.test.cjs"
+    ]
+  }
+}

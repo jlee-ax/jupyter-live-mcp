@@ -1,0 +1,43 @@
+name: Grace maintainer evidence validator
+on:
+  issue_comment:
+    types: [created]
+
+permissions:
+  contents: read
+  pull-requests: read
+  issues: read
+  actions: read
+
+jobs:
+  validate:
+    # Fast reject before allocating a runner. Full parsing happens in the trusted script.
+    if: >-
+      github.repository_id == '1412646681' &&
+      github.event.repository.owner.id == 298689536 &&
+      github.event.sender.id == 298689536 &&
+      github.run_attempt == '1' &&
+      github.event.issue.pull_request &&
+      startsWith(github.event.comment.body, '/grace-maintainer validate ')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Validate exact PR evidence (never merge)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_SHA" =~ ^[a-f0-9]{40}$ ]]
+          [[ "$GITHUB_REF" == refs/heads/main ]]
+          [[ "$GITHUB_REPOSITORY" == jlee-ax/jupyter-live-mcp ]]
+          script=$(mktemp --suffix=.cjs)
+          trap 'rm -f -- "$script"' EXIT
+          curl --fail --silent --show-error --max-time 30 \
+            --header "Authorization: Bearer $GH_TOKEN" \
+            --header "Accept: application/vnd.github.raw+json" \
+            --header "X-GitHub-Api-Version: 2022-11-28" \
+            --output "$script" \
+            "https://api.github.com/repos/jlee-ax/jupyter-live-mcp/contents/.github/scripts/grace-approval-gate.cjs?ref=$GITHUB_SHA"
+          # The loader retrieves only the validator at the event's trusted default-branch commit.
+          node "$script"

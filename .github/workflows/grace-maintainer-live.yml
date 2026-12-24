@@ -1,0 +1,92 @@
+name: Grace maintainer live controller
+on:
+  issue_comment:
+    types: [created]
+
+permissions:
+  contents: read
+  pull-requests: read
+  issues: read
+  actions: read
+  checks: read
+  statuses: read
+
+jobs:
+  preflight:
+    if: >-
+      false &&
+      github.repository_id == '1412646681' &&
+      github.event.repository.owner.id == 298689536 &&
+      github.event.sender.id == 298689536 &&
+      github.run_attempt == '1' &&
+      (
+        (github.event.issue.number == 6 && github.event.issue.id == 7238728226 &&
+         !github.event.issue.pull_request && startsWith(github.event.comment.body, '/grace-maintainer create ')) ||
+        (github.event.issue.pull_request && startsWith(github.event.comment.body, '/grace-maintainer merge '))
+      )
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Load immutable trusted controller (no candidate checkout)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_SHA" =~ ^[a-f0-9]{40}$ ]]
+          [[ "$GITHUB_REF" == refs/heads/main ]]
+          [[ "$GITHUB_REPOSITORY" == jlee-ax/jupyter-live-mcp ]]
+          dir="$RUNNER_TEMP/grace-live-trusted"
+          mkdir -m 700 -- "$dir"
+          for file in grace-approval-gate.cjs grace-merge-gate.cjs grace-candidate-gate.cjs grace-live-runner.cjs; do
+            curl --fail --silent --show-error --max-time 30 \
+              --header "Authorization: Bearer $GH_TOKEN" \
+              --header "Accept: application/vnd.github.raw+json" \
+              --header "X-GitHub-Api-Version: 2026-03-10" \
+              --output "$dir/$file" \
+              "https://api.github.com/repos/jlee-ax/jupyter-live-mcp/contents/.github/scripts/$file?ref=$GITHUB_SHA"
+          done
+      - name: Validate owner command and exact evidence (no key)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node "$RUNNER_TEMP/grace-live-trusted/grace-live-runner.cjs" preflight
+
+  execute:
+    needs: preflight
+    # Serialize writes; if GitHub replaces a pending run, no retry is allowed.
+    concurrency:
+      group: grace-maintainer-jupyter
+      cancel-in-progress: false
+    if: needs.preflight.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: grace-maintainer
+    steps:
+      - name: Independently load trusted controller at event main SHA
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_SHA" =~ ^[a-f0-9]{40}$ ]]
+          [[ "$GITHUB_REF" == refs/heads/main ]]
+          [[ "$GITHUB_REPOSITORY" == jlee-ax/jupyter-live-mcp ]]
+          dir="$RUNNER_TEMP/grace-live-trusted"
+          mkdir -m 700 -- "$dir"
+          for file in grace-approval-gate.cjs grace-merge-gate.cjs grace-candidate-gate.cjs grace-live-runner.cjs; do
+            curl --fail --silent --show-error --max-time 30 \
+              --header "Authorization: Bearer $GH_TOKEN" \
+              --header "Accept: application/vnd.github.raw+json" \
+              --header "X-GitHub-Api-Version: 2026-03-10" \
+              --output "$dir/$file" \
+              "https://api.github.com/repos/jlee-ax/jupyter-live-mcp/contents/.github/scripts/$file?ref=$GITHUB_SHA"
+          done
+      - name: Repeat preflight without key
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node "$RUNNER_TEMP/grace-live-trusted/grace-live-runner.cjs" preflight
+      - name: Execute one exact operation and revoke App token
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GRACE_APP_KEY: ${{ secrets.GRACE_MAINTAINER_PRIVATE_KEY }}
+        run: node "$RUNNER_TEMP/grace-live-trusted/grace-live-runner.cjs" execute
