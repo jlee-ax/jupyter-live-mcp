@@ -19,19 +19,21 @@ codex mcp add jupyterLive -- jupyter-live-mcp serve
 
 ## Architecture
 
-The controller runs in a dedicated tool environment managed by `uv` so that the Python environment can be selected before Jupyter starts. The Jupyter server, MCP backend, and notebook kernel run with the selected Python interpreter.
+The controller runs in a dedicated tool environment managed by `uv` so that the Python environment can be selected before Jupyter starts. The Jupyter server, MCP backend, and notebook kernel run with the selected Python interpreter. The controller creates private session state on the local filesystem and accesses Jupyter through authenticated loopback REST as well as the MCP backend. `session_info` returns a clean URL and the local token-file path, not the token contents; the host credential-aware browser workflow opens JupyterLab when available. The MCP server itself does not open a browser.
 
 ```mermaid
 flowchart TB
     User["User"]
     subgraph CodexApp["Codex app"]
         Codex["Chat / MCP client"]
-        Browser["In-app browser<br/>JupyterLab"]
+        Browser["JupyterLab in-app browser<br/>Host credential workflow"]
     end
 
     subgraph ToolEnv["uv-managed tool environment"]
-        Controller["Jupyter Live MCP Controller<br/>Discover / Inspect / Start"]
+        Controller["Jupyter Live MCP Controller<br/>Discover / Inspect / Start / Stop"]
     end
+
+    CLI["Separate uv session CLI<br/>sessions / stop"]
 
     subgraph AnalysisEnv["User-selected Python environment"]
         Backend["Datalayer Jupyter MCP Backend"]
@@ -39,14 +41,24 @@ flowchart TB
         Kernel["Python Kernel"]
     end
 
-    User <-->|"Select Python"| Codex
-    Codex -->|"Open JupyterLab"| Browser
+    State["Persistent private local state<br/>session.json (nonsecret), token,<br/>config / kernelspec"]
+    Project["Selected project filesystem<br/>.ipynb files"]
+
+    User <-->|"Select Python / notebook tools"| Codex
+    User <-->|"Explicit sessions / stop"| CLI
     Codex <-->|"MCP / STDIO"| Controller
-    Controller -->|"Start session"| Server
+    Codex -->|"session_info: URL + token_file path"| Browser
+    Browser -->|"Host credential file access"| State
+    Controller -->|"Write state / clear token on stop"| State
+    Controller <-->|"Process launch / stop<br/>Direct authenticated REST: readiness,<br/>kernels, notebooks"| Server
     Controller <-->|"MCP / STDIO"| Backend
-    Backend <-->|"Token authentication<br/>HTTP / WebSocket"| Server
+    Backend <-->|"Token-authenticated<br/>HTTP / WebSocket"| Server
     Browser <-->|"Authenticated HTTP / WebSocket"| Server
-    Server -->|"Start kernel"| Kernel
+    State -->|"Config / token / kernelspec"| Server
+    CLI -->|"sessions: metadata + marker<br/>stop: validate / clear token"| State
+    CLI <-->|"Authenticated HTTP:<br/>POST shutdown / GET status"| Server
+    Server <-->|"Kernel start / execution / results"| Kernel
+    Server <-->|"Read / write notebooks"| Project
 ```
 
 ## Python environments
@@ -67,7 +79,7 @@ Dependencies are checked in the selected environment. Environment creation and p
 
 ## Session management
 
-Jupyter and its kernels remain running after the MCP connection closes. A new MCP connection does not automatically reconnect to an existing session. Stop the existing Jupyter session before changing environments.
+Jupyter, its kernels, and private saved session state remain after the MCP connection closes; a new connection does not automatically reconnect to a preserved session. Use `stop_session` to explicitly stop a connected session before changing environments. Use the separate CLI for a preserved session after disconnecting. The `sessions` command lists readable saved metadata whose token marker exists; it does not prove the corresponding server is alive. `stop` validates the selected state and token before authenticated loopback shutdown and status polling, and removes the token only after shutdown is confirmed.
 
 ```sh
 jupyter-live-mcp sessions
