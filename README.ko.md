@@ -17,6 +17,12 @@ uv tool install git+https://github.com/jlee-ax/jupyter-live-mcp@main
 codex mcp add jupyterLive -- jupyter-live-mcp serve
 ```
 
+### 함께 사용할 수 있는 프로젝트: Codex Memory Agent
+
+[Codex Memory Agent](https://github.com/jlee-ax/codex-memory-agent)는 Python 또는 Jupyter에서 로컬 Codex 계정 세션에 연결하고, 분류 체계의 정의·항목별 분류 결과·진행 상태를 영속 SQLite 메모리에 저장합니다. Jupyter Live MCP는 노트북 편집과 실행을 담당합니다. 장시간 텍스트 분류 분석에서 확정된 판단은 SQLite에 남으며, 커널을 재시작한 뒤 동일한 원문·프롬프트·저장 위치로 작업을 다시 시작하면 이어서 진행할 수 있습니다.
+
+Jupyter Live MCP의 필수 의존성이 아닌 선택 패키지입니다. 호환되는 Python 환경(Python 3.12 이상, SQLite FTS5 지원)에 별도로 설치합니다. 요구 사항과 노트북 설치 방법은 [시작하기](https://github.com/jlee-ax/codex-memory-agent/blob/main/README.ko.md#%EC%8B%9C%EC%9E%91%ED%95%98%EA%B8%B0)를 참고하세요.
+
 ## 아키텍처
 
 Jupyter 실행 전에 Python 환경을 선택할 수 있도록 컨트롤러를 `uv`가 관리하는 도구 전용 환경에서 실행합니다. Jupyter 서버·MCP 백엔드·노트북 커널은 선택한 Python으로 실행합니다. 컨트롤러는 로컬 파일시스템에 비공개 세션 상태를 생성하며 MCP 백엔드뿐 아니라 인증된 루프백 REST를 통해 Jupyter에 접근합니다. `session_info`는 인증 토큰 자체가 아닌 URL과 로컬 토큰 파일 경로를 반환합니다. 지원되는 경우 호스트의 자격 증명 인식 브라우저 워크플로가 JupyterLab을 엽니다. MCP 서버 자체가 브라우저를 여는 것은 아닙니다.

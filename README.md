@@ -17,6 +17,12 @@ uv tool install git+https://github.com/jlee-ax/jupyter-live-mcp@main
 codex mcp add jupyterLive -- jupyter-live-mcp serve
 ```
 
+### Companion project: Codex Memory Agent
+
+[Codex Memory Agent](https://github.com/jlee-ax/codex-memory-agent) connects Python or Jupyter to your local Codex account session and keeps taxonomy definitions, item assignments, and progress in persistent SQLite memory. Jupyter Live MCP handles notebook editing and execution. For a long-running text-classification analysis, Codex Memory Agent preserves committed decisions; restart the job with the same texts, exact prompt, and storage directory to resume after a kernel restart.
+
+This is an optional companion, not a dependency of Jupyter Live MCP. Install it separately in a compatible Python environment (Python 3.12+ with SQLite FTS5). See [Install and authenticate](https://github.com/jlee-ax/codex-memory-agent#install-and-authenticate) for requirements and notebook installation instructions.
+
 ## Architecture
 
 The controller runs in a dedicated tool environment managed by `uv` so that the Python environment can be selected before Jupyter starts. The Jupyter server, MCP backend, and notebook kernel run with the selected Python interpreter. The controller creates private session state on the local filesystem and accesses Jupyter through authenticated loopback REST as well as the MCP backend. `session_info` returns a clean URL and the local token-file path, not the token contents; the host credential-aware browser workflow opens JupyterLab when available. The MCP server itself does not open a browser.
