@@ -43,6 +43,74 @@ def test_refuses_to_overwrite_existing_environment_when_target_exists(tmp_path: 
     assert sentinel.read_text(encoding="utf-8") == "original"
 
 
+@pytest.mark.parametrize(
+    ("failure_phase", "detail", "leave_partial"),
+    [
+        ("creation", "operation failed (CalledProcessError)", True),
+        ("creation", "operation failed (TimeoutExpired)", False),
+        ("inspection", "invalid interpreter metadata", True),
+    ],
+)
+def test_failed_environment_creation_reports_recovery_without_deleting_target(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    failure_phase: str,
+    detail: str,
+    *,
+    leave_partial: bool,
+) -> None:
+    target = tmp_path / "requested-environment"
+    existing = tmp_path / "unrelated.txt"
+    _ = existing.write_text("keep", encoding="utf-8")
+    partial = target / "partial.txt"
+    original_run = subprocess.run
+
+    def run_with_failure(
+        command: list[str], **options: bool | int
+    ) -> subprocess.CompletedProcess[str]:
+        timeout = int(options["timeout"])
+        if command[1:4] == ["-I", "-m", "venv"]:
+            assert Path(command[4]) == target
+            if leave_partial:
+                _ = partial.write_text("partial environment", encoding="utf-8")
+            if failure_phase == "creation":
+                if "TimeoutExpired" in detail:
+                    raise subprocess.TimeoutExpired(command, timeout)
+                raise subprocess.CalledProcessError(17, command)
+            return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+        if Path(command[0]).parent.parent == target:
+            return subprocess.CompletedProcess(command, 0, stdout="invalid metadata", stderr="")
+        return original_run(
+            command,
+            capture_output=True,
+            text=True,
+            check=True,
+            stdin=subprocess.DEVNULL,
+            timeout=timeout,
+        )
+
+    with monkeypatch.context() as patch:
+        patch.setattr(subprocess, "run", run_with_failure)
+        with pytest.raises(EnvironmentOperationError) as failure:
+            _ = create_environment(Path(sys.executable), target)
+
+    assert str(target) in str(failure.value)
+    assert f"Virtual environment {failure_phase} failed" in str(failure.value)
+    assert detail in str(failure.value)
+    assert "Choose a new unused target path to retry" in str(failure.value)
+    assert target.is_dir()
+    assert existing.read_text(encoding="utf-8") == "keep"
+    if leave_partial:
+        assert partial.read_text(encoding="utf-8") == "partial environment"
+    else:
+        assert not list(target.iterdir())
+
+    # The existing-path guard stays in force even when the failed target is empty.
+    with pytest.raises(EnvironmentOperationError):
+        _ = create_environment(Path(sys.executable), target)
+    assert target.is_dir()
+
+
 def test_discovers_project_environment_when_name_is_dotvenv(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
