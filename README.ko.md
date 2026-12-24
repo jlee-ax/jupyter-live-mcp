@@ -46,7 +46,7 @@ flowchart TB
         Kernel["Python Kernel"]
     end
 
-    State["Persistent private local state<br/>session.json (nonsecret), token,<br/>config / kernelspec / kernel connection file / controller lock"]
+    State["Persistent private local state<br/>session.json (nonsecret), token,<br/>config / kernelspec / kernel connection file / controller lock<br/>Optional execution receipt ledger"]
     Project["Selected project filesystem<br/>.ipynb files"]
 
     User <-->|"Select Python / notebook tools"| Codex
@@ -61,8 +61,8 @@ flowchart TB
     Admin <-->|"Authenticated admin request"| Daemon
     Codex -->|"session_info: URL + token_file path"| Browser
     Browser -->|"Host credential file access"| State
-    Controller <-->|"Verified registry / controller lock"| State
-    Controller <-->|"Process launch / stop<br/>Authenticated REST: readiness, kernels, notebooks"| Server
+    Controller <-->|"Verified registry / lock<br/>Opt-in durable claims / receipts"| State
+    Controller <-->|"Process launch / stop<br/>Authenticated REST: readiness, kernels, notebooks<br/>Tracked snippet POST / exact UID GET"| Server
     Controller <-->|"MCP / STDIO"| Backend
     Controller -->|"Bounded local subprocess"| Probe
     State -->|"Private kernel connection metadata"| Probe
@@ -119,6 +119,16 @@ jupyter-live-mcp stop --state-dir /path/to/session
 ```
 
 `--state-dir`에는 조회 결과의 `state_dir` 값을 지정합니다.
+
+## 선택형 실행 영수증(Execution Receipt)
+
+제한된 비공개 실행 기록을 명시적으로 남기려면 일반 `execute_code` 대신 `submit_tracked_code`를 사용합니다. 이 선택형 코드 실행 경로는 검증된 유휴 커널과 실제 검증한 로컬 `jupyter-server-nbmodel==0.2.10` 큐를 사용합니다. 해당 의존성을 자동으로 설치하거나 업그레이드하지 않으며, 기존 노트북 셀 실행 및 공동 편집 문서 갱신 흐름은 변경되지 않습니다. 실행 영수증 보관은 현재 POSIX 비공개 파일 권한을 요구하며 Linux에서 검증합니다. Windows에서는 기존 노트북 실행 경로를 제공합니다.
+
+1. 고유하고 고정된 UUID를 생성해 `submit_tracked_code(operation_id, code)`를 호출합니다. `session_info`에서 반환된 `state_dir`와 UUID를 보관합니다. 요청을 보내기 전에 실행 의도를 기록합니다. `SUBMITTED`는 큐 UID가 로컬에 지속적으로 기록되었다는 뜻이지 실행 완료를 의미하지 않습니다.
+2. MCP 연결이 끊겨도 `read_execution_receipt(state_dir, operation_id)`를 통해 서버 연결, 인증 토큰 또는 재실행 없이 마지막 로컬 기록을 읽을 수 있습니다. `list_execution_receipts(state_dir)`는 요약을 확인하는 도구입니다. 커널이 유휴 상태가 되면 기존 검증 세션에 명시적으로 재접속한 뒤 `reconcile_execution(operation_id)`를 호출하여 알려진 큐 UID의 결과만 회수합니다. 같은 UUID와 같은 소스를 다시 전달해도 저장된 상태만 반환하며, 같은 UUID에 다른 소스를 제출하면 거부합니다.
+3. `OBSERVED`는 요청 해시, 정확한 UID, 커널 세대, 환경 메타데이터에 연결된 종료 증거이며, 커널 오류나 상위 큐 오류일 수도 있습니다. `UNKNOWN`은 응답 유실 또는 결과가 소비되었으나 저장하지 못한 경우처럼 실행 효과나 결과를 확인할 수 없음을 의미합니다. 부작용이 없었다고 간주하거나 자동으로 재실행하지 않습니다. 실행 중인 커널을 중단하거나 입력 응답을 보내지 않으며, 종료된 커널의 메모리를 복원하거나 외부 커널 재시작을 차단하지 않습니다. 로컬 기록 조회는 실시간 상태 확인이 아닙니다. 특히 입력을 기다리는 실행 중 커널의 프롬프트를 유휴 상태 전용 회수 기능으로 안정적으로 확인할 수 없으며, 프롬프트에 응답하지 않습니다.
+
+명시적 세션 종료 이후에도 관리되는 로컬 세션 디렉터리에 기록이 남습니다. 제출한 소스와 인증 토큰은 저장하지 않지만 실행 출력 자체에 민감정보가 들어 있을 수 있습니다. 선택형 ledger는 세션당 최대 256건, 기록당 최대 256 KiB의 JSON 출력을 보관합니다. 보관 한도를 넘는 출력은 크기와 해시를 기록하고 명시적으로 생략하며, 전송 한도를 넘는 응답은 종료 증거로 확정하지 않습니다. 상위 큐의 원본 오류 진단 문자열은 보관하지 않습니다. 데이터베이스 쓰기 도중 프로세스가 종료되어 SQLite의 롤백 저널(hot journal)이 남아 있으면 읽기 전용 조회가 실패할 수 있습니다. `recover_receipt_storage(state_dir)`는 세션 종료 이후에도 배타적 세션 잠금을 확보한 상태에서 기존 데이터베이스를 로컬 복구합니다. 서버, 인증 토큰 또는 코드 실행을 사용하지 않으며 다른 컨트롤러가 세션을 소유 중이면 거부합니다. 기록의 묵시적 삭제나 자동 재실행은 없습니다. 환경 버전 지문과 관측된 출력은 완전한 재현성 또는 정확히 한 번 실행을 보장하지 않습니다. 이 기록은 프로세스 단절 복구를 위한 것이며 전원 장애 또는 동일 사용자 권한의 악성 프로세스에 대한 보장을 제공하지 않습니다.
 
 ## 환경·세션 관리 도구
 

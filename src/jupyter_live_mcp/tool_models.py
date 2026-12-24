@@ -4,7 +4,7 @@
 from pathlib import Path
 from typing import ClassVar, Literal
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class ToolInput(BaseModel):
@@ -55,3 +55,27 @@ class NotebookInput(ToolInput):
     notebook_path: str
     mode: Literal["connect", "create"] = "connect"
     kernel_id: str | None = None
+
+
+class TrackedOperationInput(ToolInput):
+    """Select one stable caller-generated canonical execution identifier."""
+
+    operation_id: str = Field(pattern=r"^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$")
+
+
+class TrackedSubmitInput(TrackedOperationInput):
+    """Explicitly opt in to private bounded persistence of a code execution receipt."""
+
+    code: str = Field(min_length=1, max_length=262144)
+
+
+class TrackedReceiptInput(TrackedOperationInput):
+    """Read a private saved receipt without a running controller or token."""
+
+    state_dir: str
+
+
+class TrackedListInput(ToolInput):
+    """List bounded execution receipt summaries in the exact selected state directory."""
+
+    state_dir: str
