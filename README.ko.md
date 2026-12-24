@@ -101,7 +101,7 @@ uv run pytest -m 'not integration'
 uv build --wheel
 ```
 
-통합 테스트 준비·실행 방법과 검증 범위는 [검증 기록](VERIFICATION.ko.md)을 참고하세요. GitHub Actions 설정은 [CI 템플릿](ci/github-actions.yml)으로 제공합니다.
+통합 테스트 준비·실행 방법과 검증 범위는 [검증 기록](VERIFICATION.ko.md)을 참고하세요. [GitHub Actions 워크플로](.github/workflows/ci.yml)는 호스팅 러너에서 품질 및 통합 검사를 실행합니다.
 
 ## 라이선스
 
