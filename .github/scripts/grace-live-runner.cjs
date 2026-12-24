@@ -299,9 +299,39 @@ async function reconcileMerge({ctx,receipt,submission,get,sleep,gates}) {
         pr.head?.sha===receipt.head && pr.head?.repo?.id===REPO_ID &&
         pr.base?.ref==='main' && pr.base?.repo?.id===REPO_ID && pr.base.sha===receipt.base,
       'LIVE_MERGE_PR_TUPLE_CONFLICT');
-      if (!pr.merged_by || !isSha(pr.merge_commit_sha)) { pending='PR_METADATA_PENDING'; continue; }
-      requireLive(isBot(pr.merged_by),'LIVE_MERGE_ACTOR_CONFLICT');
-      const sha=pr.merge_commit_sha;
+      // Read-only PR responses can omit merge_commit_sha even after merged=true.
+      // Present conflicting metadata is never treated as missing evidence.
+      const actorMissing=pr.merged_by==null;
+      const shaMissing=pr.merge_commit_sha==null;
+      if (!actorMissing) requireLive(isBot(pr.merged_by),'LIVE_MERGE_ACTOR_CONFLICT');
+      if (!shaMissing) {
+        requireLive(isSha(pr.merge_commit_sha) && (accepted===null || accepted===pr.merge_commit_sha) &&
+          (observedSha===null || observedSha===pr.merge_commit_sha),'LIVE_MERGE_SHA_CONFLICT');
+        observedSha=pr.merge_commit_sha;
+      }
+      let sha=pr.merge_commit_sha;
+      if (actorMissing || shaMissing) {
+        // GitHub-generated issue events, not PR comments, provide an independent
+        // immutable actor and commit link. Refuse incomplete/ambiguous history.
+        const events=await get(ROOT+'/issues/'+receipt.pr+'/events?per_page=100&page=1');
+        requireLive(Array.isArray(events) && events.length<100 && events.every(e=>
+          e && Number.isSafeInteger(e.id) && e.id>0 && typeof e.event==='string'),
+        'LIVE_MERGE_EVENTS_INCOMPLETE');
+        const merges=events.filter(e=>e.event==='merged');
+        if (!merges.length) { pending='MERGED_EVENT_PENDING'; continue; }
+        requireLive(merges.length===1,'LIVE_MERGE_EVENT_AMBIGUOUS');
+        const e=merges[0];
+        requireLive(isBot(e.actor) && (e.performed_via_github_app==null ||
+          e.performed_via_github_app.id===APP_ID),'LIVE_MERGE_EVENT_ACTOR_CONFLICT');
+        requireLive(isSha(e.commit_id) && e.url==='https://api.github.com'+ROOT+'/issues/events/'+e.id &&
+          e.commit_url==='https://api.github.com'+ROOT+'/commits/'+e.commit_id,'LIVE_MERGE_EVENT_LINK_INVALID');
+        const approved=Date.parse(ctx.event.comment.created_at), occurred=Date.parse(e.created_at);
+        requireLive(Number.isFinite(approved) && Number.isFinite(occurred) && occurred>=approved &&
+          occurred<=ctx.now() && (pr.merged_at==null || Date.parse(pr.merged_at)===occurred),
+        'LIVE_MERGE_EVENT_TIME_CONFLICT');
+        sha=e.commit_id;
+        ctx.report('LIVE_MERGE_METADATA_EVENT',e.id);
+      }
       requireLive((accepted===null || accepted===sha) && (observedSha===null || observedSha===sha),
         'LIVE_MERGE_SHA_CONFLICT');
       observedSha=sha;
@@ -402,5 +432,5 @@ async function main() {
     process.exitCode=1;
   }
 }
-module.exports={preflight,execute,makeRequest,jwtForApp,reader,constants:{ROOT,REPO,REPO_ID,BOT_ID,BOT_LOGIN,APP_ID,INSTALLATION_ID,PERMISSIONS,MINT_PATH,REVOKE_PATH,GRAPHQL,CREATE_COMMIT}};
+module.exports={preflight,execute,reconcileMerge,makeRequest,jwtForApp,reader,constants:{ROOT,REPO,REPO_ID,BOT_ID,BOT_LOGIN,APP_ID,INSTALLATION_ID,PERMISSIONS,MINT_PATH,REVOKE_PATH,GRAPHQL,CREATE_COMMIT}};
 if (require.main===module) main();
