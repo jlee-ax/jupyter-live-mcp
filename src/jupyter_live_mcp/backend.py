@@ -6,19 +6,26 @@ from __future__ import annotations
 import os
 from datetime import timedelta
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Final
 
 import anyio
 from anyio.to_thread import run_sync
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
+from mcp.shared.exceptions import McpError
+from mcp.shared.message import SessionMessage
+from mcp.types import CONNECTION_CLOSED
 
 if TYPE_CHECKING:
     from anyio.abc import TaskGroup, TaskStatus
+    from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream
     from mcp.types import CallToolResult, Tool
     from pydantic import JsonValue
 
     from jupyter_live_mcp.runtime_models import SessionInfo
+
+
+LOSS_DRAIN_GRACE: Final = 0.25
 
 
 def _backend_environment(info: SessionInfo, token: str) -> dict[str, str]:
@@ -78,11 +85,83 @@ class BackendConnection:
         self._stop: anyio.Event = anyio.Event()
         self._closed: anyio.Event = anyio.Event()
         self.tools: list[Tool] = []
+        self._epoch: int = 0
+        self._lost_epoch: int = 0
+        self._changed: anyio.Event = anyio.Event()
+        self._closing: bool = False
+        self._active: int = 0
+        self._pending_waiters: dict[anyio.CancelScope, int] = {}
+        self._drained: anyio.Event = anyio.Event()
+        self._drained.set()
+
+    @property
+    def transport_lost(self) -> bool:
+        """A failed current epoch must not admit backend work."""
+        return self._epoch != 0 and self._epoch == self._lost_epoch
+
+    def failed_epoch(self, epoch: int) -> bool:
+        """Only the same failed epoch is eligible for lifecycle retirement."""
+        return self.transport_lost and self._epoch == epoch
+
+    def _signal_loss(self, epoch: int) -> None:
+        if epoch == self._epoch and not self._closing and self._lost_epoch != epoch:
+            self._lost_epoch = epoch
+            old = self._changed
+            self._changed = anyio.Event()
+            old.set()
+            if self._pending_waiters:
+                _ = self._tasks.start_soon(self._drain_failed_waiters, epoch)
+
+    async def _drain_failed_waiters(self, epoch: int) -> None:
+        """Only a proven transport loss may cancel the remaining local SDK waits."""
+        # Normal calls have no timer or background task. Give the actual SDK
+        # receive loop a short chance to deliver an already accepted response.
+        with anyio.move_on_after(LOSS_DRAIN_GRACE):
+            await self._drained.wait()
+        if self.failed_epoch(epoch):
+            for waiter, admitted_epoch in tuple(self._pending_waiters.items()):
+                if admitted_epoch == epoch:
+                    # Pinned MCP send_request cancellation only retires its local
+                    # response waiter. It sends no cancellation/interrupt message.
+                    waiter.cancel()
+
+    async def wait_loss(self, after: int) -> int:
+        """No idle polling: observe a monotonic transport-failure event."""
+        while self._lost_epoch <= after:
+            await self._changed.wait()
+        return self._lost_epoch
+
+    async def _relay_receives(
+        self,
+        reader: MemoryObjectReceiveStream[SessionMessage | Exception],
+        writer: MemoryObjectSendStream[SessionMessage | Exception],
+        epoch: int,
+    ) -> None:
+        # Observe actual transport EOF before the SDK consumes its close event.
+        # Zero-buffer relay keeps message order and backpressure.
+        async with reader, writer:
+            try:
+                async for message in reader:
+                    await writer.send(message)
+            except (anyio.BrokenResourceError, anyio.ClosedResourceError):
+                pass
+            finally:
+                self._signal_loss(epoch)
 
     async def start(self, info: SessionInfo, token: str) -> None:
         """Start the backend with the selected interpreter and private credentials."""
         if self._session is not None:
+            if self.transport_lost or self._closing:
+                message = (
+                    "The backend transport is being retired; its operations were not replayed."
+                )
+                raise RuntimeError(message)
             return
+        if self._active or self._pending_waiters or (self._epoch and not self._closed.is_set()):
+            message = "The previous backend has not finished closing."
+            raise RuntimeError(message)
+        self._epoch += 1
+        self._closing = False
         self._stop = anyio.Event()
         self._closed = anyio.Event()
         env = _backend_environment(info, token)
@@ -92,43 +171,102 @@ class BackendConnection:
             env=env,
             cwd=info.project,
         )
-        await self._tasks.start(self._run, params)
+        await self._tasks.start(self._run, params, self._epoch)
 
     async def _run(
         self,
         params: StdioServerParameters,
+        epoch: int,
         *,
         task_status: TaskStatus[None],
     ) -> None:
+        started = False
         try:
             # Backend logs may contain credentials; keep them outside protocol output.
             with await run_sync(lambda: Path(os.devnull).open("w", encoding="utf-8")) as errors:
                 async with (
                     stdio_client(params, errlog=errors) as (reader, writer),
-                    ClientSession(
-                        reader, writer, read_timeout_seconds=timedelta(seconds=120)
-                    ) as session,
+                    anyio.create_task_group() as relay,
                 ):
-                    _ = await session.initialize()
-                    self.tools = (await session.list_tools()).tools
-                    self._session = session
-                    task_status.started()
-                    await self._stop.wait()
+                    forward, observed = anyio.create_memory_object_stream[
+                        SessionMessage | Exception
+                    ](0)
+                    _ = relay.start_soon(self._relay_receives, reader, forward, epoch)
+                    try:
+                        async with ClientSession(
+                            observed, writer, read_timeout_seconds=timedelta(seconds=120)
+                        ) as session:
+                            _ = await session.initialize()
+                            self.tools = (await session.list_tools()).tools
+                            if self.transport_lost:
+                                message = "Backend transport closed during initialization."
+                                raise RuntimeError(message)
+                            self._session = session
+                            started = True
+                            task_status.started()
+                            await self._stop.wait()
+                    finally:
+                        relay.cancel_scope.cancel()
+        except Exception:
+            # A formerly initialized transport failing must not cancel the
+            # controller and its durable receipt observer. The original exception
+            # may contain transport credentials; expose only the bounded loss state.
+            if not started:
+                raise
+            self._signal_loss(epoch)
         finally:
             self._session = None
             self.tools = []
             self._closed.set()
 
     async def call(self, name: str, arguments: dict[str, JsonValue]) -> CallToolResult:
-        """Forward one tool call while preserving the upstream content blocks."""
+        """Forward one tool call only within the current healthy transport epoch."""
         session = self._session
+        if self.transport_lost or self._closing:
+            message = "Notebook backend transport is unavailable; no operation was replayed."
+            raise RuntimeError(message)
         if session is None:
             message = "Select an environment and call start_session first."
             raise RuntimeError(message)
-        return await session.call_tool(name, arguments)
+        epoch = self._epoch
+        if not self._active:
+            self._drained = anyio.Event()
+        self._active += 1
+        try:
+            with anyio.CancelScope() as waiter:
+                self._pending_waiters[waiter] = epoch
+                try:
+                    return await session.call_tool(name, arguments)
+                except (anyio.BrokenResourceError, anyio.ClosedResourceError):
+                    self._signal_loss(epoch)
+                    message = (
+                        "Notebook backend transport closed; the operation outcome may be unknown."
+                    )
+                    raise RuntimeError(message) from None
+                except McpError as error:
+                    # A peer may itself use the same JSON-RPC error code; only the
+                    # observed transport closure proves this epoch was lost.
+                    if error.error.code != CONNECTION_CLOSED or not self.failed_epoch(epoch):
+                        raise
+                    message = (
+                        "Notebook backend transport closed; the operation outcome may be unknown."
+                    )
+                    raise RuntimeError(message) from None
+                finally:
+                    _ = self._pending_waiters.pop(waiter)
+            # Reached only when this local response waiter was canceled after
+            # a proven epoch loss. Never replay, imply success or interrupt.
+            message = "Notebook backend transport closed; the operation outcome may be unknown."
+            raise RuntimeError(message)
+        finally:
+            self._active -= 1
+            if not self._active:
+                self._drained.set()
 
     async def stop(self) -> None:
-        """Close the backend transport without stopping the Jupyter kernel."""
-        if self._session is not None:
+        """Retire backend transport after active calls settle, without stopping Jupyter."""
+        if self._epoch:
+            self._closing = True
+            await self._drained.wait()
             self._stop.set()
             await self._closed.wait()
