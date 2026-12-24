@@ -34,8 +34,8 @@ const STEPS = Object.freeze({
   ]),
 });
 const NOT_MERGED = 'VALIDATED_BUT_NOT_MERGED';
-// Discovery-only draft; final activation pins the observed workflow ID.
-const VALIDATOR_ID = null;
+// Observed on discovery PR #7, exact successful hosted validator run 51528331974.
+const VALIDATOR_ID = 466485166;
 const VALIDATOR_PATH = '.github/workflows/grace-approval-validator-tests.yml';
 const VALIDATOR_BLOB = '29166fe7a5d962be2769d34ae7bbac4a31cb0732';
 const VALIDATOR_JOBS = ['test-validator'];
@@ -197,7 +197,7 @@ async function validatorIdentity(read) {
   const workflow = await read('/actions/workflows/' + VALIDATOR_FILENAME);
   requireEvidence(Number.isSafeInteger(workflow?.id) && workflow.id > 0 &&
     workflow.path === VALIDATOR_PATH && workflow.name === 'Grace maintainer validator tests' &&
-    workflow.state === 'active' && (VALIDATOR_ID === null || workflow.id === VALIDATOR_ID),
+    workflow.state === 'active' && workflow.id === VALIDATOR_ID,
   'VALIDATOR_IDENTITY_MISMATCH');
   return workflow.id;
 }

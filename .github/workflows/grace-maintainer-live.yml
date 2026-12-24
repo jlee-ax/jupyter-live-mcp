@@ -14,7 +14,6 @@ permissions:
 jobs:
   preflight:
     if: >-
-      false &&
       github.repository_id == '1412646681' &&
       github.event.repository.owner.id == 298689536 &&
       github.event.sender.id == 298689536 &&

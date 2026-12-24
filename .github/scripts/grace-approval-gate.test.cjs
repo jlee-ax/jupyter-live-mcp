@@ -344,7 +344,7 @@ function liveFixture() {
   primary.pull_requests[0].head.ref = f.pr.head.ref;
   primary.check_suite_id = 500;
   const validator = structuredClone(primary);
-  Object.assign(validator, { id: 101, workflow_id: C.VALIDATOR_ID ?? 900001, path: C.VALIDATOR_PATH,
+  Object.assign(validator, { id: 101, workflow_id: C.VALIDATOR_ID, path: C.VALIDATOR_PATH,
     check_suite_id: 501 });
   f.runs.workflow_runs.push(validator);
   f.runs.total_count = 2;
@@ -524,6 +524,7 @@ for (const [name, mutate, code] of [
   ['validator missing', f => { f.runs.workflow_runs.pop(); f.runs.total_count--; }, 'CI_MISSING'],
   ['validator workflow disabled', f => f.validatorWorkflow.state='disabled_manually', 'VALIDATOR_IDENTITY_MISMATCH'],
   ['validator workflow path forged', f => f.validatorWorkflow.path='.github/workflows/other.yml', 'VALIDATOR_IDENTITY_MISMATCH'],
+  ['validator workflow ID replaced with positive ID', f => f.validatorWorkflow.id=C.VALIDATOR_ID+1, 'VALIDATOR_IDENTITY_MISMATCH'],
   ['validator workflow ID invalid', f => f.validatorWorkflow.id=0, 'VALIDATOR_IDENTITY_MISMATCH'],
   ['validator pending', f => f.runs.workflow_runs[1].status = 'queued', 'CI_LATEST_NOT_SUCCESSFUL'],
   ['validator bad tuple', f => f.runs.workflow_runs[1].pull_requests[0].base.sha = X, 'CI_TUPLE_MISMATCH'],
@@ -588,7 +589,7 @@ for (const [name, suffix, mutate, code] of [
   ['late creation receipt edit', '/issues/7/comments?per_page=100',
     f => f.creationReceipt.updated_at = '2026-12-24T00:01:00Z', 'CREATION_RECEIPT_INVALID'],
   ['late validator identity changed', '/actions/workflows/' + C.VALIDATOR_FILENAME,
-    f => f.validatorWorkflow.id += 1, C.VALIDATOR_ID===null?'VALIDATOR_IDENTITY_CHANGED':'VALIDATOR_IDENTITY_MISMATCH'],
+    f => f.validatorWorkflow.id += 1, 'VALIDATOR_IDENTITY_MISMATCH'],
   ['late ruleset update', '/rulesets/' + M.RULESET_ID,
     f => f.ruleset.updated_at = '2026-12-24T14:22:00+09:00', 'RULESET_NOT_PINNED_OR_BYPASS'],
   ['late effective rule removed', '/rules/branches/main?per_page=100&page=1',

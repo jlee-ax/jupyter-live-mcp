@@ -1,6 +1,6 @@
 # Grace maintainer control (Jupyter Live MCP)
 
-**Discovery bootstrap:** the privileged workflow is deliberately disabled until the new validator check has actually run, its numeric workflow ID is pinned, and the owner has separately approved adding that check to the existing strict main rules. The initial ruleset timestamp is the observed value before that amendment. No App operation is enabled by this draft. Do not merge the discovery snapshot.
+**Activation snapshot:** discovery PR #7 ran all three actual hosted checks successfully at `bc558969dcaa6adfc00ada5231f7b47f37077531`; CI run 51528331837 included all five real MCP/Jupyter tests without skips, validator run 51528331974 established workflow ID 466485166, and the separately owner-approved amendment to ruleset 30399475 was verified at `2026-12-24T15:40:59.439+09:00`. Both observed values are pinned. The live workflow becomes reachable only when this exact reviewed final setup is merged after a separate explicit user approval. No automatic merge is enabled.
 
 ## Boundary
 

@@ -9,8 +9,8 @@ const BOT = { id: 373008157, login: 'grace-maintainer[bot]' };
 const REPO = 'jlee-ax/jupyter-live-mcp';
 const ACTIONS_ID = 15368;
 const RULESET_ID = 30399475;
-// Draft uses observed pre-amendment timestamp; actual 3-check rules cannot pass until final pin.
-const RULESET_UPDATED = Date.parse('2026-12-24T14:49:21.260+09:00');
+// Owner-approved three-context rule amendment; exact timestamp read from GitHub.
+const RULESET_UPDATED = Date.parse('2026-12-24T15:40:59.439+09:00');
 const REQUIRED = [...C.JOBS, ...C.VALIDATOR_JOBS];
 const PULL_PARAMETERS = {
   required_approving_review_count: 0, dismiss_stale_reviews_on_push: false,
