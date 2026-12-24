@@ -25,6 +25,14 @@ class LiveError extends Error {}
 function requireLive(condition, code) {
   if (!condition) throw new LiveError(code);
 }
+// REST metadata is UTC ISO-8601 text, never coercible arrays or normalized dates.
+function githubTimestamp(value) {
+  if (typeof value!=='string' || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z$/.test(value))
+    return NaN;
+  const parsed=Date.parse(value);
+  const canonical=value.length===20?value.slice(0,-1)+'.000Z':value;
+  return Number.isFinite(parsed) && new Date(parsed).toISOString()===canonical?parsed:NaN;
+}
 const isSha = s => typeof s === 'string' && SHA.test(s) && s.length === 40;
 const isBranch = s => typeof s==='string' && s.length===48 && LIVE_BRANCH.test(s);
 const isBot = u => u?.id === BOT_ID && u.login === BOT_LOGIN && u.type === 'Bot';
@@ -380,9 +388,12 @@ async function reconcileMerge({ctx,receipt,submission,get,sleep,gates}) {
           e.performed_via_github_app.id===APP_ID),'LIVE_MERGE_EVENT_ACTOR_CONFLICT');
         requireLive(isSha(e.commit_id) && e.url==='https://api.github.com'+ROOT+'/issues/events/'+e.id &&
           e.commit_url==='https://api.github.com'+ROOT+'/commits/'+e.commit_id,'LIVE_MERGE_EVENT_LINK_INVALID');
-        const approved=Date.parse(ctx.event.comment.created_at), occurred=Date.parse(e.created_at);
-        requireLive(Number.isFinite(approved) && Number.isFinite(occurred) && occurred>=approved &&
-          occurred<=ctx.now() && (pr.merged_at==null || Date.parse(pr.merged_at)===occurred),
+        const approved=githubTimestamp(ctx.event.comment.created_at), occurred=githubTimestamp(e.created_at);
+        // GitHub records the PR merge and its issue event separately (#21: one second
+        // apart). Require causal order within the approval-to-observation window.
+        const merged=pr.merged_at==null?occurred:githubTimestamp(pr.merged_at);
+        requireLive(Number.isFinite(approved) && Number.isFinite(merged) && Number.isFinite(occurred) &&
+          approved<=merged && merged<=occurred && occurred<=ctx.now(),
         'LIVE_MERGE_EVENT_TIME_CONFLICT');
         sha=e.commit_id;
         ctx.report('LIVE_MERGE_METADATA_EVENT',e.id);
