@@ -23,6 +23,7 @@ class SessionInfo(BaseModel):
     registry_version: Literal[1, 2] = 1
     kernel_generation: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{1,128}$")
     environment_fingerprint: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
+    receipt_control_profile: Literal["local-pinned-v1"] | None = None
 
 
 class KernelInfo(BaseModel):

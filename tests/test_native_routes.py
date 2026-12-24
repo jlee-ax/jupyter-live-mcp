@@ -9,7 +9,10 @@ import subprocess
 import sys
 import time
 import traceback
+import uuid
 from datetime import timedelta
+from functools import partial
+from http import HTTPStatus
 from pathlib import Path
 from typing import TYPE_CHECKING, Final, cast
 
@@ -21,9 +24,11 @@ from mcp.client.stdio import stdio_client
 from mcp.types import TextContent
 
 from jupyter_live_mcp.environments import inspect_environment
+from jupyter_live_mcp.execution_ledger import ExecutionRecord
+from jupyter_live_mcp.http_client import create_client
 from jupyter_live_mcp.kernel_identity import _PROBE  # pyright: ignore[reportPrivateUsage]
 from jupyter_live_mcp.runtime import SessionManager
-from jupyter_live_mcp.runtime_models import SessionInfo
+from jupyter_live_mcp.runtime_models import KernelInfo, SessionInfo
 from jupyter_live_mcp.saved_sessions import stop_saved_session
 
 if TYPE_CHECKING:
@@ -556,12 +561,21 @@ async def offline_attach_worker(c):
         assert early["text"] == f"early:{label}\n" and not early["idle"]
         a.close()
         await http.wait_model(connections=0)
-        await release_and_wait(http, root, label)
-        # This is the exact original browser frontend, offline with a
-        # buffered terminal execution. The parent now performs actual MCP
-        # attach/detach, not only the native probe.
-        (root / "offline-ready").touch()
-        await wait_file(root / "reconnect-browser", timeout=45)
+        if c.get("hold_for_receipt"):
+            before = await http.model()
+            assert before["execution_state"] == "busy" and before["connections"] == 0
+            # Parent executes the real saved-UID tool while this *other*
+            # browser frontend is offline and still processing its code.
+            (root / "offline-ready").touch()
+            await wait_file(root / "reconnect-browser", timeout=45)
+            after = await http.model()
+            assert after["execution_state"] == "busy" and after["connections"] == 0
+            await release_and_wait(http, root, label)
+        else:
+            await release_and_wait(http, root, label)
+            # Existing full attach/detach selected-generation regression.
+            (root / "offline-ready").touch()
+            await wait_file(root / "reconnect-browser", timeout=45)
         await http.wait_model(connections=0, idle=True)
         await a.open()
         late = {"text": "", "shell": False, "idle": False}
@@ -1492,7 +1506,7 @@ async def actual_attach_detach(params: StdioServerParameters, info: SessionInfo)
 
 
 def launch_offline_browser(
-    worker: Path, info: SessionInfo, token: str, fixture: Path
+    worker: Path, info: SessionInfo, token: str, fixture: Path, *, hold_for_receipt: bool = False
 ) -> subprocess.Popen[str]:
     assert info.kernel_generation is not None
     assert info.environment_fingerprint is not None
@@ -1504,6 +1518,7 @@ def launch_offline_browser(
         "token": token,
         "state": info.state_dir,
         "fixture": str(fixture),
+        "hold_for_receipt": hold_for_receipt,
     }
     process = subprocess.Popen(  # noqa: S603 - selected interpreter, fixed fixture.
         [info.python, "-I", str(worker), "--offline-attach-worker"],
@@ -1637,3 +1652,263 @@ def test_real_full_controller_attach_preserves_offline_browser(
         if isinstance(exc, AssertionError) and str(exc).startswith("ROUTE_FIXTURE_FAILURE:"):
             reason = str(exc).splitlines()[0]
         pytest.fail(reason + " at " + ",".join(frames), pytrace=False)
+
+
+async def _submit_detached_receipt(
+    params: StdioServerParameters, info: SessionInfo, code: str
+) -> ExecutionRecord:
+    op = str(uuid.uuid4())
+    async with (
+        stdio_client(params) as (reader, writer),
+        ClientSession(reader, writer, read_timeout_seconds=timedelta(seconds=90)) as session,
+    ):
+        _ = await session.initialize()
+        attached = await session.call_tool(
+            "attach_session",
+            {"state_dir": info.state_dir, "project": info.project, "python_path": info.python},
+        )
+        assert not attached.isError, tool_text(attached)
+        response = await session.call_tool(
+            "submit_tracked_code", {"operation_id": op, "code": code}
+        )
+        assert not response.isError, tool_text(response)
+        pending = ExecutionRecord.model_validate_json(tool_text(response))
+        assert pending.state == "SUBMITTED"
+        assert pending.uid is not None
+        detached = await session.call_tool("detach_session", {})
+        assert not detached.isError, tool_text(detached)
+        return pending
+
+
+async def _saved_observe(
+    session: ClientSession, info: SessionInfo, pending: ExecutionRecord
+) -> ExecutionRecord:
+    response = await session.call_tool(
+        "reconcile_saved_execution",
+        {
+            "state_dir": info.state_dir,
+            "project": info.project,
+            "python_path": info.python,
+            "operation_id": pending.id,
+        },
+    )
+    assert not response.isError, tool_text(response)
+    observed = ExecutionRecord.model_validate_json(tool_text(response))
+    assert observed.uid == pending.uid
+    assert observed.generation == info.kernel_generation
+    state = await session.call_tool("session_info", {})
+    assert not state.isError, tool_text(state)
+    assert json.loads(tool_text(state)) == {"status": "selection_required"}
+    available = await session.list_tools()
+    assert "execute_code" not in {tool.name for tool in available.tools}
+    return observed
+
+
+async def _wait_saved_kernel(info: SessionInfo, token: str, state: str) -> None:
+    with anyio.fail_after(15):
+        async with create_client(info.url, token) as http:
+            while True:
+                model = await http.get(f"/api/kernels/{info.kernel_id}")
+                _ = model.raise_for_status()
+                parsed = KernelInfo.model_validate_json(model.content)
+                assert parsed.id == info.kernel_id
+                if parsed.execution_state == state:
+                    return
+                await anyio.sleep(0.05)
+
+
+def _assert_receipt_output(observed: ExecutionRecord, expected: str) -> None:
+    assert observed.state == "OBSERVED"
+    assert observed.receipt is not None
+    assert observed.receipt.status == "ok"
+    assert observed.receipt.outputs is not None
+    assert any(
+        isinstance(value, str) and value.strip() == expected
+        for item in observed.receipt.outputs
+        if item.get("output_type") == "stream"
+        for value in [item.get("text")]
+    )
+
+
+async def _actual_busy_input_receipt(
+    params: StdioServerParameters, info: SessionInfo, token: str
+) -> None:
+    prompt = "private synthetic input prompt"
+    pending = await _submit_detached_receipt(
+        params,
+        info,
+        f"""fixture_input = input({prompt!r})
+print('input-fixture-ok' if fixture_input == 'fixture-response' else 'fixture-wrong')""",
+    )
+    async with (
+        stdio_client(params) as (reader, writer),
+        ClientSession(reader, writer, read_timeout_seconds=timedelta(seconds=90)) as session,
+    ):
+        _ = await session.initialize()
+        with anyio.fail_after(25):
+            while True:
+                observed = await _saved_observe(session, info, pending)
+                if observed.state == "NEEDS_INPUT":
+                    break
+                assert observed.state == "SUBMITTED"
+                await anyio.sleep(0.1)
+        assert observed.receipt is None
+        assert prompt not in observed.model_dump_json()
+        await _wait_saved_kernel(info, token, "busy")
+        # Test-only independent explicit input reply, not provided by the MCP observation tool.
+        async with create_client(info.url, token) as http:
+            reply = await http.post(
+                f"/api/kernels/{info.kernel_id}/input", json={"input": "fixture-response"}
+            )
+            assert reply.status_code == HTTPStatus.CREATED
+        await _wait_saved_kernel(info, token, "idle")
+        with anyio.fail_after(15):
+            while True:
+                terminal = await _saved_observe(session, info, pending)
+                if terminal.state == "OBSERVED":
+                    break
+                assert terminal.state in {"SUBMITTED", "NEEDS_INPUT"}
+                await anyio.sleep(0.05)
+        _assert_receipt_output(terminal, "input-fixture-ok")
+
+
+async def _busy_offline_browser_receipt(
+    params: StdioServerParameters, info: SessionInfo, worker: Path, fixture: Path, token: str
+) -> float:
+    pending = await _submit_detached_receipt(params, info, "print('prior-receipt-ok')")
+    await _wait_saved_kernel(info, token, "idle")
+    process = await run_sync(
+        partial(launch_offline_browser, worker, info, token, fixture, hold_for_receipt=True)
+    )
+    try:
+        with anyio.fail_after(30):
+            # diff-guard-ok: synchronize actual detached frontend with bounded filesystem fixture.
+            while not await anyio.Path(fixture / "offline-ready").is_file():
+                assert process.poll() is None, "browser fixture failed before busy marker"
+                await anyio.sleep(0.02)
+        started = time.perf_counter_ns()
+        async with (
+            stdio_client(params) as (reader, writer),
+            ClientSession(reader, writer, read_timeout_seconds=timedelta(seconds=90)) as session,
+        ):
+            _ = await session.initialize()
+            observed = await _saved_observe(session, info, pending)
+            _assert_receipt_output(observed, "prior-receipt-ok")
+        observation_ms = (time.perf_counter_ns() - started) / 1e6
+        await anyio.Path(fixture / "reconnect-browser").touch()
+        finished = await run_sync(lambda: process.wait(timeout=30))
+        assert process.stdout is not None
+        assert process.stderr is not None
+        diagnostics = cast("str", await run_sync(process.stderr.read))
+        assert finished == 0, diagnostics
+        result = cast("object", json.loads(cast("str", await run_sync(process.stdout.read))))
+        assert result == {
+            "same_frontend_recovered": True,
+            "late_output": True,
+            "shell": True,
+            "idle": True,
+            "effects": 1,
+        }
+        return observation_ms
+    finally:
+        await anyio.Path(fixture / "full-attach-browser.release").touch()
+        if process.poll() is None:
+            process.kill()
+            _ = await run_sync(lambda: process.wait(timeout=5))
+        if process.stdout is not None:
+            process.stdout.close()
+        if process.stderr is not None:
+            process.stderr.close()
+
+
+async def _saved_replacement_denied(
+    params: StdioServerParameters, info: SessionInfo, token: str
+) -> None:
+    pending = await _submit_detached_receipt(params, info, "print('old-generation-result')")
+    await _wait_saved_kernel(info, token, "idle")
+    async with create_client(info.url, token) as http:
+        changed = await http.post(f"/api/kernels/{info.kernel_id}/restart", json={})
+        _ = changed.raise_for_status()
+        assert KernelInfo.model_validate_json(changed.content).id == info.kernel_id
+    await _wait_saved_kernel(info, token, "idle")
+    async with (
+        stdio_client(params) as (reader, writer),
+        ClientSession(reader, writer, read_timeout_seconds=timedelta(seconds=90)) as session,
+    ):
+        _ = await session.initialize()
+        stale = await session.call_tool(
+            "reconcile_saved_execution",
+            {
+                "state_dir": info.state_dir,
+                "project": info.project,
+                "python_path": info.python,
+                "operation_id": pending.id,
+            },
+        )
+        assert stale.isError
+        assert "generation changed" in tool_text(stale)
+        local = await session.call_tool(
+            "read_execution_receipt", {"state_dir": info.state_dir, "operation_id": pending.id}
+        )
+        assert not local.isError, tool_text(local)
+        assert ExecutionRecord.model_validate_json(tool_text(local)) == pending
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(os.name != "posix", reason="POSIX private receipt and browser fixture")
+def test_real_saved_receipt_input_offline_browser_and_replacement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Actual busy input and another offline browser, exact old-generation rejection."""
+    python = os.environ.get("JUPYTER_LIVE_TEST_PYTHON")
+    if python is None:
+        pytest.skip("Select the locked Jupyter analysis environment.")
+    project, fixture = tmp_path / "project", tmp_path / "browser"
+    project.mkdir()
+    fixture.mkdir(mode=0o700)
+    worker = tmp_path / "worker.py"
+    _ = worker.write_text(_WORKER, encoding="utf-8")
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    env = {**os.environ, "PYTHONPATH": str(Path(__file__).parents[1] / "src")}
+    _ = env.pop("RUNTIME_ID", None)
+    _ = env.pop("DOCUMENT_ID", None)
+    params = StdioServerParameters(
+        command=sys.executable,
+        args=["-m", "jupyter_live_mcp", "serve"],
+        cwd=str(project),
+        env=env,
+    )
+
+    async def scenario() -> None:
+        selected = await run_sync(inspect_environment, Path(python))
+        assert selected.ready
+        info = await start_detached_fixture(params, project, selected.python)
+        try:
+            assert info.receipt_control_profile == "local-pinned-v1"
+            token = await anyio.Path(info.token_file).read_text(encoding="utf-8")
+            await _actual_busy_input_receipt(params, info, token)
+            observation_ms = await _busy_offline_browser_receipt(
+                params, info, worker, fixture, token
+            )
+            await _saved_replacement_denied(params, info, token)
+        finally:
+            await stop_saved_session(Path(info.state_dir))
+        with capsys.disabled():
+            # diff-guard-ok: aggregate actual fixture outcomes, no prompt or sensitive output.
+            print(  # noqa: T201 - bounded proof only.
+                "JUPYTER_BUSY_RECEIPT_BROWSER_INPUT input_observed=1 explicit_fixture_reply=1",
+                "offline_browser_recovered=1 effects=1 same_id_replacement_denied=1",
+                "no_backend_attachment=1 saved_receipt_ms=" + f"{observation_ms:.3f}",
+            )
+
+    try:
+        anyio.run(scenario)
+    # diff-guard-ok: preserve real failure while never exposing a fixture bearer or connection key.
+    except Exception as exc:  # noqa: BLE001 - sanitize actual fixture failures as existing test.
+        frames = [
+            f"{frame.name}:{frame.lineno}"
+            for frame in traceback.extract_tb(exc.__traceback__)
+            if Path(frame.filename).name == "test_native_routes.py"
+        ]
+        pytest.fail(type(exc).__name__ + " at " + ",".join(frames), pytrace=False)

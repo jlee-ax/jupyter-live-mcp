@@ -75,6 +75,13 @@ class TrackedReceiptInput(TrackedOperationInput):
     state_dir: str
 
 
+class TrackedSavedInput(TrackedReceiptInput):
+    """Require explicit saved project and Python selection for transient receipt observation."""
+
+    project: str
+    python_path: str
+
+
 class TrackedListInput(ToolInput):
     """List bounded execution receipt summaries in the exact selected state directory."""
 

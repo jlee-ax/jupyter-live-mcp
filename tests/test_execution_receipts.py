@@ -3,8 +3,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import re
 import select
 import signal
 import sqlite3
@@ -14,28 +16,62 @@ import threading
 import time
 import uuid
 from contextlib import contextmanager
+from dataclasses import dataclass, field
+from datetime import timedelta
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, cast, final
 
 import anyio
+import httpx2
 import pytest
 from anyio.to_thread import run_sync
+from mcp import ClientSession, StdioServerParameters
+from mcp.client.stdio import stdio_client
+from mcp.shared.exceptions import McpError
 from mcp.types import CallToolResult, TextContent
+from pydantic import BaseModel
+
+# diff-guard-ok: pytest prepends this non-package test directory; actual collection verified.
+from test_continuity_integration import (  # pyright: ignore[reportImplicitRelativeImport]
+    TrackedFixture,
+    child_alive,
+    child_processes,
+    create_work_session,
+    current_daemon_resources,
+    params_for,
+    stop_controller_daemon_if_idle,
+    text,
+    tracked_fixture,
+    wait_idle,
+)
 from typing_extensions import override
 
 from jupyter_live_mcp.backend import BackendConnection
 from jupyter_live_mcp.controller import Controller, management_tools
+from jupyter_live_mcp.daemon_control import daemon_home, owner_busy, read_endpoint
 from jupyter_live_mcp.environment_models import EnvironmentInfo
+from jupyter_live_mcp.environments import inspect_environment
 from jupyter_live_mcp.execution_ledger import (
     ExecutionIntent,
     ExecutionLedger,
     ExecutionRecord,
     TerminalReceipt,
 )
+from jupyter_live_mcp.http_client import create_client
+from jupyter_live_mcp.kernel_identity import (
+    _PROBE,  # pyright: ignore[reportPrivateUsage]
+    RECEIPT_CONTROL_ARGS,
+    RECEIPT_CONTROL_PROFILE,
+    kernel_generation,
+    native_generation_probe,
+    receipt_control_supported,
+    receipt_generation,
+)
 from jupyter_live_mcp.runtime import SessionManager
-from jupyter_live_mcp.runtime_models import SessionInfo, SessionRuntimeError
+from jupyter_live_mcp.runtime_models import KernelInfo, SessionInfo, SessionRuntimeError
+from jupyter_live_mcp.saved_sessions import stop_saved_session
 from jupyter_live_mcp.session_registry import SessionLease, write_session
 from jupyter_live_mcp.tracked_execution import QueueClient
 
@@ -63,6 +99,7 @@ class Peer:
         self.url: str = ""
         self.effects: dict[str, int] = {}
         self.queued: dict[str, str] = {}
+        self.progress: dict[str, str] = {}
         self.posts: int = 0
         self.gets: int = 0
 
@@ -117,14 +154,11 @@ def peer() -> Generator[Peer]:  # noqa: C901 - explicit adversarial response fix
                 location + ("wrong" if code == "wrong uid source" else ""),
             )
 
-        def do_GET(self) -> None:
-            assert self.headers.get("Authorization") == f"token {TOKEN}"
-            fixture.gets += 1
-            uid = self.path.rsplit("/", 1)[-1]
-            code = fixture.queued.pop(uid, None)
+        def terminal(self, uid: str) -> tuple[str, dict[str, JsonValue]] | None:
+            code = fixture.queued.get(uid)
             if code is None:
                 self.reply(HTTPStatus.NOT_FOUND, {})
-                return
+                return None
             context: dict[str, JsonValue] = {
                 "request_id": uid,
                 "kernel_id": fixture.kernel,
@@ -134,6 +168,37 @@ def peer() -> Generator[Peer]:  # noqa: C901 - explicit adversarial response fix
                 "pending": False,
                 "request_status": "complete",
             }
+            progress = fixture.progress.get(uid)
+            if progress == "running":
+                self.reply(
+                    HTTPStatus.ACCEPTED,
+                    {**context, "pending": True, "request_status": "running", "outputs": "[]"},
+                )
+                return None
+            if progress == "input":
+                self.reply(
+                    HTTPStatus.MULTIPLE_CHOICES,
+                    {
+                        **context,
+                        "pending": True,
+                        "request_status": "input",
+                        "input_request": {"prompt": "private fixture prompt", "password": True},
+                        "parent_header": {"msg_id": "fixture"},
+                    },
+                    fixture.base + "/input",
+                )
+                return None
+            _ = fixture.queued.pop(uid)
+            return code, context
+
+        def do_GET(self) -> None:
+            assert self.headers.get("Authorization") == f"token {TOKEN}"
+            fixture.gets += 1
+            uid = self.path.rsplit("/", 1)[-1]
+            answer = self.terminal(uid)
+            if answer is None:
+                return
+            code, context = answer
             if code == "lost terminal source":
                 self.close_connection = True
                 return
@@ -331,6 +396,192 @@ async def test_actual_controller_receipt_lifecycle_duplicate_and_privacy(
             assert fixture.posts == fixture.gets == 1
 
 
+async def _deny_saved_selection(
+    controller: Controller,
+    runtime: SessionManager,
+    state: Path,
+    args: dict[str, JsonValue],
+    wrong: Path,
+) -> None:
+    """Do not admit own/competing leases or mismatched paths."""
+    with pytest.raises(SessionRuntimeError, match="Detach"):
+        _ = await controller.call("reconcile_saved_execution", args)
+    await runtime.detach()
+    lease = SessionLease.acquire(state)
+    try:
+        with pytest.raises(SessionRuntimeError, match="already controlled"):
+            _ = await controller.call("reconcile_saved_execution", args)
+    finally:
+        lease.close()
+    await anyio.Path(wrong).mkdir()
+    with pytest.raises(SessionRuntimeError, match="provenance"):
+        _ = await controller.call("reconcile_saved_execution", {**args, "project": str(wrong)})
+    with pytest.raises(SessionRuntimeError, match="provenance"):
+        _ = await controller.call(
+            "reconcile_saved_execution", {**args, "python_path": "/unselected/python"}
+        )
+
+
+async def _observe_saved_progress_and_terminal(
+    controller: Controller, fixture: Peer, info: SessionInfo, uid: str, args: dict[str, JsonValue]
+) -> None:
+    state = Path(info.state_dir)
+    for progress, expected in (("running", "SUBMITTED"), ("input", "NEEDS_INPUT")):
+        fixture.progress[uid] = progress
+        observed = record(await controller.call("reconcile_saved_execution", args))
+        assert observed.state == expected
+        assert observed.uid == uid
+        assert observed.receipt is None
+        assert uid in fixture.queued
+        assert controller.runtime.info is None
+        assert not controller.backend.tools
+        lease = SessionLease.acquire(state)
+        lease.close()
+    del fixture.progress[uid]
+    final = record(await controller.call("reconcile_saved_execution", args))
+    assert final.state == "OBSERVED"
+    assert final.uid == uid
+    assert final.receipt is not None
+    assert final.receipt.outputs is not None
+    assert final.receipt.outputs[0]["text"] == "bounded fixture output"
+    assert record(await controller.call("reconcile_saved_execution", args)) == final
+    assert fixture.posts == 1
+    assert fixture.gets == 3
+    assert controller.runtime.info is None
+    assert not controller.backend.tools
+    assert (state / "token").read_text(encoding="utf-8") == TOKEN
+    assert b"private fixture prompt" not in (state / "tracked-executions.sqlite").read_bytes()
+    lease = SessionLease.acquire(state)
+    lease.close()
+
+
+@pytest.mark.anyio
+async def test_saved_receipt_observer_exact_uid_and_exclusive_transient_lease(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("jupyter_live_mcp.runtime.kernel_generation", fake_generation)
+    monkeypatch.setattr(
+        "jupyter_live_mcp.tracked_execution._environment_matches", fake_environment_matches
+    )
+    root = tmp_path / "state"
+    with peer() as fixture:
+        info, env = selected(root, fixture)
+        state = Path(info.state_dir)
+        runtime = SessionManager(root)
+        inspections: list[Path] = []
+        probes: list[str] = []
+        replacement = False
+
+        def inspect(python: Path) -> EnvironmentInfo:
+            inspections.append(python)
+            assert python == Path(info.python)
+            return env
+
+        async def observe(saved: SessionInfo, token: str) -> str:
+            assert saved == info
+            assert token == TOKEN
+            # The observer must own the real OS-backed lease at each probe.
+            with pytest.raises(SessionRuntimeError, match="already controlled"):
+                _ = SessionLease.acquire(state)
+            probes.append(saved.kernel_id)
+            return "replacement" if replacement else GEN
+
+        monkeypatch.setattr("jupyter_live_mcp.runtime.inspect_environment", inspect)
+        monkeypatch.setattr("jupyter_live_mcp.tracked_execution.receipt_generation", observe)
+        assert await runtime.attach(state, root, env) == info
+        async with anyio.create_task_group() as tasks:
+            controller = Controller(BackendConnection(tasks), runtime)
+            op = str(uuid.uuid4())
+            args: dict[str, JsonValue] = {
+                "operation_id": op,
+                "state_dir": info.state_dir,
+                "project": info.project,
+                "python_path": info.python,
+            }
+            submitted = record(
+                await controller.call(
+                    "submit_tracked_code", {"operation_id": op, "code": "busy fixture source"}
+                )
+            )
+            uid = submitted.uid
+            assert uid is not None
+            await _deny_saved_selection(
+                controller, runtime, state, args, tmp_path / "other-project"
+            )
+            assert not inspections
+            assert not probes
+            assert fixture.gets == 0
+            replacement = True
+            with pytest.raises(SessionRuntimeError, match="generation changed"):
+                _ = await controller.call("reconcile_saved_execution", args)
+            assert fixture.gets == 0
+            replacement = False
+            await _observe_saved_progress_and_terminal(controller, fixture, info, uid, args)
+            assert probes == [info.kernel_id] * 7
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("progress", ["running", "input", None])
+async def test_saved_observer_rejects_replaced_generation_after_any_get(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, progress: str | None
+) -> None:
+    monkeypatch.setattr("jupyter_live_mcp.runtime.kernel_generation", fake_generation)
+    monkeypatch.setattr(
+        "jupyter_live_mcp.tracked_execution._environment_matches", fake_environment_matches
+    )
+    root = tmp_path / "state"
+    with peer() as fixture:
+        info, env = selected(root, fixture)
+        runtime = SessionManager(root)
+
+        def inspect(python: Path) -> EnvironmentInfo:
+            assert python == Path(info.python)
+            return env
+
+        monkeypatch.setattr("jupyter_live_mcp.runtime.inspect_environment", inspect)
+        probes = 0
+
+        async def observe(saved: SessionInfo, token: str) -> str:
+            nonlocal probes
+            assert saved == info
+            assert token == TOKEN
+            probes += 1
+            return GEN if probes == 1 else "replacement"
+
+        monkeypatch.setattr("jupyter_live_mcp.tracked_execution.receipt_generation", observe)
+        assert await runtime.attach(Path(info.state_dir), root, env) == info
+        async with anyio.create_task_group() as tasks:
+            controller = Controller(BackendConnection(tasks), runtime)
+            op = str(uuid.uuid4())
+            sent = record(
+                await controller.call(
+                    "submit_tracked_code", {"operation_id": op, "code": "one fixture source"}
+                )
+            )
+            assert sent.uid is not None
+            if progress is not None:
+                fixture.progress[sent.uid] = progress
+            await runtime.detach()
+            args: dict[str, JsonValue] = {
+                "operation_id": op,
+                "state_dir": info.state_dir,
+                "project": info.project,
+                "python_path": info.python,
+            }
+            unknown = record(await controller.call("reconcile_saved_execution", args))
+            assert unknown.state == "UNKNOWN"
+            assert unknown.receipt is None
+            assert unknown.reason == "generation_unverified_after_observation"
+            assert unknown.uid == sent.uid
+            assert record(await controller.call("reconcile_saved_execution", args)) == unknown
+            assert fixture.posts == fixture.gets == 1
+            assert probes == 2
+            assert runtime.info is None
+            assert not controller.backend.tools
+            lease = SessionLease.acquire(Path(info.state_dir))
+            lease.close()
+
+
 @pytest.mark.anyio
 async def test_ambiguity_and_inconsistent_replies_never_replay(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -423,7 +674,12 @@ def test_bounded_output_and_tool_permissions() -> None:
         annotations = tools[name].annotations
         assert annotations is not None
         assert annotations.readOnlyHint is True
-    for name in ("submit_tracked_code", "reconcile_execution", "recover_receipt_storage"):
+    for name in (
+        "submit_tracked_code",
+        "reconcile_execution",
+        "reconcile_saved_execution",
+        "recover_receipt_storage",
+    ):
         annotations = tools[name].annotations
         assert annotations is not None
         assert annotations.readOnlyHint is False
@@ -784,3 +1040,528 @@ async def test_actual_hot_rollback_journal_recovery_without_token(tmp_path: Path
             _ = process.wait(timeout=5)
         if process.stdout is not None:
             process.stdout.close()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "case",
+    [
+        (200, "idle", False, True, True, True),
+        (200, "busy", False, True, True, True),
+        (200, "idle", False, False, False, False),
+        (200, "busy", False, False, False, None),
+        (200, "busy", False, True, False, None),
+        (200, "starting", False, True, True, None),
+        (200, "dead", False, True, True, None),
+        (200, "busy", True, True, True, None),
+        (403, "busy", False, True, True, None),
+        (404, "busy", False, True, True, None),
+    ],
+)
+async def test_receipt_probe_is_capability_bound_and_requires_exact_rest_identity(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    case: tuple[int, str, bool, bool, bool, bool | None],
+) -> None:
+    status, state, wrong, capable, matching, channel = case
+    record, _ = selected(tmp_path / "native-state", Peer())
+    record = record.model_copy(
+        update={
+            "url": "http://127.0.0.1:12345",
+            "receipt_control_profile": RECEIPT_CONTROL_PROFILE if capable else None,
+        }
+    )
+    used: list[bool] = []
+
+    def client(url: str, token: str) -> httpx2.AsyncClient:
+        assert token == "a" * 43
+
+        def respond(request: httpx2.Request) -> httpx2.Response:
+            assert request.url.path == f"/api/kernels/{record.kernel_id}"
+            return httpx2.Response(
+                status,
+                json={
+                    "id": "wrong" if wrong else record.kernel_id,
+                    "name": record.kernel_name,
+                    "execution_state": state,
+                },
+            )
+
+        return httpx2.AsyncClient(base_url=url, transport=httpx2.MockTransport(respond))
+
+    def probe(saved: SessionInfo, token: str, *, control: bool = False) -> str:
+        assert saved == record
+        assert token == "a" * 43
+        used.append(control)
+        return "same-generation"
+
+    def supported(python: str) -> bool:
+        assert python == record.python
+        return matching
+
+    monkeypatch.setattr("jupyter_live_mcp.kernel_identity.create_client", client)
+    monkeypatch.setattr("jupyter_live_mcp.kernel_identity.native_generation_probe", probe)
+    monkeypatch.setattr("jupyter_live_mcp.kernel_identity.receipt_control_supported", supported)
+    if channel is not None:
+        assert await receipt_generation(record, "a" * 43) == "same-generation"
+        assert used == [channel]
+        if state == "busy":
+            with pytest.raises(SessionRuntimeError, match="busy"):
+                _ = await kernel_generation(record, "a" * 43)
+            assert used == [channel]
+    else:
+        with pytest.raises(SessionRuntimeError):
+            _ = await receipt_generation(record, "a" * 43)
+        assert not used
+
+
+@pytest.mark.parametrize(
+    ("channel", "expected"), [("shell", 50101), ("control", 50104), ("stdin", None)]
+)
+def test_native_receipt_worker_selects_only_private_shell_or_control(
+    tmp_path: Path, channel: str, expected: int | None
+) -> None:
+    state = tmp_path / "state"
+    state.mkdir(mode=0o700)
+    runtime = state / "runtime"
+    runtime.mkdir(mode=0o700)
+    kernel = str(uuid.uuid4())
+    path = runtime / f"kernel-{kernel}.json"
+    _ = path.write_text(
+        json.dumps(
+            {
+                "ip": "127.0.0.1",
+                "transport": "tcp",
+                "signature_scheme": "hmac-sha256",
+                "key": "fixed-invented-test-key",
+                "shell_port": 50101,
+                "iopub_port": 50102,
+                "stdin_port": 50103,
+                "control_port": 50104,
+                "hb_port": 50105,
+            }
+        ),
+        encoding="utf-8",
+    )
+    path.chmod(0o600)
+    worker = """
+import json, sys
+scope = {"__name__":"fixture"}
+exec(sys.argv[1], scope)
+try:
+    port, key = scope["read_connection"](json.load(sys.stdin))
+except ValueError:
+    print("REJECTED")
+else:
+    assert key == b"fixed-invented-test-key"
+    print(port)
+"""
+    # diff-guard-ok: fixed local worker, selected Python, invented private fixture only.
+    result = subprocess.run(  # noqa: S603 - local fixed worker and invented connection file.
+        [sys.executable, "-I", "-c", worker, _PROBE],
+        input=json.dumps({"state_dir": str(state), "kernel_id": kernel, "channel": channel}),
+        text=True,
+        check=True,
+        capture_output=True,
+        timeout=5,
+    )
+    assert result.stdout.strip() == (str(expected) if expected is not None else "REJECTED")
+    assert "fixed-invented-test-key" not in result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("wrong", [False, True])
+def test_receipt_control_stack_versions_and_tracking_policy(
+    monkeypatch: pytest.MonkeyPatch, *, wrong: bool
+) -> None:
+    expected = {
+        "ipykernel": "7.4.0",
+        "jupyter-server": "2.21.3",
+        "jupyter-client": "8.10.0",
+        "jupyter-server-nbmodel": "0.2.10",
+    }
+
+    def version_probe(argv: list[str], **options: object) -> subprocess.CompletedProcess[str]:
+        assert argv[:3] == [sys.executable, "-I", "-c"]
+        assert set(argv[4:]) == set(expected)
+        assert options["stdin"] == subprocess.DEVNULL
+        versions = {**expected, "jupyter-server": "unsupported"} if wrong else expected
+        return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(versions), stderr="")
+
+    monkeypatch.setattr(subprocess, "run", version_probe)
+    assert receipt_control_supported(sys.executable) is not wrong
+    assert RECEIPT_CONTROL_ARGS[0].endswith("AsyncMappingKernelManager")
+    assert (
+        "--MappingKernelManager.untracked_message_types=kernel_info_request" in RECEIPT_CONTROL_ARGS
+    )
+    assert (
+        "--MappingKernelManager.untracked_message_types=execute_request" not in RECEIPT_CONTROL_ARGS
+    )
+
+
+def test_receipt_control_probe_does_not_pass_token_or_key_to_worker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    record, _ = selected(tmp_path / "native-state", Peer())
+    record = record.model_copy(update={"url": "http://127.0.0.1:12345"})
+
+    def failed(argv: list[str], **options: object) -> subprocess.CompletedProcess[str]:
+        assert all(TOKEN not in item for item in argv)
+        assert TOKEN not in str(options["input"])
+        assert json.loads(str(options["input"])) == {
+            "state_dir": record.state_dir,
+            "kernel_id": record.kernel_id,
+            "channel": "control",
+        }
+        raise subprocess.CalledProcessError(1, argv, stderr=TOKEN)
+
+    monkeypatch.setattr(subprocess, "run", failed)
+    with pytest.raises(SessionRuntimeError) as error:
+        _ = native_generation_probe(record, TOKEN, control=True)
+    assert TOKEN not in str(error.value)
+
+
+async def _wait_busy(info: SessionInfo, token: str) -> None:
+    with anyio.fail_after(10):
+        async with create_client(info.url, token) as http:
+            while True:
+                response = await http.get(f"/api/kernels/{info.kernel_id}")
+                _ = response.raise_for_status()
+                if KernelInfo.model_validate_json(response.content).execution_state == "busy":
+                    return
+                await anyio.sleep(0.05)
+
+
+async def _actual_held_tracked_death(
+    params: StdioServerParameters, info: SessionInfo, token: str, op: str, work: TrackedFixture
+) -> tuple[ExecutionRecord, float, float]:
+    """Kill the real owner during the same deterministic workload as the baseline fixture."""
+    home = daemon_home()
+    killed = False
+    children: list[int] = []
+    submitted: ExecutionRecord | None = None
+    kill_time = 0.0
+    try:
+        async with (
+            stdio_client(params) as (reader, writer),
+            ClientSession(reader, writer, read_timeout_seconds=timedelta(seconds=120)) as session,
+        ):
+            _ = await session.initialize()
+            attached = await session.call_tool(
+                "attach_session",
+                {"state_dir": info.state_dir, "project": info.project, "python_path": info.python},
+            )
+            assert not attached.isError, text(attached)
+            response = await session.call_tool(
+                "submit_tracked_code", {"operation_id": op, "code": work.code}
+            )
+            assert not response.isError, text(response)
+            submitted = ExecutionRecord.model_validate_json(text(response))
+            assert submitted.state == "SUBMITTED"
+            assert submitted.uid is not None
+            current, _ = read_endpoint(home)
+            children = await run_sync(child_processes, current.pid)
+            if sys.platform == "linux":
+                assert children
+            with anyio.fail_after(15):
+                # diff-guard-ok: deterministic cross-process file barrier under bounded timeout.
+                while not await anyio.Path(work.waiting).exists():  # noqa: ASYNC110
+                    await anyio.sleep(0.05)
+            assert await anyio.Path(work.waiting).read_text(encoding="utf-8") == "waiting"
+            assert not await anyio.Path(work.release).exists()
+            await _wait_busy(info, token)
+            kill_time = time.perf_counter()
+            os.kill(current.pid, signal.SIGKILL)
+            killed = True
+    except (McpError, ExceptionGroup):
+        if not killed:
+            raise
+    assert killed
+    assert submitted is not None
+    with anyio.fail_after(15):
+        # diff-guard-ok: bounded actual owner and child quiescence barrier.
+        while owner_busy(home) or any(child_alive(pid) for pid in children):  # noqa: ASYNC110
+            await anyio.sleep(0.1)
+    assert not await anyio.Path(work.release).exists()
+    await _wait_busy(info, token)
+    return submitted, kill_time, time.perf_counter()
+
+
+async def _assert_receipt_after_stop(
+    params: StdioServerParameters, info: SessionInfo, op: str, receipt: ExecutionRecord
+) -> None:
+    assert not await anyio.Path(info.token_file).exists()
+    async with (
+        stdio_client(params) as (reader, writer),
+        ClientSession(reader, writer, read_timeout_seconds=timedelta(seconds=120)) as session,
+    ):
+        _ = await session.initialize()
+        read = await session.call_tool(
+            "read_execution_receipt", {"state_dir": info.state_dir, "operation_id": op}
+        )
+        assert not read.isError, text(read)
+        assert ExecutionRecord.model_validate_json(text(read)) == receipt
+
+
+@dataclass(frozen=True)
+class BusyReceiptTrial:
+    info: SessionInfo
+    token: str = field(repr=False)
+    op: str
+    submitted: ExecutionRecord
+    work: TrackedFixture
+    expected_count: int
+    killed_at: float
+    lease_ready_at: float
+
+    def attachment(self) -> dict[str, JsonValue]:
+        return {
+            "state_dir": self.info.state_dir,
+            "project": self.info.project,
+            "python_path": self.info.python,
+        }
+
+    def saved(self) -> dict[str, JsonValue]:
+        return {**self.attachment(), "operation_id": self.op}
+
+
+class BusyReceiptMeasure(BaseModel):
+    route: Literal["full", "receipt-only"]
+    busy_result: Literal["busy-denied", "SUBMITTED"]
+    kill_to_busy_ms: float
+    lease_ready_to_busy_ms: float
+    release_to_idle_ms: float
+    actual_compute_ms: float
+    terminal_observations: int
+    idle_to_verified_receipt_ms: float
+    kill_to_verified_receipt_ms: float
+    daemon_rss_kib: int | None
+    daemon_self_cpu_ms: float | None
+    direct_live_children_delta: int | None
+
+
+async def _active_daemon_children() -> int | None:
+    if sys.platform != "linux":
+        return None
+    current, _ = read_endpoint(daemon_home())
+    return await run_sync(lambda: sum(child_alive(pid) for pid in child_processes(current.pid)))
+
+
+async def _assert_unselected(session: ClientSession) -> None:
+    response = await session.call_tool("session_info", {})
+    assert not response.isError, text(response)
+    assert json.loads(text(response)) == {"status": "selection_required"}
+    published = await session.list_tools()
+    assert "execute_code" not in {tool.name for tool in published.tools}
+
+
+async def _busy_receipt_result(
+    session: ClientSession, trial: BusyReceiptTrial, *, fast: bool
+) -> Literal["busy-denied", "SUBMITTED"]:
+    if fast:
+        response = await session.call_tool("reconcile_saved_execution", trial.saved())
+        assert not response.isError, text(response)
+        observed = ExecutionRecord.model_validate_json(text(response))
+        assert observed.state == "SUBMITTED"
+        assert observed.uid == trial.submitted.uid
+        assert observed.generation == trial.info.kernel_generation
+    else:
+        response = await session.call_tool("attach_session", trial.attachment())
+        assert response.isError
+        assert "busy" in text(response).lower()
+    await _assert_unselected(session)
+    assert not await anyio.Path(trial.work.release).exists()
+    async with create_client(trial.info.url, trial.token) as http:
+        live = await http.get(f"/api/kernels/{trial.info.kernel_id}")
+        _ = live.raise_for_status()
+        assert KernelInfo.model_validate_json(live.content).execution_state == "busy"
+    return "SUBMITTED" if fast else "busy-denied"
+
+
+async def _terminal_busy_receipt(
+    session: ClientSession, trial: BusyReceiptTrial, *, fast: bool
+) -> tuple[ExecutionRecord, int, float]:
+    if not fast:
+        attached = await session.call_tool("attach_session", trial.attachment())
+        assert not attached.isError, text(attached)
+        assert SessionInfo.model_validate_json(text(attached)) == trial.info
+    attempts = 0
+    # Server idle and queue result publication are distinct events. Apply the
+    # same explicit, bounded polling cadence to both routes, never resubmit.
+    with anyio.fail_after(15):
+        while True:
+            response = (
+                await session.call_tool("reconcile_saved_execution", trial.saved())
+                if fast
+                else await session.call_tool("reconcile_execution", {"operation_id": trial.op})
+            )
+            attempts += 1
+            assert not response.isError, text(response)
+            receipt = ExecutionRecord.model_validate_json(text(response))
+            if receipt.state == "OBSERVED":
+                break
+            assert receipt.state == "SUBMITTED"
+            await anyio.sleep(0.05)
+    assert receipt.state == "OBSERVED"
+    assert receipt.uid == trial.submitted.uid
+    assert receipt.generation == trial.info.kernel_generation
+    assert receipt.receipt is not None
+    assert receipt.receipt.status == "ok"
+    assert receipt.receipt.outputs is not None
+    expected = f"{trial.work.expected} {trial.expected_count}"
+    lines = "".join(
+        value
+        for item in receipt.receipt.outputs
+        if item.get("output_type") == "stream"
+        for value in [item.get("text")]
+        if isinstance(value, str)
+    ).splitlines()
+    assert expected in lines
+    compute = [re.fullmatch(r"fixture_compute_ms ([0-9.]+)", line) for line in lines]
+    values = [float(match.group(1)) for match in compute if match is not None]
+    assert len(values) == 1
+    assert values[0] > 0
+    return receipt, attempts, values[0]
+
+
+async def _measure_saved_receipt_route(
+    params: StdioServerParameters, trial: BusyReceiptTrial, *, fast: bool
+) -> tuple[BusyReceiptMeasure, ExecutionRecord]:
+    async with (
+        stdio_client(params) as (reader, writer),
+        ClientSession(reader, writer, read_timeout_seconds=timedelta(seconds=120)) as session,
+    ):
+        _ = await session.initialize()
+        before = await current_daemon_resources()
+        initial_children = await _active_daemon_children()
+        busy_result = await _busy_receipt_result(session, trial, fast=fast)
+        busy_at = time.perf_counter()
+        _ = await anyio.Path(trial.work.release).write_text("release", encoding="utf-8")
+        released_at = time.perf_counter()
+        await wait_idle(trial.info, trial.token)
+        idle_at = time.perf_counter()
+        receipt, attempts, compute_ms = await _terminal_busy_receipt(session, trial, fast=fast)
+        observed_at = time.perf_counter()
+        after = await current_daemon_resources()
+        final_children = await _active_daemon_children()
+        delta = (
+            final_children - initial_children
+            if final_children is not None and initial_children is not None
+            else None
+        )
+        if fast:
+            await _assert_unselected(session)
+            if delta is not None:
+                assert delta == 0
+            repeated = await session.call_tool("reconcile_saved_execution", trial.saved())
+            assert not repeated.isError, text(repeated)
+            assert ExecutionRecord.model_validate_json(text(repeated)) == receipt
+        else:
+            if delta is not None:
+                assert delta > 0
+            repeated = await session.call_tool("reconcile_execution", {"operation_id": trial.op})
+            assert not repeated.isError, text(repeated)
+            assert ExecutionRecord.model_validate_json(text(repeated)) == receipt
+            detached = await session.call_tool("detach_session", {})
+            assert not detached.isError
+        assert receipt.uid is not None
+        async with create_client(trial.info.url, trial.token) as http:
+            consumed = await http.get(f"/api/kernels/{trial.info.kernel_id}/requests/{receipt.uid}")
+            assert consumed.status_code == 404
+        return BusyReceiptMeasure(
+            route="receipt-only" if fast else "full",
+            busy_result=busy_result,
+            kill_to_busy_ms=(busy_at - trial.killed_at) * 1000,
+            lease_ready_to_busy_ms=(busy_at - trial.lease_ready_at) * 1000,
+            release_to_idle_ms=(idle_at - released_at) * 1000,
+            actual_compute_ms=compute_ms,
+            terminal_observations=attempts,
+            idle_to_verified_receipt_ms=(observed_at - idle_at) * 1000,
+            kill_to_verified_receipt_ms=(observed_at - trial.killed_at) * 1000,
+            daemon_rss_kib=after[0] if after else None,
+            daemon_self_cpu_ms=after[2] - before[2] if after and before else None,
+            direct_live_children_delta=delta,
+        ), receipt
+
+
+async def _busy_receipt_cohort(
+    project: Path, selected_python: str, expected: str
+) -> tuple[str, list[BusyReceiptMeasure]]:
+    direct, persistent = params_for(project), params_for(project, persistent=True)
+    info = await create_work_session(direct, project, selected_python)
+    assert info.kernel_generation is not None
+    measurements: list[BusyReceiptMeasure] = []
+    last: tuple[str, ExecutionRecord] | None = None
+    try:
+        assert info.receipt_control_profile == RECEIPT_CONTROL_PROFILE
+        token = await anyio.Path(info.token_file).read_text(encoding="utf-8")
+        # Two balanced pairs per independent kernel: AB then BA, same fixture workload.
+        for ordinal, fast in enumerate((False, True, True, False), 1):
+            fixture_dir = project / f"comparison-{ordinal}"
+            await anyio.Path(fixture_dir).mkdir()
+            work = await run_sync(tracked_fixture, fixture_dir, expected)
+            work = work.model_copy(
+                update={"code": work.code + "\nprint('fixture_compute_ms', tracked_compute_ms)\n"}
+            )
+            op = str(uuid.uuid4())
+            try:
+                submitted, killed_at, ready_at = await _actual_held_tracked_death(
+                    persistent, info, token, op, work
+                )
+                trial = BusyReceiptTrial(
+                    info, token, op, submitted, work, ordinal, killed_at, ready_at
+                )
+                measurement, observed = await _measure_saved_receipt_route(
+                    persistent, trial, fast=fast
+                )
+                measurements.append(measurement)
+                last = op, observed
+            finally:
+                if not await anyio.Path(work.release).exists():
+                    _ = await anyio.Path(work.release).write_text("cleanup", encoding="utf-8")
+    finally:
+        await stop_saved_session(Path(info.state_dir))
+    assert last is not None
+    await _assert_receipt_after_stop(direct, info, last[0], last[1])
+    return info.kernel_generation, measurements
+
+
+@pytest.mark.anyio
+@pytest.mark.integration
+@pytest.mark.skipif(os.name != "posix", reason="Optional POSIX-private saved receipt observation")
+async def test_real_busy_saved_receipt_route_matched_comparison(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Six balanced matched pairs, real controller death, exact UID and one fixture effect."""
+    python = os.environ.get("JUPYTER_LIVE_TEST_PYTHON")
+    if python is None:
+        pytest.skip("Select the locked Jupyter analysis environment.")
+    selected = await run_sync(inspect_environment, Path(python))
+    assert selected.ready
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    expected = await run_sync(
+        lambda: hashlib.sha256(
+            str(sum((index * index) % 1000003 for index in range(5000000))).encode()
+        ).hexdigest()
+    )
+    results: list[list[BusyReceiptMeasure]] = []
+    generations: set[str] = set()
+    try:
+        for cohort in range(3):
+            project = tmp_path / f"busy-receipt-{cohort}"
+            await anyio.Path(project).mkdir()
+            generation, rows = await _busy_receipt_cohort(project, selected.python, expected)
+            assert generation not in generations
+            generations.add(generation)
+            assert len(rows) == 4
+            results.append(rows)
+    finally:
+        await stop_controller_daemon_if_idle()
+    assert len(generations) == 3
+    with capsys.disabled():
+        for index, rows in enumerate(results):
+            # diff-guard-ok: aggregate synthetic timings only, no source, credentials or outputs.
+            print(  # noqa: T201 - bounded real fixture evidence.
+                f"JUPYTER_BUSY_RECEIPT_COHORT {index} "
+                + json.dumps([row.model_dump() for row in rows])
+            )
