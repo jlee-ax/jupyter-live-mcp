@@ -25,6 +25,9 @@ const REGISTRATION = Object.freeze({ visibility:'private', app_id:APP_ID, app_sl
 const APP_INSTALLATIONS = '/app/installations?per_page=100&page=1';
 const PUBLIC_CONTROL = '/apps/github-actions';
 const PUBLIC_LOOKUP = '/apps/'+APP_SLUG;
+const REVIEW_WORKFLOW_ID = 467087077;
+const REVIEW_WORKFLOW_PATH = '.github/workflows/grace-reviewer-live.yml';
+const PROOF_TTL = 2 * 60 * 1000;
 const PERMISSIONS = Object.freeze({ contents: 'read', pull_requests: 'write', metadata: 'read' });
 const MODE = { APPROVE: 'APPROVED', REQUEST_CHANGES: 'CHANGES_REQUESTED' };
 const TTL = 15 * 60 * 1000;
@@ -35,9 +38,14 @@ const NONCE = /^[a-f0-9]{32}$/;
 const PACKET_KEYS = ['schema','repo','pr','head','base','tree','reviewer','mode','verdict',
   'reviewed_at','evidence_sha256','findings','body','workflow_runs','nonce','registration'];
 const COMMAND = /^\/grace-reviewer publish digest=([a-f0-9]{64}) packet=([A-Za-z0-9_-]{1,20000})$/;
+const RESUME = /^\/grace-reviewer resume digest=([a-f0-9]{64}) packet=([A-Za-z0-9_-]{1,4000})$/;
+const RESUME_KEYS=['schema','repo','pr','original_comment','original_digest','prior_run','nonce','registration'];
 const SAFE_TEXT = text => typeof text === 'string' && !/[\x00-\x08\x0b-\x1f\x7f]/.test(text) &&
   !/-----BEGIN [A-Z ]*PRIVATE KEY-----|\bgh[pousr]_[A-Za-z0-9]{24,}|\bgithub_pat_[A-Za-z0-9_]{24,}/.test(text);
-class ReviewError extends Error {}
+class ReviewError extends Error {
+  constructor(code,diagnostic){super(code);if(diagnostic)this.diagnostic=diagnostic;}
+}
+const wrap=(code,error)=>new ReviewError(code,error instanceof ReviewError?error.diagnostic:undefined);
 function requireReview(ok, code) { if (!ok) throw new ReviewError(code); }
 const id = n => Number.isSafeInteger(n) && n > 0;
 const exact = (obj, fields) => obj && typeof obj === 'object' && !Array.isArray(obj) &&
@@ -79,8 +87,8 @@ function validatePacket(p, commandTimestamp, now) {
     (p.verdict === 'APPROVE' ? id(p.workflow_runs.ci) && id(p.workflow_runs.validator) :
       p.workflow_runs.ci === null && p.workflow_runs.validator === null), 'RUN_IDS_INVALID');
 }
-function parse(body, createdAt, now) {
-  const m = typeof body === 'string' && body.match(COMMAND);
+function decodeCommand(body,pattern) {
+  const m = typeof body === 'string' && body.match(pattern);
   requireReview(m && m[0] === body, 'COMMAND_INVALID');
   const raw = Buffer.from(m[2], 'base64url');
   requireReview(raw.toString('base64url') === m[2] && hash(raw) === m[1] &&
@@ -90,17 +98,34 @@ function parse(body, createdAt, now) {
   // Reject duplicate keys (JSON parse would collapse them), noncanonical text,
   // non-UTF8 replacement, and alternate normalization/spaces/keys/ordering.
   requireReview(Buffer.from(encode(p),'utf8').equals(raw), 'PACKET_NOT_CANONICAL');
-  validatePacket(p, Date.parse(createdAt), now);
-  return { ...p, digest:m[1] };
+  return { object:p, digest:m[1] };
+}
+function parse(body,createdAt,now){
+  const d=decodeCommand(body,COMMAND);validatePacket(d.object,githubStamp(createdAt),now);
+  return {...d.object,digest:d.digest};
+}
+function parseResume(body){
+  const d=decodeCommand(body,RESUME),p=d.object;
+  requireReview(exact(p,RESUME_KEYS)&&p.schema===1&&p.repo===REPO&&id(p.pr)&&
+    id(p.original_comment)&&hex(p.original_digest,DIGEST)&&id(p.prior_run)&&hex(p.nonce,NONCE),
+  'RESUME_FIELDS_OR_IDENTITY');
+  requireReview(exact(p.registration,Object.keys(REGISTRATION))&&encode(p.registration)===encode(REGISTRATION),
+    'OWNER_REGISTRATION_ATTESTATION');
+  return {...p,digest:d.digest};
 }
 function owner(u) { return u?.id === OWNER_ID && u.login === OWNER; }
-function fresh(c, now) {
-  const t=Date.parse(c?.created_at);
-  requireReview(Number.isFinite(t) && t <= now && now - t <= TTL, 'COMMAND_EXPIRED');
+function githubStamp(s){
+  if(typeof s!=='string'||!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z$/.test(s))return NaN;
+  const t=Date.parse(s),canonical=s.length===20?s.slice(0,-1)+'.000Z':s;
+  return Number.isFinite(t)&&new Date(t).toISOString()===canonical?t:NaN;
+}
+function fresh(c, now, maxAge=TTL) {
+  const t=githubStamp(c?.created_at);
+  requireReview(Number.isFinite(t) && t <= now && now - t <= maxAge, 'COMMAND_EXPIRED');
   requireReview(owner(c.user) && c.author_association === 'OWNER' && id(c.id) &&
     c.updated_at === c.created_at, 'COMMAND_NOT_OWNER_OR_EDITED');
 }
-function eventPacket(env,event,now) {
+function eventContext(env,event,now) {
   requireReview(env.GITHUB_EVENT_NAME === 'issue_comment' && event?.action === 'created' &&
     env.GITHUB_REPOSITORY === REPO && env.GITHUB_REPOSITORY_ID === String(RID) &&
     env.GITHUB_REF === 'refs/heads/main' && hex(env.GITHUB_SHA,SHA) &&
@@ -111,19 +136,120 @@ function eventPacket(env,event,now) {
     event.issue?.pull_request && id(event.issue.number) && id(event.issue.id),
     'EVENT_OWNER_REPO_OR_REF');
   fresh(event.comment,now);
-  const p=parse(event.comment.body,event.comment.created_at,now);
+}
+function eventTuple(env,event,p){
   requireReview(event.issue.number === p.pr &&
     event.issue.pull_request.url === 'https://api.github.com'+ROOT+'/pulls/'+p.pr &&
     event.comment.issue_url === 'https://api.github.com'+ROOT+'/issues/'+p.pr &&
     env.GITHUB_SHA === p.base,'EVENT_TUPLE_CONFLICT');
-  return p;
 }
-function verifyComment(c,event,p,now) {
+function verifyComment(c,event,p,now,context) {
   fresh(c,now);
   const orig=event.comment;
   requireReview(c.id === orig.id && c.body === orig.body && c.created_at === orig.created_at &&
     c.updated_at === orig.updated_at && c.issue_url === orig.issue_url &&
-    parse(c.body,c.created_at,now).digest === p.digest, 'COMMAND_CHANGED');
+    (context.recovery?parseResume(c.body).digest===context.recovery.digest:
+      parse(c.body,c.created_at,now).digest===p.digest), 'COMMAND_CHANGED');
+}
+// No new network read: the exact immutable current/original comments and
+// decision were already verified by preflight. Revalidate their time windows
+// synchronously after awaited work, at each privileged boundary.
+function requireFreshContext(env,event,context,now){
+  eventContext(env,event,now);
+  const {p,recovery,original}=context;
+  if(!recovery){
+    const current=parse(event.comment.body,event.comment.created_at,now);
+    requireReview(current.digest===p.digest,'COMMAND_CHANGED');
+  }else{
+    const current=parseResume(event.comment.body);
+    requireReview(current.digest===recovery.digest&&current.original_digest===p.digest&&
+      original.id===current.original_comment&&original.issue_url===issueURL(p.pr),
+      'RESUME_ORIGINAL_DECISION_CONFLICT');
+    fresh(original,now,REVIEW_TTL);
+    const decision=parse(original.body,original.created_at,now);
+    requireReview(decision.digest===p.digest,'RESUME_ORIGINAL_DECISION_CONFLICT');
+  }
+  eventTuple(env,event,p);
+}
+function issueURL(pr){return 'https://api.github.com'+ROOT+'/issues/'+pr;}
+async function readOriginal(read,recovery,p,now){
+  const c=await read('/issues/comments/'+recovery.original_comment);
+  fresh(c,now,REVIEW_TTL);
+  requireReview(c.id===recovery.original_comment&&c.issue_url===issueURL(recovery.pr),
+    'RESUME_ORIGINAL_COMMENT_CONFLICT');
+  const original=parse(c.body,c.created_at,now);
+  requireReview(original.digest===recovery.original_digest&&original.pr===recovery.pr&&
+    (!p||original.digest===p.digest),'RESUME_ORIGINAL_DECISION_CONFLICT');
+  return {c,p:original};
+}
+const runTitle=(pr,comment)=>'Grace reviewer PR '+pr+' comment '+comment;
+const runMatches=(run,runId,p,comment)=>run?.id===runId&&run.workflow_id===REVIEW_WORKFLOW_ID&&
+  run.path===REVIEW_WORKFLOW_PATH&&run.display_title===runTitle(p.pr,comment)&&
+  run.event==='issue_comment'&&run.head_sha===p.base&&run.head_branch==='main'&&
+  run.repository?.id===RID&&run.head_repository?.id===RID&&owner(run.actor)&&owner(run.triggering_actor)&&
+  run.run_attempt===1;
+async function completeRunHistory(read,p){
+  const history=await read('/actions/workflows/'+REVIEW_WORKFLOW_ID+'/runs?event=issue_comment&head_sha='+p.base+'&per_page=100&page=1');
+  requireReview(Array.isArray(history?.workflow_runs)&&history.total_count===history.workflow_runs.length&&
+    history.total_count<100,'REVIEWER_RUN_HISTORY_INCOMPLETE');
+  return history.workflow_runs;
+}
+async function verifyCurrentRun(read,env,event,p,now){
+  // Concurrency alone is not idempotence: distinct run IDs for one immutable
+  // comment could be delivered serially, with an earlier review still hidden.
+  const raw=env.GITHUB_RUN_ID,runId=Number(raw);
+  requireReview(typeof raw==='string'&&/^[1-9]\d{0,15}$/.test(raw)&&id(runId)&&env.GITHUB_RUN_ATTEMPT==='1',
+    'CURRENT_RUN_ID_INVALID');
+  const run=await read('/actions/runs/'+runId);
+  const began=githubStamp(run?.run_started_at),created=githubStamp(event.comment.created_at);
+  requireReview(runMatches(run,runId,p,event.comment.id)&&run.status==='in_progress'&&run.conclusion===null&&
+    Number.isFinite(began)&&created<=began&&began<=now,'CURRENT_RUN_IDENTITY_UNPROVEN');
+  const history=await completeRunHistory(read,p);
+  const matches=history.filter(r=>r.display_title===runTitle(p.pr,event.comment.id));
+  requireReview(matches.length===1&&runMatches(matches[0],runId,p,event.comment.id)&&
+    matches[0].status==='in_progress'&&matches[0].conclusion===null,'CURRENT_RUN_NOT_UNIQUE');
+}
+async function verifyPriorNeverPublished(read,recovery,original,event,p){
+  // Require an actual failed protected run bound by trusted workflow run-name
+  // to this original immutable owner comment. A started/uncertain publisher,
+  // legacy run without a bound title, rerun, or missing evidence is never eligible.
+  const run=await read('/actions/runs/'+recovery.prior_run);
+  const began=githubStamp(run?.run_started_at),created=githubStamp(original.created_at),end=githubStamp(run?.updated_at),
+    resumed=githubStamp(event.comment.created_at);
+  requireReview(runMatches(run,recovery.prior_run,p,original.id)&&run.status==='completed'&&run.conclusion==='failure'&&
+    Number.isFinite(began)&&Number.isFinite(end)&&created<=began&&began<=end&&end<=resumed,
+    'RESUME_PRIOR_RUN_NOT_PROVEN');
+  // The exact comment should have generated one workflow run, not several
+  // different run IDs through duplicated delivery. Prove complete first-page
+  // history from this workflow/event/main tuple before accepting a prior run.
+  const history=await completeRunHistory(read,p);
+  const matches=history.filter(r=>r.display_title===runTitle(p.pr,original.id));
+  requireReview(matches.length===1&&runMatches(matches[0],run.id,p,original.id)&&
+    matches[0].status==='completed'&&matches[0].conclusion==='failure','RESUME_PRIOR_RUN_NOT_UNIQUE');
+  const result=await read('/actions/runs/'+recovery.prior_run+'/attempts/1/jobs?per_page=100');
+  requireReview(result?.total_count===2&&Array.isArray(result.jobs)&&result.jobs.length===2,
+    'RESUME_PRIOR_JOBS_INCOMPLETE');
+  const pre=result.jobs.find(j=>j.name==='preflight'),pub=result.jobs.find(j=>j.name==='publish');
+  requireReview(pre&&pub&&pre.id!==pub.id&&[pre,pub].every(j=>id(j.id)&&j.run_id===run.id&&
+    j.run_attempt===1&&j.head_sha===p.base&&j.status==='completed')&&pre.conclusion==='failure'&&
+    pub.conclusion==='skipped'&&Array.isArray(pub.steps)&&pub.steps.length===0&&
+    (pub.runner_id===null||pub.runner_id===0)&&(pub.runner_name===null||pub.runner_name===''),
+    'RESUME_PUBLISHER_MAY_HAVE_STARTED');
+}
+async function eventPacket(env,event,now,read){
+  eventContext(env,event,now);
+  requireReview(typeof event.comment.body==='string','COMMAND_INVALID');
+  if(!event.comment.body.startsWith('/grace-reviewer resume ')){
+    const p=parse(event.comment.body,event.comment.created_at,now);eventTuple(env,event,p);
+    return {p,recovery:null,original:null};
+  }
+  const recovery=parseResume(event.comment.body);
+  const {c:original,p}=await readOriginal(read,recovery,null,now);
+  requireReview(original.id!==event.comment.id&&Date.parse(original.created_at)<Date.parse(event.comment.created_at)&&
+    recovery.nonce!==p.nonce,'RESUME_AUTHORIZATION_CONFLICT');
+  eventTuple(env,event,p);
+  await verifyPriorNeverPublished(read,recovery,original,event,p);
+  return {p,recovery,original};
 }
 function verifyPR(pr,p,config) {
   const author=pr?.user;
@@ -229,7 +355,7 @@ function configFromEnv() {
   // Deliberately fixed, not operator-supplied mutable environment variables.
   return { installationId:INSTALLATION_ID, botId:BOT_ID };
 }
-async function verifyDispatchHistory(read,event,p) {
+async function verifyDispatchHistory(read,event,p,context) {
   // New owner dispatch cannot blindly repeat an earlier issue comment for the
   // same head, even if a previous POST's response was lost. A different head
   // requires a new review nonce. Refuse incomplete history rather than guess.
@@ -237,8 +363,19 @@ async function verifyDispatchHistory(read,event,p) {
   requireReview(Array.isArray(comments)&&comments.length<100&&
     comments.filter(c=>c?.id===event.comment.id&&c.body===event.comment.body).length===1,
     'DISPATCH_HISTORY_INCOMPLETE');
+  if(context.recovery)requireReview(comments.filter(c=>c.id===context.original.id&&c.body===context.original.body&&
+    c.created_at===context.original.created_at&&c.updated_at===context.original.updated_at).length===1,
+    'RESUME_ORIGINAL_HISTORY_INCOMPLETE');
   for(const c of comments){
     if(c.id===event.comment.id||!owner(c.user)||typeof c.body!=='string')continue;
+    if(context.recovery&&c.id===context.original.id)continue;
+    if(c.body.startsWith('/grace-reviewer resume ')){
+      let prior;try{prior=parseResume(c.body);}catch{if(context.recovery)throw new ReviewError('RESUME_HISTORY_UNCERTAIN');continue;}
+      requireReview(prior.original_digest!==p.digest&&(!context.recovery||
+        (prior.original_comment!==context.original.id&&prior.nonce!==context.recovery.nonce)),
+        'EARLIER_RESUME_DO_NOT_REPEAT');
+      continue;
+    }
     const m=c.body.match(COMMAND);
     if(!m||m[0]!==c.body)continue;
     let prior;
@@ -252,10 +389,17 @@ async function verifyDispatchHistory(read,event,p) {
       requireReview(prior.nonce!==p.nonce&&prior.head!==p.head,'EARLIER_DISPATCH_DO_NOT_REPEAT');
   }
 }
-async function preflight({env,event,get,now=Date.now,config=configFromEnv()}) {
-  let p=eventPacket(env,event,now());
+async function preflightContext({env,event,get,now=Date.now,config=configFromEnv(),confirmedReviewId=null}) {
   const read=path=>get(ROOT+path);
-  const readComment=async()=>verifyComment(await read('/issues/comments/'+event.comment.id),event,p,now());
+  const context=await eventPacket(env,event,now(),read),p=context.p;
+  const readComment=async()=>{
+    verifyComment(await read('/issues/comments/'+event.comment.id),event,p,now(),context);
+    if(context.recovery){
+      const {c}=await readOriginal(read,context.recovery,p,now());
+      requireReview(c.body===context.original.body&&c.created_at===context.original.created_at&&
+        c.updated_at===context.original.updated_at,'RESUME_ORIGINAL_CHANGED');
+    }
+  };
   const core=async()=>{
     const pr=await read('/pulls/'+p.pr);
     verifyPR(pr,p,config);
@@ -265,7 +409,7 @@ async function preflight({env,event,get,now=Date.now,config=configFromEnv()}) {
     return pr;
   };
   await readComment();
-  await verifyDispatchHistory(read,event,p);
+  await verifyDispatchHistory(read,event,p,context);
   const pr=await core();
   if(p.verdict==='APPROVE'){
     await validateMainRules(get);
@@ -276,9 +420,18 @@ async function preflight({env,event,get,now=Date.now,config=configFromEnv()}) {
   requireReview(last.id===pr.id&&last.head.ref===pr.head.ref&&
     (p.verdict!=='APPROVE'||last.merge_commit_sha===pr.merge_commit_sha),'PR_CHANGED_DURING_REVIEW');
   await readComment();
-  await verifyDispatchHistory(read,event,p);
-  return p;
+  await verifyDispatchHistory(read,event,p,context);
+  if(context.recovery){
+    // No prior exact review is allowed on the resume path, even if it matches.
+    const v=await verifiedHistory(get,p,config);
+    requireReview(confirmedReviewId===null?v===null:v?.id===confirmedReviewId,'RESUME_ALREADY_REVIEWED');
+    await verifyPriorNeverPublished(read,context.recovery,context.original,event,p);
+  }
+  await verifyCurrentRun(read,env,event,p,now());
+  requireFreshContext(env,event,context,now());
+  return context;
 }
+async function preflight(options){return (await preflightContext(options)).p;}
 const body=p=>[
   'Independent release-candidate review — GPT-6.2 Astra Ultra.',
   'Head: '+p.head,'Base: '+p.base,'Tree: '+p.tree,
@@ -291,7 +444,7 @@ const body=p=>[
 function sameReview(r,p,config) {
   return id(r?.id)&&r.commit_id===p.head&&r.state===MODE[p.verdict]&&r.body===body(p)&&
     r.user?.id===config.botId&&r.user.login===BOT_LOGIN&&r.user.type==='Bot'&&
-    Number.isFinite(Date.parse(r.submitted_at));
+    Number.isFinite(githubStamp(r.submitted_at));
 }
 function jwtForKey(key, now) {
   const t=Math.floor(now/1000), enc=x=>Buffer.from(JSON.stringify(x)).toString('base64url');
@@ -302,7 +455,41 @@ function jwtForKey(key, now) {
     return message+'.'+crypto.sign('RSA-SHA256',Buffer.from(message),privateKey).toString('base64url');}
   catch{throw new ReviewError('REVIEWER_KEY_INVALID');}
 }
-function makeRequest(http=fetch) {
+function routeClass(method,path){
+  if(path===PUBLIC_CONTROL)return 'PUBLIC_CONTROL';if(path===PUBLIC_LOOKUP)return 'PUBLIC_LOOKUP';
+  if(path==='/app')return 'APP_IDENTITY';if(path===APP_INSTALLATIONS)return 'APP_INSTALLATIONS';
+  if(path==='/app/installations/'+INSTALLATION_ID)return 'APP_INSTALLATION';
+  if(path==='/app/installations/'+INSTALLATION_ID+'/access_tokens')return 'TOKEN_MINT';
+  if(path==='/installation/repositories?per_page=100')return 'TOKEN_REPOSITORIES';
+  if(path==='/installation/token')return 'TOKEN_REVOKE';
+  if(method==='POST')return 'REVIEW_POST';
+  const sub=path.slice(ROOT.length);
+  for(const [pattern,name] of [
+    [/^\/issues\/comments\//,'OWNER_COMMENT'],[/^\/issues\/\d+\/comments\?/,'COMMENT_HISTORY'],
+    [/^\/pulls\/\d+\/reviews\//,'REVIEW_READBACK'],[/^\/pulls\/\d+\/reviews/,'REVIEW_HISTORY'],
+    [/^\/pulls\//,'PULL_REQUEST'],[/^\/branches\//,'MAIN_BRANCH'],[/^\/git\/commits\//,'COMMIT_TREE'],
+    [/^\/contents\//,'PROTECTED_CONTENT'],[/^\/actions\/workflows\/\d+\/runs\?/,'REVIEWER_RUN_HISTORY'],[/^\/actions\/workflows\//,'WORKFLOW_IDENTITY'],
+    [/^\/actions\/runs\/\d+\/attempts\//,'RUN_JOBS'],[/^\/actions\/runs\//,'REVIEWER_RUN_IDENTITY'],
+    [/^\/actions\/runs\?/,'CI_RUN_LIST'],[/^\/commits\/[^/]+\/check-runs\?/,'CHECK_RUNS'],
+    [/^\/rules\/branches\//,'EFFECTIVE_RULES'],[/^\/rulesets/,'RULESET']
+  ])if(pattern.test(sub))return name;
+  return 'REPOSITORY_READ';
+}
+function rateNumber(headers,name,max){
+  const value=headers.get(name);
+  if(typeof value!=='string'||!/^\d{1,12}$/.test(value))return null;
+  const n=Number(value);return Number.isSafeInteger(n)&&n<=max?n:null;
+}
+function diagnostic(method,path,status,headers){
+  const route=routeClass(method,path);
+  const remaining=headers?rateNumber(headers,'x-ratelimit-remaining',100000000):null,
+    reset=headers?rateNumber(headers,'x-ratelimit-reset',9999999999):null,
+    retryAfter=headers?rateNumber(headers,'retry-after',86400):null,
+    limit=headers?rateNumber(headers,'x-ratelimit-limit',100000000):null;
+  const throttle=(status===403||status===429)&&(remaining===0||retryAfter!==null);
+  return {route,status,rateLimited:throttle,rateLimit:limit,remaining,reset,retryAfter};
+}
+function makeRequest(http=fetch,phaseProvider=()=>'UNSPECIFIED') {
   const deadline=Date.now()+4*60*1000;
   return async(method,path,token,data)=>{
     const anonymous=method==='GET'&&(path===PUBLIC_CONTROL||path===PUBLIC_LOOKUP);
@@ -310,7 +497,7 @@ function makeRequest(http=fetch) {
       path==='/app' || path===APP_INSTALLATIONS || path==='/app/installations/'+INSTALLATION_ID ||
       path==='/installation/repositories?per_page=100' ||
       (path.startsWith(ROOT+'/')&&!/[\\\r\n#]/.test(path)&&!path.includes('..')&&
-       /^\/(?:issues\/comments\/[1-9]\d*|issues\/[1-9]\d*\/comments\?per_page=100&page=1|pulls\/[1-9]\d*(?:\/reviews(?:\/[1-9]\d*|\?per_page=100)?)?|branches\/main|git\/commits\/[a-f0-9]{40}|contents\/[A-Za-z0-9._/-]+\?ref=[a-f0-9]{40}|actions\/workflows\/[1-9]\d*|actions\/runs\?event=pull_request&head_sha=[a-f0-9]{40}&per_page=100|actions\/runs\/[1-9]\d*\/attempts\/[1-9]\d*\/jobs\?per_page=100|commits\/[a-f0-9]{40}\/check-runs\?filter=all&per_page=100|rules\/branches\/main\?per_page=100&page=1|rulesets\/[1-9]\d*|rulesets\?includes_parents=true&per_page=100&page=1)$/.test(path.slice(ROOT.length))));
+       /^\/(?:issues\/comments\/[1-9]\d*|issues\/[1-9]\d*\/comments\?per_page=100&page=1|pulls\/[1-9]\d*(?:\/reviews(?:\/[1-9]\d*|\?per_page=100)?)?|branches\/main|git\/commits\/[a-f0-9]{40}|contents\/[A-Za-z0-9._/-]+\?ref=[a-f0-9]{40}|actions\/workflows\/[1-9]\d*|actions\/workflows\/467087077\/runs\?event=issue_comment&head_sha=[a-f0-9]{40}&per_page=100&page=1|actions\/runs\/[1-9]\d*|actions\/runs\?event=pull_request&head_sha=[a-f0-9]{40}&per_page=100|actions\/runs\/[1-9]\d*\/attempts\/[1-9]\d*\/jobs\?per_page=100|commits\/[a-f0-9]{40}\/check-runs\?filter=all&per_page=100|rules\/branches\/main\?per_page=100&page=1|rulesets\/[1-9]\d*|rulesets\?includes_parents=true&per_page=100&page=1)$/.test(path.slice(ROOT.length))));
     const allowedPost=method==='POST'&&(path==='/app/installations/'+INSTALLATION_ID+'/access_tokens'||
       new RegExp('^'+ROOT+'/pulls/[1-9][0-9]*/reviews$').test(path));
     const allowedDelete=method==='DELETE'&&path==='/installation/token';
@@ -328,18 +515,34 @@ function makeRequest(http=fetch) {
       }
     }else requireReview(data===undefined,'NON_POST_BODY_DENIED');
     requireReview(Date.now()<deadline+(allowedDelete?20000:0),'API_TIME_BUDGET_EXCEEDED');
+    const phase=phaseProvider();
+    const details=(status,headers)=>({phase,...diagnostic(method,path,status,headers)});
     let response;
     try {
       response=await http('https://api.github.com'+path,{method,redirect:'error',
         headers:{...(anonymous?{}:{Authorization:'Bearer '+token}),Accept:'application/vnd.github+json',
           'X-GitHub-Api-Version':'2022-11-28','Content-Type':'application/json'},
         ...(data!==undefined?{body:JSON.stringify(data)}:{}),signal:AbortSignal.timeout(Math.min(15000,Math.max(1,deadline+(allowedDelete?20000:0)-Date.now())))});
-    }catch{throw new ReviewError('API_TRANSPORT_UNCERTAIN');}
+    }catch{throw new ReviewError('API_TRANSPORT_UNCERTAIN',details(null,null));}
     const expected=path===PUBLIC_LOOKUP?404:allowedDelete?204:allowedPost?(path.includes('/access_tokens')?201:200):200;
-    requireReview(response.status===expected,'API_HTTP_'+response.status);
+    if(response.status!==expected)throw new ReviewError('API_HTTP_'+response.status,
+      details(response.status,response.headers));
     // Exact first page, max page size, singleton body checked by the caller.
     // A Link header means the complete-list proof does not hold; never follow it.
     if(path===APP_INSTALLATIONS)requireReview(response.headers.get('link')===null,'APP_INSTALLATION_LIST_INCOMPLETE');
+    if(path.startsWith(ROOT+'/actions/workflows/'+REVIEW_WORKFLOW_ID+'/runs?'))
+      requireReview(response.headers.get('link')===null,'REVIEWER_RUN_HISTORY_INCOMPLETE');
+    if(path.startsWith(ROOT+'/')&&/^\/actions\/runs\/[1-9]\d*\/attempts\/[1-9]\d*\/jobs\?per_page=100$/.test(path.slice(ROOT.length)))
+      requireReview(response.headers.get('link')===null,'RUN_JOBS_INCOMPLETE');
+    if(path.startsWith(ROOT+'/')&&/^\/issues\/[1-9]\d*\/comments\?per_page=100&page=1$/.test(path.slice(ROOT.length)))
+      requireReview(response.headers.get('link')===null,'DISPATCH_HISTORY_INCOMPLETE');
+    if(path.startsWith(ROOT+'/')&&/^\/pulls\/[1-9]\d*\/reviews\?per_page=100$/.test(path.slice(ROOT.length)))
+      requireReview(response.headers.get('link')===null,'REVIEW_HISTORY_INCOMPLETE');
+    // Every allowlisted paginated GET is a complete-first-page proof. Keep
+    // specific historical diagnostics above, and fail closed for any other
+    // contradictory (even empty) Link header; never follow arbitrary pages.
+    if(allowedGet&&/[?&]per_page=100(?:&|$)/.test(path))
+      requireReview(response.headers.get('link')===null,'REVIEWER_LIST_INCOMPLETE_'+routeClass(method,path));
     if(allowedDelete||path===PUBLIC_LOOKUP)return null;
     // Bound parser; avoid exposing API bodies or attacker-supplied diagnostics.
     try{
@@ -373,6 +576,25 @@ function installationMatches(i,config){
     i.repository_selection==='selected'&&i.suspended_at===null&&i.suspended_by===null&&
     samePermissions(i.permissions)&&noEvents(i.events);
 }
+async function verifyPublicScope(request){
+  const control=await request('GET',PUBLIC_CONTROL);
+  requireReview(control?.id===M.ACTIONS_ID&&control.slug==='github-actions','PUBLIC_PROBE_CONTROL');
+  requireReview(await request('GET',PUBLIC_LOOKUP)===null,'PUBLIC_PROBE_CONFLICT');
+}
+function publicProof(env,event,p,now){
+  requireReview(typeof env.GITHUB_RUN_ID==='string'&&/^[1-9]\d{0,17}$/.test(env.GITHUB_RUN_ID),'PUBLIC_PROOF_RUN_ID');
+  return {schema:1,run:env.GITHUB_RUN_ID,attempt:env.GITHUB_RUN_ATTEMPT,comment:event.comment.id,
+    digest:p.digest,head:p.head,base:p.base,observed_at:new Date(now).toISOString()};
+}
+function proofString(proof){return Buffer.from(encode(proof)).toString('base64url');}
+function verifyPublicProof(raw,env,event,p,now){
+  requireReview(typeof raw==='string'&&raw.length<1500&&/^[A-Za-z0-9_-]+$/.test(raw),'PUBLIC_PROOF_INVALID');
+  let proof;try{proof=JSON.parse(Buffer.from(raw,'base64url').toString('utf8'));}catch{throw new ReviewError('PUBLIC_PROOF_INVALID');}
+  const expected=publicProof(env,event,p,now),observed=githubStamp(proof?.observed_at);
+  expected.observed_at=proof?.observed_at;
+  requireReview(proofString(proof)===raw&&encode(proof)===encode(expected)&&Number.isFinite(observed)&&
+    observed<=now&&now-observed<=PROOF_TTL,'PUBLIC_PROOF_STALE_OR_CONFLICT');
+}
 async function verifyAppScope(request,jwt,p,config){
   requireReview(exact(p.registration,Object.keys(REGISTRATION))&&encode(p.registration)===encode(REGISTRATION),
     'OWNER_REGISTRATION_ATTESTATION');
@@ -385,20 +607,16 @@ async function verifyAppScope(request,jwt,p,config){
   requireReview(!Object.hasOwn(identity,'public')||identity.public===false,'APP_VISIBILITY_CONFLICT');
   requireReview(!Object.hasOwn(identity,'installations_count')||identity.installations_count===1,'APP_INSTALLATION_COUNT_SCOPE');
   requireReview(samePermissions(identity.permissions)&&noEvents(identity.events),'APP_PERMISSION_OR_EVENT_SCOPE');
-  // Anonymous availability is only corroboration, not a visibility assertion.
-  // Fail closed if public access, rate limits, redirects, or other errors occur.
-  const control=await request('GET',PUBLIC_CONTROL);
-  requireReview(control?.id===M.ACTIONS_ID&&control.slug==='github-actions','PUBLIC_PROBE_CONTROL');
-  requireReview(await request('GET',PUBLIC_LOOKUP)===null,'PUBLIC_PROBE_CONFLICT');
   const installations=await request('GET',APP_INSTALLATIONS,jwt);
   requireReview(Array.isArray(installations)&&installations.length===1&&
     installationMatches(installations[0],config),'APP_INSTALLATION_LIST_SCOPE');
   requireReview(installationMatches(await request('GET','/app/installations/'+config.installationId,jwt),config),
     'APP_INSTALLATION_SCOPE');
 }
-async function publish({env,event,get,request,keyProvider,now=Date.now,sign=jwtForKey}) {
+async function publish({env,event,get,request,keyProvider,now=Date.now,sign=jwtForKey,visibilityProof,reportPhase=()=>{}}) {
+  reportPhase('NO_KEY_PREFLIGHT');
   const config=configFromEnv(env);
-  const p=await preflight({env,event,get,now,config});
+  const context=await preflightContext({env,event,get,now,config}),p=context.p;
   let existing=await verifiedHistory(get,p,config);
   if(existing){
     requireReview(sameReview(await get(ROOT+'/pulls/'+p.pr+'/reviews/'+existing.id),p,config),
@@ -408,18 +626,40 @@ async function publish({env,event,get,request,keyProvider,now=Date.now,sign=jwtF
   }
   // Final no-key checked immutable packet, prior history and fresh tuple.
   await preflight({env,event,get,now,config});
+  // Production uses a fresh same-run proof from the trusted no-key job;
+  // direct local harness invocation may actually perform both anonymous GETs.
+  reportPhase('PUBLIC_VISIBILITY_PRE_MINT');
+  let proof=visibilityProof;
+  if(proof===undefined){
+    await verifyPublicScope(request);
+    proof=proofString(publicProof(env,event,p,now()));
+  }
+  // Capture one exact time for all checks and key use; neither the owner
+  // authorization nor the independent decision can expire during prior awaits.
+  const keyNow=now();
+  requireFreshContext(env,event,context,keyNow);
+  verifyPublicProof(proof,env,event,p,keyNow);
   // Only now touch the environment-held App key; never output it or JWT.
-  const jwt=sign(keyProvider(),now());
+  reportPhase('APP_SCOPE_PRE_MINT');
+  const jwt=sign(keyProvider(),keyNow);
   await verifyAppScope(request,jwt,p,config);
+  await verifyCurrentRun(suffix=>get(ROOT+suffix),env,event,p,now());
+  // Network calls may outlive any authorization/proof validity window.
+  // Recheck the exact same immutable context at the mutation boundary.
+  const mintNow=now();
+  requireFreshContext(env,event,context,mintNow);
+  verifyPublicProof(proof,env,event,p,mintNow);
   const path='/app/installations/'+config.installationId;
   let minted;
+  reportPhase('TOKEN_MINT_ATTEMPT');
   try{minted=await request('POST',path+'/access_tokens',jwt,{repository_ids:[RID],permissions:PERMISSIONS});}
-  catch{throw new ReviewError('TOKEN_MINT_UNCERTAIN_DO_NOT_REPEAT');}
+  catch(e){throw wrap('TOKEN_MINT_UNCERTAIN_DO_NOT_REPEAT',e);}
   const token=minted?.token;
   requireReview(typeof token==='string'&&token.length>0,'TOKEN_UNAVAILABLE');
   let result=null;
   try{
-    const expiry=Date.parse(minted.expires_at);
+    reportPhase('TOKEN_SCOPE_AND_PREFLIGHT');
+    const expiry=githubStamp(minted.expires_at);
     requireReview(samePermissions(minted.permissions)&&Number.isFinite(expiry)&&expiry>now()&&
       expiry<=now()+65*60*1000,'APP_TOKEN_SCOPE_OR_EXPIRY');
     const repos=await request('GET','/installation/repositories?per_page=100',token);
@@ -430,38 +670,60 @@ async function publish({env,event,get,request,keyProvider,now=Date.now,sign=jwtF
     existing=await verifiedHistory(get,p,config);
     if(existing)result={result:'ALREADY_PUBLISHED',reviewId:existing.id,head:p.head,pr:p.pr,digest:p.digest};
     else{
+      await verifyCurrentRun(suffix=>get(ROOT+suffix),env,event,p,now());
+      // Staleness of any authorization or proof after mint is a no-POST
+      // failure; the known token is still revoked by the existing finally.
+      const postNow=now();
+      requireFreshContext(env,event,context,postNow);
+      verifyPublicProof(proof,env,event,p,postNow);
       let review;
+      reportPhase('REVIEW_POST_ATTEMPT');
       try{
         review=await request('POST',ROOT+'/pulls/'+p.pr+'/reviews',token,
           {event:p.verdict,body:body(p),commit_id:p.head});
-      }catch{throw new ReviewError('REVIEW_POST_UNCERTAIN_DO_NOT_REPEAT');}
+      }catch(e){throw wrap('REVIEW_POST_UNCERTAIN_DO_NOT_REPEAT',e);}
       requireReview(sameReview(review,p,config),'REVIEW_RESPONSE_CONFLICT_DO_NOT_REPEAT');
       result={result:'PUBLISHED',reviewId:review.id,head:p.head,pr:p.pr,digest:p.digest};
     }
   }finally{
     // Secret-bearing token always revoked before final read-only reconciliation.
+    reportPhase('TOKEN_REVOCATION_ATTEMPT');
     try{await request('DELETE','/installation/token',token);}
-    catch{throw new ReviewError('TOKEN_REVOCATION_UNCONFIRMED_DO_NOT_REPEAT');}
+    catch(e){throw wrap('TOKEN_REVOCATION_UNCONFIRMED_DO_NOT_REPEAT',e);}
+    reportPhase('TOKEN_REVOKED');
   }
   // One immutable, official readback. New head/base/changed CI means not
   // applicable; the already-posted review must never be replayed or amended.
+  reportPhase('REVIEW_FINAL_READBACK');
   requireReview(sameReview(await get(ROOT+'/pulls/'+p.pr+'/reviews/'+result.reviewId),p,config),
     'REVIEW_READBACK_CONFLICT_DO_NOT_REPEAT');
-  const confirmed=await preflight({env,event,get,now,config});
+  const confirmed=await preflight({env,event,get,now,config,confirmedReviewId:result.reviewId});
   requireReview(confirmed.digest===p.digest,'REVIEW_CONTEXT_CHANGED');
   return result;
 }
 async function main(){
+  let phase='NO_KEY_PREFLIGHT';
+  const reportPhase=value=>{phase=value;console.log(JSON.stringify({result:'REVIEW_PHASE',phase:value}));};
   try{
-    requireReview(['preflight','publish'].includes(process.argv[2]),'COMMAND_MODE_INVALID');
+    requireReview(['preflight','public-preflight','publish'].includes(process.argv[2]),'COMMAND_MODE_INVALID');
     const event=JSON.parse(fs.readFileSync(process.env.GITHUB_EVENT_PATH,'utf8'));
-    const request=makeRequest();
+    const request=makeRequest(fetch,()=>phase);
     const get=path=>request('GET',path,process.env.GH_TOKEN);
-    if(process.argv[2]==='preflight'){
-      const p=await preflight({env:process.env,event,get});
+    if(process.argv[2]==='preflight'||process.argv[2]==='public-preflight'){
+      const context=await preflightContext({env:process.env,event,get}),p=context.p;
       console.log(JSON.stringify({result:'REVIEW_PREFLIGHT_NO_KEY',pr:p.pr,head:p.head,digest:p.digest}));
+      if(process.argv[2]==='public-preflight'){
+        reportPhase('PUBLIC_VISIBILITY_PRE_MINT');await verifyPublicScope(request);
+        const observedNow=Date.now();
+        requireFreshContext(process.env,event,context,observedNow);
+        const proof=proofString(publicProof(process.env,event,p,observedNow));
+        requireReview(typeof process.env.GITHUB_OUTPUT==='string'&&process.env.GITHUB_OUTPUT.length>0,'PUBLIC_PROOF_OUTPUT_MISSING');
+        fs.appendFileSync(process.env.GITHUB_OUTPUT,'visibility_proof='+proof+'\n','utf8');
+        reportPhase('PUBLIC_VISIBILITY_PROVEN');
+      }
     }else{
-      const result=await publish({env:process.env,event,get,request,
+      requireReview(typeof process.env.GRACE_PUBLIC_PROOF==='string'&&process.env.GRACE_PUBLIC_PROOF.length>0,'PUBLIC_PROOF_MISSING');
+      const result=await publish({env:process.env,event,get,request,visibilityProof:process.env.GRACE_PUBLIC_PROOF,reportPhase,
         keyProvider:()=>{const key=process.env.GRACE_REVIEWER_PRIVATE_KEY;
           delete process.env.GRACE_REVIEWER_PRIVATE_KEY;return key;}});
       console.log(JSON.stringify(result));
@@ -470,9 +732,10 @@ async function main(){
     // No attacker-controlled values, secret values, API body, raw stack or packet.
     const safe=(error instanceof ReviewError || error instanceof GateError) && /^[A-Z0-9_]+$/.test(error.message)?error.message:
       'REVIEWER_VALIDATION_FAILED';
+    if(error instanceof ReviewError&&error.diagnostic)console.error(JSON.stringify({result:'REVIEW_API_DIAGNOSTIC',...error.diagnostic}));
     console.error(safe);process.exitCode=1;
   }
 }
-module.exports={preflight,publish,parse,encode,hash,body,makeRequest,configFromEnv,jwtForKey,ReviewError,
-  constants:{REPO,ROOT,RID,OWNER_ID,APP_ID,APP_SLUG,INSTALLATION_ID,BOT_ID,BOT_LOGIN,REGISTRATION,APP_INSTALLATIONS,PUBLIC_CONTROL,PUBLIC_LOOKUP,PERMISSIONS,MODE,TTL,REVIEW_TTL}};
+module.exports={preflight,publish,parse,parseResume,encode,hash,body,makeRequest,configFromEnv,jwtForKey,ReviewError,publicProof,proofString,verifyPublicProof,verifyPublicScope,
+  constants:{REPO,ROOT,RID,OWNER_ID,APP_ID,APP_SLUG,INSTALLATION_ID,BOT_ID,BOT_LOGIN,REGISTRATION,APP_INSTALLATIONS,PUBLIC_CONTROL,PUBLIC_LOOKUP,REVIEW_WORKFLOW_ID,REVIEW_WORKFLOW_PATH,PROOF_TTL,PERMISSIONS,MODE,TTL,REVIEW_TTL}};
 if(require.main===module)main();

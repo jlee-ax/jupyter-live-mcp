@@ -1,4 +1,5 @@
 name: Grace reviewer live publisher
+run-name: Grace reviewer PR ${{ github.event.issue.number }} comment ${{ github.event.comment.id }}
 on:
   issue_comment:
     types: [created]
@@ -22,9 +23,12 @@ jobs:
       github.run_attempt == '1' &&
       github.ref == 'refs/heads/main' &&
       github.event.issue.pull_request &&
-      startsWith(github.event.comment.body, '/grace-reviewer publish ')
+      (startsWith(github.event.comment.body, '/grace-reviewer publish ') ||
+       startsWith(github.event.comment.body, '/grace-reviewer resume '))
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    outputs:
+      visibility_proof: ${{ steps.visibility_proof.outputs.visibility_proof }}
     steps:
       - name: Load trusted immutable main reviewer only (no candidate checkout)
         env:
@@ -46,10 +50,11 @@ jobs:
               --output "$dir/$file" \
               "https://api.github.com/repos/jlee-ax/jupyter-live-mcp/contents/.github/scripts/$file?ref=$GITHUB_SHA"
           done
-      - name: Validate exact independent review dispatch and current evidence without key
+      - name: Validate exact independent review dispatch and public visibility without key
+        id: visibility_proof
         env:
           GH_TOKEN: ${{ github.token }}
-        run: node "$RUNNER_TEMP/grace-reviewer-trusted/grace-reviewer-publisher.cjs" preflight
+        run: node "$RUNNER_TEMP/grace-reviewer-trusted/grace-reviewer-publisher.cjs" public-preflight
 
   publish:
     needs: preflight
@@ -88,5 +93,6 @@ jobs:
       - name: Publish at most one exact-head review and revoke token
         env:
           GH_TOKEN: ${{ github.token }}
+          GRACE_PUBLIC_PROOF: ${{ needs.preflight.outputs.visibility_proof }}
           GRACE_REVIEWER_PRIVATE_KEY: ${{ secrets.GRACE_REVIEWER_PRIVATE_KEY }}
         run: node "$RUNNER_TEMP/grace-reviewer-trusted/grace-reviewer-publisher.cjs" publish

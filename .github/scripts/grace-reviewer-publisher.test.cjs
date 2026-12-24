@@ -31,7 +31,7 @@ function fixture(options={}){
     issue_url:'https://api.github.com'+ROOT+'/issues/'+PR,body:command(pkt)};
   const env={GITHUB_EVENT_NAME:'issue_comment',GITHUB_REPOSITORY:K.REPO,GITHUB_REPOSITORY_ID:String(K.RID),
     GITHUB_REF:'refs/heads/main',GITHUB_SHA:B,GITHUB_RUN_ATTEMPT:'1',
-    GITHUB_ACTOR:'jlee-ax',GITHUB_ACTOR_ID:String(K.OWNER_ID)};
+    GITHUB_ACTOR:'jlee-ax',GITHUB_ACTOR_ID:String(K.OWNER_ID),GITHUB_RUN_ID:'555001'};
   const event={action:'created',repository:{id:K.RID,full_name:K.REPO,owner:{...owner},default_branch:'main'},
     sender:{...owner},issue:{id:ID,number:PR,pull_request:{url:'https://api.github.com'+ROOT+'/pulls/'+PR}},
     comment:structuredClone(comment)};
@@ -72,10 +72,17 @@ function fixture(options={}){
     minted:{token:creds.token,expires_at:new Date(NOW+3600000).toISOString(),permissions:{...K.PERMISSIONS}},
     repos:{total_count:1,repositories:[{id:K.RID,full_name:K.REPO}]}};
   f.installations=[structuredClone(f.install)];
+  f.currentRun={id:Number(env.GITHUB_RUN_ID),workflow_id:K.REVIEW_WORKFLOW_ID,path:K.REVIEW_WORKFLOW_PATH,
+    display_title:'Grace reviewer PR '+PR+' comment '+COMMENT,event:'issue_comment',head_sha:B,head_branch:'main',
+    repository:{id:K.RID},head_repository:{id:K.RID},actor:{...owner},triggering_actor:{...owner},run_attempt:1,
+    status:'in_progress',conclusion:null,run_started_at:STAMP};
+  f.runHistory=()=>({total_count:1,workflow_runs:[structuredClone(f.currentRun)]});
   f.get=async full=>{
     f.calls.push(['READ',full]);
     const sub=full.slice(ROOT.length);
     if(sub==='/issues/comments/'+COMMENT)return structuredClone(f.comment);
+    if(sub==='/actions/runs/'+f.currentRun.id)return structuredClone(f.currentRun);
+    if(sub==='/actions/workflows/'+K.REVIEW_WORKFLOW_ID+'/runs?event=issue_comment&head_sha='+B+'&per_page=100&page=1')return f.runHistory();
     if(sub==='/issues/'+PR+'/comments?per_page=100&page=1')return structuredClone(f.history);
     if(sub==='/pulls/'+PR){
       const p=structuredClone(f.pr);
@@ -298,7 +305,12 @@ test('reviewer: workflow main-only no candidate checkout, secret only at final p
   assert.match(yaml,/environment: grace-reviewer/);
   assert.match(yaml,/group: grace-reviewer-jupyter\s+cancel-in-progress: false/);
   assert.equal((yaml.match(/secrets\.GRACE_REVIEWER_PRIVATE_KEY/g)||[]).length,1);
-  assert.equal((yaml.match(/grace-reviewer-publisher\.cjs" preflight/g)||[]).length,2);
+  assert.equal((yaml.match(/grace-reviewer-publisher\.cjs" preflight/g)||[]).length,1);
+  assert.equal((yaml.match(/grace-reviewer-publisher\.cjs" public-preflight/g)||[]).length,1);
+  assert.match(yaml,/run-name: Grace reviewer PR \$\{\{ github\.event\.issue\.number \}\} comment \$\{\{ github\.event\.comment\.id \}\}/);
+  assert.match(yaml,/startsWith\(github\.event\.comment\.body, '\/grace-reviewer resume '\)/);
+  assert.match(yaml,/outputs:\s+visibility_proof: \$\{\{ steps\.visibility_proof\.outputs\.visibility_proof \}\}/);
+  assert.match(yaml,/GRACE_PUBLIC_PROOF: \$\{\{ needs\.preflight\.outputs\.visibility_proof \}\}/);
   assert.equal((yaml.match(/grace-reviewer-publisher\.cjs" publish/g)||[]).length,1);
   assert.equal((yaml.match(/\?ref=\$GITHUB_SHA/g)||[]).length,2);
   assert.doesNotMatch(yaml,/contents: write|pull-requests: write|issues: write|id-token: write/);
@@ -474,4 +486,470 @@ test('reviewer: actual HTTP documented App schema, complete singleton installati
   for(const route of ['/app',K.PUBLIC_CONTROL,K.PUBLIC_LOOKUP,K.APP_INSTALLATIONS,APPPATH]){
     const k=f.calls.findIndex(c=>c[0]==='GET'&&c[1]===route);assert.ok(k>=0&&k<mint);
   }
+});
+
+// Recovery is narrowly a continuation of an immutable, still-current decision
+// whose first publisher provably NEVER started. The owner must separately
+// authorize a fresh resume; the original digest/nonce are not replaced.
+function resumeCommand(p){const raw=Buffer.from(R.encode(p));return '/grace-reviewer resume digest='+R.hash(raw)+' packet='+raw.toString('base64url');}
+function recoveryFixture(){
+  const f=fixture({packet:{reviewed_at:new Date(NOW-12000).toISOString()}}),originalId=COMMENT-1,priorRun=999;
+  f.original={...structuredClone(f.comment),id:originalId,created_at:new Date(NOW-10000).toISOString(),
+    updated_at:new Date(NOW-10000).toISOString()};
+  f.originalDecision=R.parse(f.original.body,f.original.created_at,NOW);
+  f.resume={schema:1,repo:K.REPO,pr:PR,original_comment:originalId,original_digest:f.originalDecision.digest,
+    prior_run:priorRun,nonce:'8'.repeat(32),registration:structuredClone(K.REGISTRATION)};
+  f.rewriteResume=()=>{f.comment.body=resumeCommand(f.resume);f.event.comment=structuredClone(f.comment);};
+  f.rewriteResume();f.history=[f.original,f.comment];
+  f.prior={id:priorRun,workflow_id:K.REVIEW_WORKFLOW_ID,path:K.REVIEW_WORKFLOW_PATH,
+    display_title:'Grace reviewer PR '+PR+' comment '+originalId,
+    event:'issue_comment',head_sha:B,head_branch:'main',repository:{id:K.RID},head_repository:{id:K.RID},
+    actor:{...owner},triggering_actor:{...owner},run_attempt:1,status:'completed',conclusion:'failure',
+    run_started_at:new Date(NOW-9000).toISOString(),updated_at:new Date(NOW-2000).toISOString()};
+  f.priorJobs=[{id:300,name:'preflight',run_id:priorRun,run_attempt:1,head_sha:B,status:'completed',
+    conclusion:'failure',steps:[{name:'Public visibility',status:'completed',conclusion:'failure'}],runner_id:5,runner_name:'fixture'},
+  {id:301,name:'publish',run_id:priorRun,run_attempt:1,head_sha:B,status:'completed',conclusion:'skipped',
+    steps:[],runner_id:null,runner_name:null}];
+  f.priorRunHistory=()=>({total_count:1,workflow_runs:[structuredClone(f.prior)]});
+  f.runHistory=()=>{const prior=f.priorRunHistory();return {total_count:prior.total_count+1,workflow_runs:[...prior.workflow_runs,structuredClone(f.currentRun)]};};
+  const realGet=f.get;
+  f.get=async full=>{
+    const sub=full.slice(ROOT.length);
+    if(sub==='/issues/comments/'+originalId)return structuredClone(f.original);
+    if(sub==='/actions/runs/'+priorRun)return structuredClone(f.prior);
+    if(sub==='/actions/runs/'+priorRun+'/attempts/1/jobs?per_page=100')return {total_count:f.priorJobs.length,jobs:structuredClone(f.priorJobs)};
+    return realGet(full);
+  };
+  return f;
+}
+test('reviewer recovery: full exact allowed HTTP route, original verdict unchanged, one post and known token revoked',async()=>{
+  const f=recoveryFixture();const p=await R.preflight(f.ctx);
+  assert.equal(p.digest,f.originalDecision.digest);assert.equal(p.nonce,f.originalDecision.nonce);
+  const request=mockHTTP(f);const outcome=await R.publish({...f.ctx,request,get:p=>request('GET',p,'read-only-fixture')});
+  assert.equal(outcome.result,'PUBLISHED');assert.equal(outcome.digest,f.originalDecision.digest);
+  assert.equal(f.posts.length,1);assert.equal(f.posts[0].body,R.body(f.originalDecision));assert.equal(f.keyReads,1);assert.ok(revoked(f));
+  await check(f,'RESUME_ALREADY_REVIEWED');assert.equal(f.posts.length,1);assert.equal(f.keyReads,1);
+});
+for(const [label,mutate,code] of [
+  ['legacy unbound title (#25 failure class)',f=>f.prior.display_title='Grace reviewer live publisher','RESUME_PRIOR_RUN_NOT_PROVEN'],
+  ['prior privileged job ran and failed',f=>f.priorJobs[1].conclusion='failure','RESUME_PUBLISHER_MAY_HAVE_STARTED'],
+  ['skipped job with runner',f=>f.priorJobs[1].runner_id=42,'RESUME_PUBLISHER_MAY_HAVE_STARTED'],
+  ['skipped job with runner name',f=>f.priorJobs[1].runner_name='runner','RESUME_PUBLISHER_MAY_HAVE_STARTED'],
+  ['skipped job with a step',f=>f.priorJobs[1].steps=[{status:'completed',conclusion:'skipped'}],'RESUME_PUBLISHER_MAY_HAVE_STARTED'],
+  ['missing runner evidence',f=>delete f.priorJobs[1].runner_id,'RESUME_PUBLISHER_MAY_HAVE_STARTED'],
+  ['wrong job head',f=>f.priorJobs[0].head_sha=H,'RESUME_PUBLISHER_MAY_HAVE_STARTED'],
+  ['wrong job attempt',f=>f.priorJobs[0].run_attempt=2,'RESUME_PUBLISHER_MAY_HAVE_STARTED'],
+  ['job duplicate',f=>f.priorJobs[1].id=f.priorJobs[0].id,'RESUME_PUBLISHER_MAY_HAVE_STARTED'],
+  ['incomplete jobs',f=>f.priorJobs.pop(),'RESUME_PRIOR_JOBS_INCOMPLETE'],
+  ['incomplete run history',f=>f.priorRunHistory=()=>({total_count:2,workflow_runs:[f.prior]}),'REVIEWER_RUN_HISTORY_INCOMPLETE'],
+  ['large run history',f=>f.priorRunHistory=()=>({total_count:100,workflow_runs:Array(100).fill(f.prior)}),'REVIEWER_RUN_HISTORY_INCOMPLETE'],
+  ['same-comment duplicated prior run',f=>f.priorRunHistory=()=>({total_count:2,workflow_runs:[f.prior,{...f.prior,id:997}]}),'RESUME_PRIOR_RUN_NOT_UNIQUE'],
+  ['prior run not found in history',f=>f.priorRunHistory=()=>({total_count:0,workflow_runs:[]}),'RESUME_PRIOR_RUN_NOT_UNIQUE'],
+  ['history shows newer rerun',f=>f.priorRunHistory=()=>({total_count:1,workflow_runs:[{...f.prior,run_attempt:2}]}),'RESUME_PRIOR_RUN_NOT_UNIQUE'],
+  ['extra job',f=>f.priorJobs.push({id:302,name:'other'}),'RESUME_PRIOR_JOBS_INCOMPLETE'],
+  ['prior run still active',f=>f.prior.status='in_progress','RESUME_PRIOR_RUN_NOT_PROVEN'],
+  ['prior run successful',f=>f.prior.conclusion='success','RESUME_PRIOR_RUN_NOT_PROVEN'],
+  ['prior run cancellation',f=>f.prior.conclusion='cancelled','RESUME_PRIOR_RUN_NOT_PROVEN'],
+  ['prior run rerun',f=>f.prior.run_attempt=2,'RESUME_PRIOR_RUN_NOT_PROVEN'],
+  ['prior run other workflow',f=>f.prior.workflow_id=42,'RESUME_PRIOR_RUN_NOT_PROVEN'],
+  ['prior run other path',f=>f.prior.path='.github/workflows/CI.yml','RESUME_PRIOR_RUN_NOT_PROVEN'],
+  ['prior run wrong event',f=>f.prior.event='pull_request','RESUME_PRIOR_RUN_NOT_PROVEN'],
+  ['prior run wrong base',f=>f.prior.head_sha=H,'RESUME_PRIOR_RUN_NOT_PROVEN'],
+  ['prior run wrong branch',f=>f.prior.head_branch='dev','RESUME_PRIOR_RUN_NOT_PROVEN'],
+  ['prior run wrong repo',f=>f.prior.repository.id=99,'RESUME_PRIOR_RUN_NOT_PROVEN'],
+  ['prior run fork',f=>f.prior.head_repository.id=99,'RESUME_PRIOR_RUN_NOT_PROVEN'],
+  ['prior run other actor',f=>f.prior.actor.id=9,'RESUME_PRIOR_RUN_NOT_PROVEN'],
+  ['prior run triggering actor mismatch',f=>f.prior.triggering_actor.login='other','RESUME_PRIOR_RUN_NOT_PROVEN'],
+  ['prior run started before owner comment',f=>f.prior.run_started_at=new Date(NOW-11000).toISOString(),'RESUME_PRIOR_RUN_NOT_PROVEN'],
+  ['prior run ended after new authorization',f=>f.prior.updated_at=STAMP.replace('59.000','59.999'),'RESUME_PRIOR_RUN_NOT_PROVEN'],
+  ['prior run malformed API timestamp',f=>f.prior.run_started_at=[f.prior.run_started_at],'RESUME_PRIOR_RUN_NOT_PROVEN'],
+  ['original comment edited',f=>f.original.updated_at=STAMP,'COMMAND_NOT_OWNER_OR_EDITED'],
+  ['original comment not owner',f=>f.original.user.id=1,'COMMAND_NOT_OWNER_OR_EDITED'],
+  ['original comment URL mismatch',f=>f.original.issue_url='https://api.github.com/'+K.REPO+'/issues/other','RESUME_ORIGINAL_COMMENT_CONFLICT'],
+  ['original decision digest changed',f=>{f.resume.original_digest='0'.repeat(64);f.rewriteResume();},'RESUME_ORIGINAL_DECISION_CONFLICT'],
+  ['original decision nonce reused',f=>{f.resume.nonce=f.originalDecision.nonce;f.rewriteResume();},'RESUME_AUTHORIZATION_CONFLICT'],
+  ['original comment expired',f=>{f.original.created_at=new Date(NOW-K.REVIEW_TTL-1).toISOString();f.original.updated_at=f.original.created_at;},'COMMAND_EXPIRED'],
+  ['original v1 decision',f=>{const p=structuredClone(f.pkt);p.schema=1;delete p.registration;f.original.body=command(p);},'PACKET_FIELDS_OR_IDENTITY'],
+  ['resume attestation public',f=>{f.resume.registration.visibility='public';f.rewriteResume();},'OWNER_REGISTRATION_ATTESTATION'],
+  ['resume attestation stale',f=>{f.comment.created_at=new Date(NOW-K.TTL-1).toISOString();f.comment.updated_at=f.comment.created_at;f.rewriteResume();},'COMMAND_EXPIRED'],
+  ['resume event rerun',f=>f.env.GITHUB_RUN_ATTEMPT='2','EVENT_OWNER_REPO_OR_REF'],
+  ['resume prior comment omitted from history',f=>f.history=[f.comment],'RESUME_ORIGINAL_HISTORY_INCOMPLETE'],
+  ['prior recovery authorization',f=>f.history.push({...f.comment,id:COMMENT-2}),'EARLIER_RESUME_DO_NOT_REPEAT'],
+  ['prior malformed recovery history',f=>f.history.push({...f.comment,id:COMMENT-2,body:'/grace-reviewer resume malformed'}),'RESUME_HISTORY_UNCERTAIN'],
+  ['another same-head normal publish',f=>f.history.push({...f.original,id:COMMENT-2}),'EARLIER_DISPATCH_DO_NOT_REPEAT'],
+  ['same-head identical official review exists',f=>f.reviews=[{id:123,commit_id:H,state:'APPROVED',body:R.body(f.originalDecision),user:{...reviewer},submitted_at:STAMP}],'RESUME_ALREADY_REVIEWED'],
+  ['conflicting same-head review exists',f=>f.reviews=[{id:123,commit_id:H,state:'CHANGES_REQUESTED',body:'prior conflict',user:{...reviewer},submitted_at:STAMP}],'CONFLICTING_REVIEW_FOR_HEAD'],
+  ['stale current head',f=>f.pr.head.sha='9'.repeat(40),'PR_TUPLE_OR_AUTHOR'],
+  ['stale current base',f=>f.branch.commit.sha='9'.repeat(40),'MAIN_CHANGED_OR_UNPROTECTED'],
+  ['current CI no longer green',f=>f.runs[0].conclusion='failure','CI_RUN_NOT_EXACT_SUCCESS'],
+])test('reviewer recovery: '+label+' fails closed without key or POST',async()=>{
+  const f=recoveryFixture();mutate(f);await check(f,code);assert.equal(f.keyReads,0);noMint(f);assert.equal(f.posts.length,0);
+});
+test('reviewer recovery: a new ordinary dispatch does not authorize earlier same-head recovery',async()=>{
+  const f=recoveryFixture();f.comment.body=command(f.pkt);f.event.comment=structuredClone(f.comment);
+  await check(f,'EARLIER_DISPATCH_DO_NOT_REPEAT');assert.equal(f.keyReads,0);noMint(f);
+});
+test('reviewer recovery: lost review POST not retried and token revoked if known',async()=>{
+  const f=recoveryFixture();f.faults.add('lost_response');await check(f,'REVIEW_POST_UNCERTAIN_DO_NOT_REPEAT');
+  assert.equal(f.posts.length,1);assert.ok(revoked(f));await check(f,'RESUME_ALREADY_REVIEWED');
+  assert.equal(f.keyReads,1);assert.equal(f.posts.length,1);
+});
+
+test('reviewer public proof: no-key paired probes, then exact same-run proof, no duplicate anonymous request',async()=>{
+  const f=fixture();const p=await R.preflight(f.ctx);await R.verifyPublicScope(f.request);
+  assert.equal(f.keyReads,0);assert.equal(f.calls.filter(c=>c[0]==='GET'&&[K.PUBLIC_CONTROL,K.PUBLIC_LOOKUP].includes(c[1])).length,2);
+  const proof=R.proofString(R.publicProof(f.env,f.event,p,NOW));
+  const out=await R.publish({...f.ctx,visibilityProof:proof});assert.equal(out.result,'PUBLISHED');assert.equal(f.posts.length,1);
+  assert.equal(f.calls.filter(c=>c[0]==='GET'&&[K.PUBLIC_CONTROL,K.PUBLIC_LOOKUP].includes(c[1])).length,2);assert.ok(revoked(f));
+});
+for(const [label,change] of [
+  ['run mismatch',p=>p.run='4'],['attempt mismatch',p=>p.attempt='2'],['comment mismatch',p=>p.comment=99],
+  ['digest mismatch',p=>p.digest='a'.repeat(64)],['head mismatch',p=>p.head='b'.repeat(40)],['base mismatch',p=>p.base='c'.repeat(40)],
+  ['expired freshness',p=>p.observed_at=new Date(NOW-K.PROOF_TTL-1).toISOString()],
+  ['future proof',p=>p.observed_at=new Date(NOW+1).toISOString()],['malformed timestamp',p=>p.observed_at=[p.observed_at]],
+  ['extra proof field',p=>p.extra='yes'],['wrong schema',p=>p.schema=2],
+])test('reviewer public proof: '+label+' denied before mint',async()=>{
+  const f=fixture();const p=await R.preflight(f.ctx);const proof=R.publicProof(f.env,f.event,p,NOW);change(proof);
+  await assert.rejects(R.publish({...f.ctx,visibilityProof:R.proofString(proof)}),{message:'PUBLIC_PROOF_STALE_OR_CONFLICT'});
+  assert.equal(f.keyReads,0);noMint(f);
+});
+for(const [label,raw,code] of [['empty','','PUBLIC_PROOF_INVALID'],['not base64','!','PUBLIC_PROOF_INVALID'],
+  ['duplicate JSON keys',Buffer.from('{"a":1,"a":2}').toString('base64url'),'PUBLIC_PROOF_STALE_OR_CONFLICT']])
+  test('reviewer public proof: '+label+' denied before mint',async()=>{
+    const f=fixture();await assert.rejects(R.publish({...f.ctx,visibilityProof:raw}),{message:code});assert.equal(f.keyReads,0);noMint(f);
+  });
+test('reviewer public proof: still rejects explicit public App, never trusts registration proof alone',async()=>{
+  const f=fixture();const p=await R.preflight(f.ctx);f.app.public=true;
+  await assert.rejects(R.publish({...f.ctx,visibilityProof:R.proofString(R.publicProof(f.env,f.event,p,NOW))}),{message:'APP_VISIBILITY_CONFLICT'});
+  noMint(f);
+});
+for(const [name,method,route,status,headers,expected] of [
+  ['primary rate-limit','GET',K.PUBLIC_CONTROL,403,{'x-ratelimit-remaining':'0','x-ratelimit-limit':'60','x-ratelimit-reset':'1798138738'},
+    {route:'PUBLIC_CONTROL',rateLimited:true,remaining:0,rateLimit:60,reset:1798138738,retryAfter:null}],
+  ['permission or unknown denial','GET','/app',403,{'x-ratelimit-remaining':'10'},
+    {route:'APP_IDENTITY',rateLimited:false,remaining:10,rateLimit:null,reset:null,retryAfter:null}],
+  ['retry-after throttle','GET',K.PUBLIC_LOOKUP,429,{'retry-after':'91'},
+    {route:'PUBLIC_LOOKUP',rateLimited:true,remaining:null,rateLimit:null,reset:null,retryAfter:91}],
+  ['malicious metadata rejected','GET',ROOT+'/issues/comments/5',403,{'x-ratelimit-limit':'999999999999','x-ratelimit-remaining':'mock-secret','retry-after':'99999999999'},
+    {route:'OWNER_COMMENT',rateLimited:false,remaining:null,rateLimit:null,reset:null,retryAfter:null}],
+])test('reviewer diagnostics: '+name+' expose only safe bounded metadata',async()=>{
+  const request=R.makeRequest(async()=>new Response('never output secret body or sensitive error details',{status,headers}),()=> 'TEST_PHASE');
+  const token=[K.PUBLIC_CONTROL,K.PUBLIC_LOOKUP].includes(route)?undefined:creds.jwt;
+  await assert.rejects(request(method,route,token),e=>{
+    assert.equal(e.message,'API_HTTP_'+status);assert.deepEqual(e.diagnostic,{phase:'TEST_PHASE',status,...expected});
+    assert.doesNotMatch(JSON.stringify(e.diagnostic),/mock-secret|secret body|mock-jwt|https:/);return true;
+  });
+});
+test('reviewer diagnostics: original failing request phase retained after known-token revocation',async()=>{
+  const f=fixture();let phase='NO_KEY';const request=R.makeRequest(async(url,options)=>{
+    const route=url.slice('https://api.github.com'.length),token=options.headers.Authorization?.slice('Bearer '.length);
+    if(route==='/installation/repositories?per_page=100')return new Response('secret response',{status:403,headers:{'x-ratelimit-remaining':'0'}});
+    if(options.method==='GET'&&token==='read-only-fixture')return new Response(JSON.stringify(await f.get(route)),{status:200});
+    const r=await f.request(options.method,route,token,options.body===undefined?undefined:JSON.parse(options.body));
+    const status=route===K.PUBLIC_LOOKUP?404:options.method==='DELETE'?204:options.method==='POST'&&route.endsWith('/access_tokens')?201:200;
+    return new Response(status===204?null:JSON.stringify(r),{status});
+  },()=>phase);
+  await assert.rejects(R.publish({...f.ctx,request,get:p=>request('GET',p,'read-only-fixture'),reportPhase:p=>{phase=p;}}),e=>{
+    assert.equal(e.message,'API_HTTP_403');assert.equal(e.diagnostic.phase,'TOKEN_SCOPE_AND_PREFLIGHT');
+    assert.equal(e.diagnostic.route,'TOKEN_REPOSITORIES');assert.equal(e.diagnostic.remaining,0);return true;
+  });
+  assert.equal(phase,'TOKEN_REVOKED');assert.ok(revoked(f));assert.equal(f.posts.length,0);
+});
+test('reviewer recovery: complete history allows unrelated comment runs at exact base, not duplicate original run',async()=>{
+  const f=recoveryFixture();f.priorRunHistory=()=>({total_count:2,workflow_runs:[f.prior,{...f.prior,id:997,display_title:'Grace reviewer PR 22 comment 664'}]});
+  assert.equal((await R.publish(f.ctx)).result,'PUBLISHED');assert.equal(f.posts.length,1);assert.ok(revoked(f));
+});
+test('reviewer recovery: prior-run list Link header fails closed before any credential access',async()=>{
+  const f=recoveryFixture();const route=ROOT+'/actions/workflows/'+K.REVIEW_WORKFLOW_ID+'/runs?event=issue_comment&head_sha='+B+'&per_page=100&page=1';
+  const request=mockHTTP(f,{[route]:{status:200,body:f.priorRunHistory(),headers:{Link:'<https://example.invalid/page2>; rel="next"'}}});
+  await assert.rejects(R.publish({...f.ctx,request,get:p=>request('GET',p,'read-only-fixture')}),{message:'REVIEWER_RUN_HISTORY_INCOMPLETE'});
+  assert.equal(f.keyReads,0);noMint(f);
+});
+for(const [name,route,code] of [
+  ['comment history',ROOT+'/issues/'+PR+'/comments?per_page=100&page=1','DISPATCH_HISTORY_INCOMPLETE'],
+  ['official review history',REVIEW+'?per_page=100','REVIEW_HISTORY_INCOMPLETE']
+])test('reviewer recovery: '+name+' Link means completeness unproven',async()=>{
+  const f=recoveryFixture();const request=mockHTTP(f,{[route]:{status:200,body:[],headers:{Link:'<https://example.invalid/page2>; rel="next"'}}});
+  await assert.rejects(R.publish({...f.ctx,request,get:p=>request('GET',p,'read-only-fixture')}),{message:code});
+  assert.equal(f.keyReads,0);noMint(f);
+});
+for(const [label,mutate,code] of [
+  ['current run absent from environment',f=>delete f.env.GITHUB_RUN_ID,'CURRENT_RUN_ID_INVALID'],
+  ['unparseable current run identity',f=>f.env.GITHUB_RUN_ID='555001.0','CURRENT_RUN_ID_INVALID'],
+  ['current workflow ID mismatch',f=>f.currentRun.workflow_id=2,'CURRENT_RUN_IDENTITY_UNPROVEN'],
+  ['current run path mismatch',f=>f.currentRun.path='.github/workflows/other.yml','CURRENT_RUN_IDENTITY_UNPROVEN'],
+  ['current comment title mismatch',f=>f.currentRun.display_title='Grace reviewer PR 22 comment 667','CURRENT_RUN_IDENTITY_UNPROVEN'],
+  ['current branch mismatch',f=>f.currentRun.head_branch='dev','CURRENT_RUN_IDENTITY_UNPROVEN'],
+  ['current run base SHA mismatch',f=>f.currentRun.head_sha=H,'CURRENT_RUN_IDENTITY_UNPROVEN'],
+  ['current run event mismatch',f=>f.currentRun.event='workflow_dispatch','CURRENT_RUN_IDENTITY_UNPROVEN'],
+  ['current run repo mismatch',f=>f.currentRun.repository.id=2,'CURRENT_RUN_IDENTITY_UNPROVEN'],
+  ['current run head repo mismatch',f=>f.currentRun.head_repository.id=2,'CURRENT_RUN_IDENTITY_UNPROVEN'],
+  ['current owner actor mismatch',f=>f.currentRun.actor.id=2,'CURRENT_RUN_IDENTITY_UNPROVEN'],
+  ['current triggering actor mismatch',f=>f.currentRun.triggering_actor.login='other','CURRENT_RUN_IDENTITY_UNPROVEN'],
+  ['current attempt mismatch',f=>f.currentRun.run_attempt=2,'CURRENT_RUN_IDENTITY_UNPROVEN'],
+  ['current run terminal',f=>{f.currentRun.status='completed';f.currentRun.conclusion='failure';},'CURRENT_RUN_IDENTITY_UNPROVEN'],
+  ['current run missing conclusion',f=>delete f.currentRun.conclusion,'CURRENT_RUN_IDENTITY_UNPROVEN'],
+  ['current run starts before comment',f=>f.currentRun.run_started_at=new Date(NOW-12000).toISOString(),'CURRENT_RUN_IDENTITY_UNPROVEN'],
+  ['current run starts in future',f=>f.currentRun.run_started_at=new Date(NOW+1).toISOString(),'CURRENT_RUN_IDENTITY_UNPROVEN'],
+  ['current run history incomplete',f=>f.runHistory=()=>({total_count:2,workflow_runs:[f.currentRun]}),'REVIEWER_RUN_HISTORY_INCOMPLETE'],
+  ['current run history absent',f=>f.runHistory=()=>({total_count:0,workflow_runs:[]}),'CURRENT_RUN_NOT_UNIQUE'],
+  ['current same-comment alternate run ID',f=>f.runHistory=()=>({total_count:2,workflow_runs:[f.currentRun,{...f.currentRun,id:f.currentRun.id+1}]}),'CURRENT_RUN_NOT_UNIQUE'],
+  ['current history status inconsistent',f=>f.runHistory=()=>({total_count:1,workflow_runs:[{...f.currentRun,status:'queued'}]}),'CURRENT_RUN_NOT_UNIQUE'],
+])test('reviewer current run: '+label+' denied before key',async()=>{
+  const f=fixture();mutate(f);await check(f,code);assert.equal(f.keyReads,0);noMint(f);
+});
+for(const [label,make] of [['ordinary publish',fixture],['recovery',recoveryFixture]])test('reviewer duplicate '+label+': first POST response lost, review not visible, second distinct run ID cannot send another POST',async()=>{
+  const f=make();const firstRun=structuredClone(f.currentRun);f.faults.add('lost_response');
+  await check(f,'REVIEW_POST_UNCERTAIN_DO_NOT_REPEAT');assert.equal(f.posts.length,1);assert.ok(revoked(f));
+  // Model GitHub review-list readback delay. Same comment and verdict, separate
+  // event/run ID, first run now terminal. Absence of review isn't authorization.
+  f.reviews=[];f.faults.delete('lost_response');f.env.GITHUB_RUN_ID=String(firstRun.id+1);f.currentRun.id=firstRun.id+1;
+  const history=f.runHistory;f.runHistory=()=>{const list=history();return {total_count:list.total_count+1,workflow_runs:[...list.workflow_runs,{...firstRun,status:'completed',conclusion:'failure'}]};};
+  await check(f,'CURRENT_RUN_NOT_UNIQUE');assert.equal(f.posts.length,1);assert.equal(f.keyReads,1);
+});
+test('reviewer current run: duplicate appearing during App scope check prevents token mint',async()=>{
+  const f=fixture(),originalRequest=f.request;
+  f.request=async(...args)=>{const result=await originalRequest(...args);if(args[1]===APPPATH)f.runHistory=()=>({total_count:2,workflow_runs:[f.currentRun,{...f.currentRun,id:f.currentRun.id+1}]});return result;};
+  await check(f,'CURRENT_RUN_NOT_UNIQUE');assert.equal(f.keyReads,1);noMint(f);
+});
+test('reviewer current run: duplicate appearing after mint blocks review POST and revokes known token',async()=>{
+  const f=fixture(),originalRequest=f.request;
+  f.request=async(...args)=>{const result=await originalRequest(...args);if(args[1]===APPPATH+'/access_tokens')f.runHistory=()=>({total_count:2,workflow_runs:[f.currentRun,{...f.currentRun,id:f.currentRun.id+1}]});return result;};
+  await check(f,'CURRENT_RUN_NOT_UNIQUE');assert.equal(f.keyReads,1);assert.ok(revoked(f));assert.equal(f.posts.length,0);
+});
+
+// Primary developer causal-window regressions: actual publisher logic, inert credentials only.
+for(const [label,route,expectMint] of [
+  ['proof expires during authenticated App scope',APPPATH,false],
+  ['proof expires after scoped token mint','/installation/repositories?per_page=100',true]
+])test('primary transport proof causal window: '+label,async()=>{
+  const f=fixture();let now=NOW;
+  const p=await R.preflight(f.ctx);
+  const proof=R.proofString(R.publicProof(f.env,f.event,p,NOW));
+  const original=f.request;
+  f.request=async(method,path,...args)=>{
+    const result=await original(method,path,...args);
+    if(method==='GET'&&path===route)now=NOW+K.PROOF_TTL+1;
+    return result;
+  };
+  await assert.rejects(R.publish({...f.ctx,now:()=>now,visibilityProof:proof}),
+    {message:'PUBLIC_PROOF_STALE_OR_CONFLICT'});
+  assert.equal(f.posts.length,0);
+  assert.equal(has(f,'POST',APPPATH+'/access_tokens'),expectMint);
+  assert.equal(revoked(f),expectMint);
+});
+test('primary transport proof causal window: direct harness anonymous observation expires before mint',async()=>{
+  const f=fixture();let now=NOW;
+  const orig=f.request;
+  f.request=async(method,path,...args)=>{
+    const result=await orig(method,path,...args);
+    if(method==='GET'&&path===APPPATH)now=NOW+K.PROOF_TTL+1;
+    return result;
+  };
+  await assert.rejects(R.publish({...f.ctx,now:()=>now}),{message:'PUBLIC_PROOF_STALE_OR_CONFLICT'});
+  noMint(f);assert.equal(f.posts.length,0);
+});
+test('primary transport proof causal window: contradictory Link on prior publisher jobs is incomplete',async()=>{
+  const f=recoveryFixture();
+  const route=ROOT+'/actions/runs/'+f.prior.id+'/attempts/1/jobs?per_page=100';
+  const request=mockHTTP(f,{[route]:{status:200,body:{total_count:2,jobs:f.priorJobs},
+    headers:{Link:'<https://example.invalid/other-page>; rel="next"'}}});
+  await assert.rejects(R.publish({...f.ctx,request,get:p=>request('GET',p,'read-only-fixture')}),
+    {message:'RUN_JOBS_INCOMPLETE'});
+  assert.equal(f.keyReads,0);noMint(f);
+});
+test('primary transport proof causal window: malformed array expiry never establishes scoped token',async()=>{
+  const f=fixture();f.minted.expires_at=[f.minted.expires_at];
+  await check(f,'APP_TOKEN_SCOPE_OR_EXPIRY');
+  assert.equal(f.posts.length,0);assert.ok(revoked(f));
+});
+test('primary transport proof causal window: malformed array review timestamp is not an official readback',async()=>{
+  const f=fixture();const orig=f.request;
+  f.request=async(method,path,...args)=>{
+    const result=await orig(method,path,...args);
+    if(method==='POST'&&path===REVIEW){
+      result.submitted_at=[result.submitted_at];
+      f.reviews[0].submitted_at=result.submitted_at;
+    }
+    return result;
+  };
+  await check(f,'REVIEW_RESPONSE_CONFLICT_DO_NOT_REPEAT');
+  assert.equal(f.posts.length,1);assert.ok(revoked(f));
+});
+for(const [label,make] of [['ordinary',fixture],['authorized continuation',recoveryFixture]])
+  test('primary transport proof causal window: exact two-minute boundary remains valid for '+label,async()=>{
+    const f=make(),p=await R.preflight(f.ctx);
+    const proof=R.proofString(R.publicProof(f.env,f.event,p,NOW));
+    const outcome=await R.publish({...f.ctx,visibilityProof:proof,now:()=>NOW+K.PROOF_TTL});
+    assert.equal(outcome.result,'PUBLISHED');assert.equal(f.posts.length,1);assert.ok(revoked(f));
+  });
+test('primary transport proof causal window: canonical GitHub seconds timestamps remain supported',async()=>{
+  const f=fixture(),orig=f.request;
+  f.minted.expires_at=f.minted.expires_at.replace('.000Z','Z');
+  f.request=async(method,path,...args)=>{
+    const result=await orig(method,path,...args);
+    if(method==='POST'&&path===REVIEW){
+      result.submitted_at=result.submitted_at.replace('.000Z','Z');
+      f.reviews[0].submitted_at=result.submitted_at;
+    }
+    return result;
+  };
+  assert.equal((await R.publish(f.ctx)).result,'PUBLISHED');
+  assert.equal(f.posts.length,1);assert.ok(revoked(f));
+});
+
+// Independent reviewer time-transition adversarial checks. Expected contract:
+// owner authorization and the actual independent review are live at mutation.
+function agedOwner(f){
+  f.comment.created_at=new Date(NOW-K.TTL+1000).toISOString();
+  f.comment.updated_at=f.comment.created_at;
+  f.event.comment=structuredClone(f.comment);
+  f.pkt.reviewed_at=new Date(NOW-K.TTL-2000).toISOString();
+  rewritePacket(f,f.pkt);
+}
+test('independent audit: owner authorization expiry during App scope must preclude token mint',async()=>{
+  const f=fixture();agedOwner(f);let now=NOW;
+  const p=await R.preflight({...f.ctx,now:()=>now});const proof=R.proofString(R.publicProof(f.env,f.event,p,NOW));
+  const request=f.request;f.request=async(method,path,...args)=>{
+    const result=await request(method,path,...args);if(method==='GET'&&path===APPPATH)now=NOW+1001;return result;
+  };
+  await assert.rejects(R.publish({...f.ctx,visibilityProof:proof,now:()=>now}),{message:'COMMAND_EXPIRED'});
+  assert.equal(has(f,'POST',APPPATH+'/access_tokens'),false,'actual expired-owner token mint occurred');
+  assert.equal(f.posts.length,0);
+});
+for(const [label,configure,code] of [
+  ['owner authorization',agedOwner,'COMMAND_EXPIRED'],
+  ['independent review',f=>{f.pkt.reviewed_at=new Date(NOW-K.REVIEW_TTL+1000).toISOString();rewritePacket(f,f.pkt);},'REVIEW_STALE_OR_FUTURE']
+])test('independent audit: '+label+' expiry during last current-history GET must preclude review POST',async()=>{
+  const f=fixture();configure(f);let now=NOW,listsAfterMint=0;
+  const p=await R.preflight({...f.ctx,now:()=>now});const proof=R.proofString(R.publicProof(f.env,f.event,p,NOW));
+  const get=f.get;f.get=async full=>{
+    const result=await get(full);
+    if(has(f,'POST',APPPATH+'/access_tokens')&&full.includes('/actions/workflows/'+K.REVIEW_WORKFLOW_ID+'/runs?')){
+      if(++listsAfterMint===2)now=NOW+1001;
+    }
+    return result;
+  };
+  await assert.rejects(R.publish({...f.ctx,visibilityProof:proof,now:()=>now}),{message:code});
+  assert.ok(revoked(f));assert.equal(f.posts.length,0,'actual review POST after authorization/evidence expired');
+});
+
+// The same clock-fence behavior applies to the explicit, original-decision resume.
+function ageResume(f,kind){
+  if(kind==='owner'){
+    f.comment.created_at=new Date(NOW-K.TTL+1000).toISOString();
+    f.comment.updated_at=f.comment.created_at;
+    f.original.created_at=new Date(NOW-K.TTL-10000).toISOString();
+    f.pkt.reviewed_at=new Date(NOW-K.TTL-12000).toISOString();
+  }else{
+    f.pkt.reviewed_at=new Date(NOW-K.REVIEW_TTL+1000).toISOString();
+    f.original.created_at=new Date(NOW-K.REVIEW_TTL+(kind==='original'?1000:1500)).toISOString();
+  }
+  f.original.updated_at=f.original.created_at;
+  f.original.body=command(f.pkt);
+  f.originalDecision=R.parse(f.original.body,f.original.created_at,NOW);
+  f.resume.original_digest=f.originalDecision.digest;
+  f.rewriteResume();
+  const created=Date.parse(f.original.created_at);
+  f.prior.run_started_at=new Date(created+1000).toISOString();
+  f.prior.updated_at=new Date(created+2000).toISOString();
+}
+function ageOrdinaryReview(f){
+  f.pkt.reviewed_at=new Date(NOW-K.REVIEW_TTL+1000).toISOString();rewritePacket(f,f.pkt);
+}
+const ageScenarios=[
+  ['publish owner',fixture,agedOwner,'COMMAND_EXPIRED'],
+  ['publish decision',fixture,ageOrdinaryReview,'REVIEW_STALE_OR_FUTURE'],
+  ['resume owner',recoveryFixture,f=>ageResume(f,'owner'),'COMMAND_EXPIRED'],
+  ['resume decision',recoveryFixture,f=>ageResume(f,'review'),'REVIEW_STALE_OR_FUTURE'],
+  ['resume original comment',recoveryFixture,f=>ageResume(f,'original'),'COMMAND_EXPIRED']
+];
+for(const [label,make,configure,code] of ageScenarios){
+  test('primary immutable freshness: '+label+' expires during final awaited preflight run-list read',async()=>{
+    const f=make();configure(f);let clock=NOW,lists=0;
+    const get=f.get;f.get=async full=>{
+      const result=await get(full);
+      if(full.includes('/actions/workflows/'+K.REVIEW_WORKFLOW_ID+'/runs?')){
+        if(++lists===(f.original?3:1))clock=NOW+1001;
+      }
+      return result;
+    };
+    await assert.rejects(R.preflight({...f.ctx,now:()=>clock}),{message:code});
+    assert.equal(f.keyReads,0);noMint(f);assert.equal(f.posts.length,0);
+  });
+  test('primary immutable freshness: '+label+' expires during public observation before key',async()=>{
+    const f=make();configure(f);let clock=NOW;
+    const request=f.request;f.request=async(method,path,...args)=>{
+      const result=await request(method,path,...args);if(method==='GET'&&path===K.PUBLIC_LOOKUP)clock=NOW+1001;return result;
+    };
+    await assert.rejects(R.publish({...f.ctx,now:()=>clock}),{message:code});
+    assert.equal(f.keyReads,0);noMint(f);assert.equal(f.posts.length,0);
+  });
+  test('primary immutable freshness: '+label+' expires during last pre-mint scope query',async()=>{
+    const f=make();configure(f);let clock=NOW;
+    const p=await R.preflight(f.ctx),proof=R.proofString(R.publicProof(f.env,f.event,p,NOW));
+    const request=f.request;f.request=async(method,path,...args)=>{
+      const result=await request(method,path,...args);if(method==='GET'&&path===APPPATH)clock=NOW+1001;return result;
+    };
+    await assert.rejects(R.publish({...f.ctx,visibilityProof:proof,now:()=>clock}),{message:code});
+    assert.equal(f.keyReads,1);noMint(f);assert.equal(f.posts.length,0);
+  });
+  test('primary immutable freshness: '+label+' expires during final current-run history before POST',async()=>{
+    const f=make();configure(f);let clock=NOW,countAfterMint=0;
+    const p=await R.preflight(f.ctx),proof=R.proofString(R.publicProof(f.env,f.event,p,NOW));
+    const get=f.get;f.get=async full=>{
+      const result=await get(full);
+      if(has(f,'POST',APPPATH+'/access_tokens')&&full.includes('/actions/workflows/'+K.REVIEW_WORKFLOW_ID+'/runs?')){
+        const finalCount=f.original?4:2;
+        if(++countAfterMint===finalCount)clock=NOW+1001;
+      }
+      return result;
+    };
+    await assert.rejects(R.publish({...f.ctx,visibilityProof:proof,now:()=>clock}),{message:code});
+    assert.ok(revoked(f));assert.equal(f.posts.length,0);
+  });
+  test('primary immutable freshness: '+label+' exact inclusive boundary remains valid',async()=>{
+    const f=make();configure(f);
+    const p=await R.preflight(f.ctx),proof=R.proofString(R.publicProof(f.env,f.event,p,NOW));
+    const outcome=await R.publish({...f.ctx,visibilityProof:proof,now:()=>NOW+1000});
+    assert.equal(outcome.result,'PUBLISHED');assert.equal(f.posts.length,1);assert.ok(revoked(f));
+  });
+}
+
+// Completeness is a transport-level invariant even when an exact first-page
+// count/body looks sufficient; an inconsistent Link must never be followed.
+test('primary complete first page: narrowed token repo Link denies review and revokes token',async()=>{
+  const f=fixture(),route='/installation/repositories?per_page=100';
+  const request=mockHTTP(f,{[route]:{status:200,body:f.repos,
+    headers:{Link:'<https://api.github.com/installation/repositories?page=2>; rel="next"'}}});
+  await assert.rejects(R.publish({...f.ctx,request,get:p=>request('GET',p,'read-only-fixture')}),
+    {message:'REVIEWER_LIST_INCOMPLETE_TOKEN_REPOSITORIES'});
+  assert.ok(has(f,'POST',APPPATH+'/access_tokens'));assert.ok(revoked(f));assert.equal(f.posts.length,0);
+});
+for(const [label,route,body,code] of [
+  ['latest CI',ROOT+'/actions/runs?event=pull_request&head_sha='+H+'&per_page=100',
+    f=>({total_count:f.runs.length,workflow_runs:f.runs}),'REVIEWER_LIST_INCOMPLETE_CI_RUN_LIST'],
+  ['authentic check runs',ROOT+'/commits/'+H+'/check-runs?filter=all&per_page=100',
+    f=>({total_count:f.checks.length,check_runs:f.checks}),'REVIEWER_LIST_INCOMPLETE_CHECK_RUNS'],
+  ['effective main rules',ROOT+'/rules/branches/main?per_page=100&page=1',
+    f=>f.effective,'REVIEWER_LIST_INCOMPLETE_EFFECTIVE_RULES']
+])test('primary complete first page: contradictory Link for '+label+' denies key and mint',async()=>{
+  const f=fixture();const request=mockHTTP(f,{[route]:{status:200,body:body(f),
+    headers:{Link:'<https://example.invalid/page2>; rel="next"'}}});
+  await assert.rejects(R.publish({...f.ctx,request,get:p=>request('GET',p,'read-only-fixture')}),{message:code});
+  assert.equal(f.keyReads,0);noMint(f);assert.equal(f.posts.length,0);
+});
+test('primary complete first page: inherited ruleset list also rejects any Link',async()=>{
+  const f=fixture(),route=ROOT+'/rulesets?includes_parents=true&per_page=100&page=1';
+  const request=mockHTTP(f,{[route]:{status:200,body:[f.ruleset],
+    headers:{Link:'<https://example.invalid/page2>; rel="next"'}}});
+  await assert.rejects(request('GET',route,'read-only-fixture'),{message:'REVIEWER_LIST_INCOMPLETE_RULESET'});
+  assert.equal(f.keyReads,0);noMint(f);
+});
+test('primary complete first page: even empty Link is not an absence of pagination',async()=>{
+  const f=fixture(),route='/installation/repositories?per_page=100';
+  const request=mockHTTP(f,{[route]:{status:200,body:f.repos,headers:{Link:''}}});
+  await assert.rejects(R.publish({...f.ctx,request,get:p=>request('GET',p,'read-only-fixture')}),
+    {message:'REVIEWER_LIST_INCOMPLETE_TOKEN_REPOSITORIES'});
+  assert.ok(revoked(f));assert.equal(f.posts.length,0);
 });
