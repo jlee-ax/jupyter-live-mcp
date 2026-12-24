@@ -42,6 +42,12 @@ class StartInput(PythonInput):
     project: str = str(Path.cwd())
 
 
+class AttachInput(StartInput):
+    """Attach only an explicitly selected saved state, project, and interpreter."""
+
+    state_dir: str
+
+
 class NotebookInput(ToolInput):
     """Bind notebook activation to the selected kernel, with empty creation by default."""
 

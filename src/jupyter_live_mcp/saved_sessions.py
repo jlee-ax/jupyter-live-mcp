@@ -15,18 +15,19 @@ from platformdirs import user_state_path
 from pydantic import ValidationError
 
 from jupyter_live_mcp.http_client import create_client
-from jupyter_live_mcp.runtime_models import SessionInfo, SessionRuntimeError
+from jupyter_live_mcp.runtime_models import REGISTRY_VERSION, SessionInfo, SessionRuntimeError
+from jupyter_live_mcp.session_registry import SessionLease, managed_state
 
 LOGGER = logging.getLogger(__name__)
 
 
-def saved_sessions() -> list[SessionInfo]:
+def saved_sessions(state_root: Path | None = None) -> list[SessionInfo]:
     """List readable preserved-session metadata without reading tokens.
 
     Warn about damaged records without hiding other usable sessions or removing
     files that may belong to a still-running Jupyter process.
     """
-    root = user_state_path("jupyter-live-mcp")
+    root = state_root or user_state_path("jupyter-live-mcp")
     sessions: list[SessionInfo] = []
     for path in sorted(root.glob("session-*/session.json")):
         try:
@@ -41,7 +42,8 @@ def saved_sessions() -> list[SessionInfo]:
     return sessions
 
 
-def _load(state_dir: Path) -> tuple[SessionInfo, str]:
+def load_saved_session(state_dir: Path, *, v2_root: Path | None = None) -> tuple[SessionInfo, str]:
+    """Read and validate saved loopback identity and its private credential."""
     try:
         state = state_dir.resolve(strict=True)
         info = SessionInfo.model_validate_json((state / "session.json").read_text(encoding="utf-8"))
@@ -49,6 +51,10 @@ def _load(state_dir: Path) -> tuple[SessionInfo, str]:
         # Parser/decoder errors may embed the raw metadata, including secrets.
         message = "Saved session metadata is missing, unreadable or invalid."
         raise SessionRuntimeError(message) from None
+    if v2_root is not None and (
+        info.registry_version == REGISTRY_VERSION or (state / "controller-lock.sqlite").exists()
+    ):
+        state = managed_state(v2_root, state)
     try:
         port = urlsplit(info.url).port
     except ValueError:
@@ -89,9 +95,43 @@ def _load(state_dir: Path) -> tuple[SessionInfo, str]:
     return info, token
 
 
-async def stop_saved_session(state_dir: Path) -> None:
-    """Stop an explicitly chosen saved session without terminating unrelated processes."""
-    info, token = await run_sync(_load, state_dir)
+async def stop_saved_session(
+    state_dir: Path,
+    *,
+    controlled: bool = False,
+    state_root: Path | None = None,
+    expected_info: SessionInfo | None = None,
+    expected_token: str | None = None,
+) -> None:
+    """Stop a saved session; never compete with a live v2 controller."""
+    root = None if controlled else state_root or user_state_path("jupyter-live-mcp")
+    info, token = await run_sync(lambda: load_saved_session(state_dir, v2_root=root))
+    lease: SessionLease | None = None
+    if not controlled and (
+        info.registry_version == REGISTRY_VERSION or (state_dir / "controller-lock.sqlite").exists()
+    ):
+        state = managed_state(state_root or user_state_path("jupyter-live-mcp"), state_dir)
+        lease = SessionLease.acquire(state)
+    try:
+        if lease is not None:
+            # Re-read after obtaining the cooperative lock; a concurrent owner
+            # may have modified the record between the first read and acquisition.
+            current, credential = await run_sync(
+                lambda: load_saved_session(state_dir, v2_root=root)
+            )
+            if current != info or credential != token:
+                message = "Saved session changed while acquiring its controller lock."
+                raise SessionRuntimeError(message)
+        if expected_info is not None and (info != expected_info or token != expected_token):
+            message = "Attached session record or credential changed; shutdown was not sent."
+            raise SessionRuntimeError(message)
+        await _shutdown_saved(state_dir, info, token)
+    finally:
+        if lease is not None:
+            lease.close()
+
+
+async def _shutdown_saved(state_dir: Path, info: SessionInfo, token: str) -> None:
     try:
         async with create_client(info.url, token) as client:
             response = await client.post("/api/shutdown")

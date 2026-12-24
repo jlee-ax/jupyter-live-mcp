@@ -20,6 +20,7 @@ from jupyter_live_mcp.environments import (
 )
 from jupyter_live_mcp.notebooks import create_notebook
 from jupyter_live_mcp.tool_models import (
+    AttachInput,
     CreateInput,
     EmptyInput,
     NotebookInput,
@@ -29,6 +30,8 @@ from jupyter_live_mcp.tool_models import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from jupyter_live_mcp.backend import BackendConnection
     from jupyter_live_mcp.runtime import SessionManager
 
@@ -55,14 +58,19 @@ NOTEBOOK_TOOLS: Final = frozenset(
 )
 
 
-def result(value: BaseModel | list[BaseModel] | dict[str, JsonValue]) -> CallToolResult:
+READ_ONLY_NOTEBOOK_TOOLS: Final = frozenset(
+    {"list_files", "list_kernels", "list_notebooks", "read_notebook", "read_cell"}
+)
+
+
+def result(value: BaseModel | Sequence[BaseModel] | dict[str, JsonValue]) -> CallToolResult:
     """Serialize typed management results without credentials."""
     if isinstance(value, BaseModel):
         data = value.model_dump_json()
-    elif isinstance(value, list):
-        data = "[" + ",".join(item.model_dump_json() for item in value) + "]"
-    else:
+    elif isinstance(value, dict):
         data = json.dumps(value)
+    else:
+        data = "[" + ",".join(item.model_dump_json() for item in value) + "]"
     return CallToolResult(content=[TextContent(type="text", text=data)])
 
 
@@ -104,6 +112,24 @@ def management_tools() -> list[Tool]:
             "Read the selected environment and nonsecret browser session details.",
             EmptyInput,
             True,
+        ),
+        (
+            "list_preserved_sessions",
+            "List readable saved sessions; this is not a liveness check.",
+            EmptyInput,
+            True,
+        ),
+        (
+            "attach_session",
+            "Select a saved state_dir, project and Python; reuse only its verified generation.",
+            AttachInput,
+            False,
+        ),
+        (
+            "detach_session",
+            "Release this controller without stopping Jupyter or its kernel.",
+            EmptyInput,
+            False,
         ),
         ("stop_session", "Stop this session only on explicit user request.", EmptyInput, False),
     ]
@@ -149,12 +175,12 @@ class Controller:
         match name:
             case "start_session":
                 return await self._start(StartInput.model_validate(args))
+            case "list_preserved_sessions" | "attach_session" | "detach_session":
+                return await self._continuity(name, args)
             case "session_info":
                 _ = EmptyInput.model_validate(args)
                 info = self.runtime.info
-                if info is not None:
-                    return result(info)
-                return result({"status": "selection_required"})
+                return result(info if info is not None else {"status": "selection_required"})
             case "stop_session":
                 _ = EmptyInput.model_validate(args)
                 await self.backend.stop()
@@ -162,6 +188,17 @@ class Controller:
                 return result({"status": "stopped"})
             case _:
                 return await self._notebook(name, args)
+
+    async def _continuity(self, name: str, args: dict[str, JsonValue]) -> CallToolResult:
+        if name == "attach_session":
+            return await self._attach(AttachInput.model_validate(args))
+        _ = EmptyInput.model_validate(args)
+        if name == "list_preserved_sessions":
+            return result(await run_sync(self.runtime.preserved))
+        with anyio.CancelScope(shield=True):
+            await self.backend.stop()
+            await self.runtime.detach()
+        return result({"status": "detached"})
 
     async def _environment(self, name: str, args: dict[str, JsonValue]) -> CallToolResult:
         match name:
@@ -205,15 +242,28 @@ class Controller:
                 raise RuntimeError(message)
 
     async def _start(self, request: StartInput) -> CallToolResult:
-        environment = await run_sync(
-            inspect_environment,
-            Path(request.python_path),
-        )
+        environment = await run_sync(inspect_environment, Path(request.python_path))
+        already_owned = self.runtime.info is not None
         info = await self.runtime.start(Path(request.project), environment)
+        if already_owned:
+            if environment.fingerprint != info.environment_fingerprint:
+                message = "Selected Python environment provenance changed."
+                raise RuntimeError(message)
+            # A repeated request is not a new launch. Never destroy the existing
+            # server, kernel or credential when verification/connection fails.
+            await self.runtime.ensure_generation()
+            await self.backend.start(info, self.runtime.token)
+            await self.runtime.ensure_generation()
+            return result(info)
         success = False
         try:
+            generation = await self.runtime.generation(starting=True)
             await self.backend.start(info, self.runtime.token)
             await self._verify_kernel()
+            if await self.runtime.generation(starting=True) != generation:
+                message = "Kernel generation changed during environment verification."
+                raise RuntimeError(message)
+            info = self.runtime.record_verified(generation, environment)
             success = True
         finally:
             if not success:
@@ -222,6 +272,25 @@ class Controller:
                         await self.backend.stop()
                     finally:
                         await self.runtime.stop()
+        return result(info)
+
+    async def _attach(self, request: AttachInput) -> CallToolResult:
+        environment = await run_sync(inspect_environment, Path(request.python_path))
+        info = await self.runtime.attach(
+            Path(request.state_dir), Path(request.project), environment
+        )
+        success = False
+        try:
+            await self.backend.start(info, self.runtime.token)
+            await self.runtime.ensure_generation()
+            success = True
+        finally:
+            if not success:
+                with anyio.CancelScope(shield=True):
+                    # If the backend cannot close, keep the lease until the
+                    # lifespan exits; another controller must not overlap it.
+                    await self.backend.stop()
+                    await self.runtime.detach()
         return result(info)
 
     async def _verify_kernel(self) -> None:
@@ -246,7 +315,7 @@ print('JUPYTER_LIVE_KERNEL_VERIFIED')
             item.text for item in identity.content if isinstance(item, TextContent)
         )
         if identity.isError or "JUPYTER_LIVE_KERNEL_VERIFIED" not in identity_text:
-            message = "Kernel identity verification failed; session was stopped."
+            message = "Kernel identity verification failed."
             raise RuntimeError(message)
 
     async def _notebook(self, name: str, args: dict[str, JsonValue]) -> CallToolResult:
@@ -254,6 +323,8 @@ print('JUPYTER_LIVE_KERNEL_VERIFIED')
         if info is None or name not in NOTEBOOK_TOOLS:
             message = "Select an environment and call start_session before notebook operations."
             raise RuntimeError(message)
+        if name not in READ_ONLY_NOTEBOOK_TOOLS:
+            await self.runtime.ensure_generation()
         forwarded = args.copy()
         if name in {"use_notebook", "execute_code"}:
             requested_kernel = forwarded.get("kernel_id")
@@ -266,4 +337,26 @@ print('JUPYTER_LIVE_KERNEL_VERIFIED')
             if request.mode == "create":
                 await create_notebook(self.runtime, request.notebook_path)
                 forwarded["mode"] = "connect"
-        return await self.backend.call(name, forwarded)
+        response = await self.backend.call(name, forwarded)
+        if name == "restart_notebook" and not response.isError:
+            await self._after_restart()
+        return response
+
+    async def _after_restart(self) -> None:
+        """Record a new generation only after an explicit restart is verified."""
+        info = self.runtime.info
+        if info is None:
+            message = "No selected runtime is available."
+            raise RuntimeError(message)
+        generation = await self.runtime.generation(starting=True)
+        if generation == info.kernel_generation:
+            return
+        environment = await run_sync(inspect_environment, Path(info.python))
+        if environment.fingerprint != info.environment_fingerprint:
+            message = "Python environment provenance changed during kernel restart."
+            raise RuntimeError(message)
+        await self._verify_kernel()
+        if await self.runtime.generation(starting=True) != generation:
+            message = "Kernel generation changed during restart verification."
+            raise RuntimeError(message)
+        _ = self.runtime.record_verified(generation, environment)
