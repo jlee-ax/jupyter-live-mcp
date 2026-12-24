@@ -1,0 +1,97 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  quality:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+        with:
+          version: "0.13.15"
+          python-version: "3.12"
+          enable-cache: false
+      - run: uv sync --locked --group dev
+      - run: uv run --locked --no-sync ruff check .
+      - run: uv run --locked --no-sync ruff format --check .
+      - run: uv run --locked --no-sync basedpyright
+      - run: uv run --locked --no-sync pytest -m 'not integration' --junitxml=test-results/unit.xml
+      - run: uv build --wheel --no-sources
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: quality-results
+          path: |
+            test-results/unit.xml
+            dist/*.whl
+          if-no-files-found: ignore
+
+  integration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+        with:
+          version: "0.13.15"
+          python-version: "3.12"
+          enable-cache: false
+      - run: uv sync --locked --group dev
+      - name: Install locked Jupyter test dependencies
+        run: |
+          uv export --locked --format requirements-txt --no-hashes --no-header --no-emit-project --group dev > "$RUNNER_TEMP/jupyter-ci-base-constraints.txt"
+          uv pip install --strict --require-hashes --constraint "$RUNNER_TEMP/jupyter-ci-base-constraints.txt" -r ci/integration-requirements.txt
+          uv pip check
+      - name: Exercise all real MCP and Jupyter integration tests
+        env:
+          XDG_STATE_HOME: ${{ runner.temp }}/jupyter-live-ci-state
+          PIP_NO_INDEX: "1"
+        run: |
+          JUPYTER_LIVE_TEST_PYTHON="$PWD/.venv/bin/python" JUPYTER_LIVE_TEST_REQUIREMENTS="$PWD/ci/integration-requirements.txt" uv run --locked --no-sync pytest -m integration --junitxml=test-results/integration.xml
+          # pytest treats skipped/xfail tests as successful. Require every
+          # scheduled integration case to execute, not merely collect.
+          uv run --locked --no-sync python - <<'PYTHON'
+          from xml.etree import ElementTree
+
+          cases = ElementTree.parse("test-results/integration.xml").findall(".//testcase")
+          bad = [
+              case.attrib.get("name", "<unnamed>")
+              for case in cases
+              if any(case.find(tag) is not None for tag in ("skipped", "failure", "error"))
+          ]
+          required = {
+              ("tests.test_runtime", "test_real_session_auth_isolation_and_explicit_switch"),
+              ("tests.test_server", "test_selected_environment_executes_notebook_cells[teaching-env]"),
+              ("tests.test_server", "test_selected_environment_executes_notebook_cells[research-env]"),
+              ("tests.test_session_control", "test_transport_failure_cleans_owned_jupyter"),
+              ("tests.test_session_control", "test_saved_session_can_stop_after_controller_disconnect"),
+          }
+          observed = {(case.attrib.get("classname"), case.attrib.get("name")) for case in cases}
+          missing = required - observed
+          if missing or bad or len(observed) != len(cases):
+              raise SystemExit(
+                  f"Integration gate failed: missing={sorted(missing)}, failed/skipped={bad}, "
+                  f"duplicate test identity={len(observed) != len(cases)}"
+              )
+          print(f"All {len(cases)} real integration tests passed without skips.")
+          PYTHON
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: integration-results
+          path: test-results/integration.xml
+          if-no-files-found: ignore

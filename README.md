@@ -101,7 +101,7 @@ uv run pytest -m 'not integration'
 uv build --wheel
 ```
 
-See [Verification](VERIFICATION.md) for integration test setup, execution, and validation scope. GitHub Actions configuration is provided as a [CI template](ci/github-actions.yml).
+See [Verification](VERIFICATION.md) for integration test setup, execution, and validation scope. The [GitHub Actions workflow](.github/workflows/ci.yml) runs the quality and integration checks on a hosted runner.
 
 ## License
 

@@ -70,4 +70,4 @@ JUPYTER_LIVE_TEST_PYTHON="$PWD/.venv/bin/python" \
 | Manual MCP registration, environment selection, and Jupyter startup in Codex CLI | Verified on 2026-10-15 |
 | Windows and Linux execution | Not verified |
 | Codex plugin installation and UI for selecting an environment | Not verified |
-| GitHub Actions execution | Not verified; configuration is provided as a template in `ci/github-actions.yml` |
+| GitHub Actions execution | Hosted CI configured in `.github/workflows/ci.yml`. Check actual run results before claiming Linux verification. |

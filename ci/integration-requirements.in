@@ -1,0 +1,6 @@
+# Python 3.12, Linux x86_64: exact direct Jupyter versions under validation.
+jupyterlab==4.7.0
+jupyter-collaboration==4.4.2
+ipykernel==7.4.0
+jupyter-mcp-server==1.1.4
+code-sandboxes==0.17.0

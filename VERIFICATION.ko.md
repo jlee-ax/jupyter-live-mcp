@@ -70,4 +70,4 @@ JUPYTER_LIVE_TEST_PYTHON="$PWD/.venv/bin/python" \
 | 수동 MCP 등록 후 Codex CLI의 환경 선택·Jupyter 실행 | 2026-10-15 검증 완료 |
 | Windows·Linux 실행 | 미검증 |
 | Codex 플러그인 설치 후 환경 선택 질문이 표시되는 UI 과정 | 미검증 |
-| GitHub Actions 실행 | 미검증. 설정은 `ci/github-actions.yml`에 템플릿으로 제공 |
+| GitHub Actions 실행 | 호스팅 CI 설정: `.github/workflows/ci.yml`. Linux 검증 여부는 실제 실행 결과로 확인. |
