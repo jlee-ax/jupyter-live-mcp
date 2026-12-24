@@ -369,7 +369,7 @@ async def kernel_generation(info: SessionInfo, token: str, *, starting: bool = F
     if not starting and kernel.execution_state != "idle":
         message = "Kernel is busy or not ready; wait before verifying its generation."
         raise SessionRuntimeError(message)
-    return await run_sync(native_generation_probe, info, token, abandon_on_cancel=True)
+    return await run_sync(native_generation_probe, info, token)
 
 
 async def receipt_generation(info: SessionInfo, token: str) -> str:

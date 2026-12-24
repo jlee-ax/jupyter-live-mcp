@@ -22,19 +22,23 @@ if TYPE_CHECKING:
 
 
 @asynccontextmanager
-async def lifespan(_: Server[Controller, None]) -> AsyncGenerator[Controller]:
+async def lifespan(_server: Server[Controller, None]) -> AsyncGenerator[Controller]:
     """Keep the controller and backend transport inside one async lifespan."""
     runtime = SessionManager()
     try:
         async with anyio.create_task_group() as tasks:
             backend = BackendConnection(tasks)
             controller = Controller(backend, runtime)
+            _ = tasks.start_soon(controller.supervise_backend)
             try:
                 yield controller
             finally:
                 # Closing the MCP transport preserves the shared Jupyter process and kernel.
                 with anyio.CancelScope(shield=True):
                     await backend.stop()
+                # Drain the lifecycle observer (including any bounded native
+                # worker) before releasing cooperative runtime ownership.
+                tasks.cancel_scope.cancel()
     finally:
         # Release cooperative ownership only after the backend's task group has exited.
         with anyio.CancelScope(shield=True):

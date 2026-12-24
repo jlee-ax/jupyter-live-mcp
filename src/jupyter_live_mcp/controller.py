@@ -44,6 +44,7 @@ if TYPE_CHECKING:
 
     from jupyter_live_mcp.backend import BackendConnection
     from jupyter_live_mcp.runtime import SessionManager
+    from jupyter_live_mcp.runtime_models import SessionInfo
 
 NOTEBOOK_TOOLS: Final = frozenset(
     {
@@ -223,6 +224,61 @@ class Controller:
         self._tracked: TrackedExecutions = TrackedExecutions(runtime)
         self._lock: anyio.Lock = anyio.Lock()
         self._working_dir: Path = connection_working_dir.get() or Path.cwd()
+        self._receipt_recovery: str | None = None
+        self._receipt_recovery_epoch: int | None = None
+
+    async def supervise_backend(self) -> None:
+        """Retire failed transports and observe known receipts without a manual repair tool."""
+        last = 0
+        while True:
+            epoch = await self.backend.wait_loss(last)
+            last = epoch
+            async with self._lock:
+                if not self.backend.failed_epoch(epoch):
+                    continue
+                self._receipt_recovery_epoch = epoch
+                self._receipt_recovery = "retiring"
+                await self.backend.stop()
+                info = self.runtime.info
+                if info is None:
+                    self._receipt_recovery = None
+                    continue
+            # Only poll while known submitted operations remain, never while idle.
+            delay = 0.5
+            while await self._observe_failed_epoch(epoch, info):
+                # A new failed epoch should wake this backoff immediately.
+                with anyio.move_on_after(delay):
+                    _ = await self.backend.wait_loss(epoch)
+                delay = min(15.0, delay * 2)
+
+    async def _observe_failed_epoch(self, epoch: int, info: SessionInfo) -> bool:
+        """Process one bounded pass; release the controller lock between operations."""
+        try:
+            async with self._lock:
+                if not self.backend.failed_epoch(epoch) or self.runtime.info != info:
+                    return False
+                pending = await self._tracked.recoverable()
+            keep = False
+            for operation in pending:
+                async with self._lock:
+                    if not self.backend.failed_epoch(epoch) or self.runtime.info != info:
+                        return False
+                    record = await self._tracked.reconcile_owned_pending(operation)
+                    keep = keep or record.state == "SUBMITTED"
+                    if keep:
+                        self._receipt_recovery = "observing_submitted_receipts"
+            async with self._lock:
+                if not self.backend.failed_epoch(epoch) or self.runtime.info != info:
+                    return False
+                if not keep:
+                    self._receipt_recovery = "no_submitted_receipts"
+                return keep
+        except (SessionRuntimeError, OSError, TimeoutError, ValidationError):
+            async with self._lock:
+                # Preserve exact ledger state and selected owner. No replay/create.
+                if self.backend.failed_epoch(epoch) and self.runtime.info == info:
+                    self._receipt_recovery = "observation_unverified"
+            return False
 
     def tools(self) -> list[Tool]:
         """Expose notebook operations only when a backend is connected."""
@@ -259,11 +315,28 @@ class Controller:
             case "session_info":
                 _ = EmptyInput.model_validate(args)
                 info = self.runtime.info
-                return result(info if info is not None else {"status": "selection_required"})
+                response = result(info if info is not None else {"status": "selection_required"})
+                if info is not None and self.backend.transport_lost:
+                    current = self._receipt_recovery_epoch
+                    recovery = (
+                        self._receipt_recovery
+                        if current is not None and self.backend.failed_epoch(current)
+                        else None
+                    )
+                    response.structuredContent = {
+                        "backend_transport": "lost",
+                        "receipt_recovery": recovery or "pending",
+                        "notebook_rebind": "not_automatic",
+                    }
+                return response
             case "stop_session":
                 _ = EmptyInput.model_validate(args)
-                await self.backend.stop()
-                await self.runtime.stop()
+                # This explicit request already owns the controller lock.
+                # Once admitted, caller cancellation must not strand a closing
+                # backend or release the cooperative owner before cleanup.
+                with anyio.CancelScope(shield=True):
+                    await self.backend.stop()
+                    await self.runtime.stop()
                 return result({"status": "stopped"})
             case _:
                 operation = (
@@ -286,6 +359,9 @@ class Controller:
         try:
             match name:
                 case "submit_tracked_code":
+                    if self.backend.transport_lost:
+                        message = "The notebook backend was lost; no new execution was submitted."
+                        raise SessionRuntimeError(message)
                     request = TrackedSubmitInput.model_validate(args)
                     return result(await self._tracked.submit(request.operation_id, request.code))
                 case "reconcile_execution":
@@ -392,6 +468,9 @@ class Controller:
         already_owned = self.runtime.info is not None
         info = await self.runtime.start(self._path(request.project), environment)
         if already_owned:
+            if self.backend.transport_lost:
+                message = "The notebook backend was lost; no replacement connection was started."
+                raise RuntimeError(message)
             if environment.fingerprint != info.environment_fingerprint:
                 message = "Selected Python environment provenance changed."
                 raise RuntimeError(message)
@@ -472,6 +551,9 @@ print('JUPYTER_LIVE_KERNEL_VERIFIED')
         info = self.runtime.info
         if info is None or name not in NOTEBOOK_TOOLS:
             message = "Select an environment and call start_session before notebook operations."
+            raise RuntimeError(message)
+        if self.backend.transport_lost:
+            message = "Notebook backend transport is unavailable; no operation was replayed."
             raise RuntimeError(message)
         if name not in READ_ONLY_NOTEBOOK_TOOLS:
             await self.runtime.ensure_generation()

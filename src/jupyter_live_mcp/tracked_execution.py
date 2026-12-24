@@ -348,13 +348,69 @@ class TrackedExecutions:
     ) -> ExecutionRecord:
         """Observe only a saved exact UID, including a busy kernel, without backend attachment."""
         async with self.runtime.receipt_context(state_dir, project, python) as (info, token):
+            return await self._observe_receipt(info, token, op)
 
-            async def verify() -> None:
-                if await receipt_generation(info, token) != info.kernel_generation:
-                    message = "Saved kernel generation changed; its previous memory is unavailable."
-                    raise SessionRuntimeError(message)
+    async def recoverable(self) -> list[str]:
+        """Find exact current-scope submitted UIDs and old claims under the lease."""
+        info = await self.runtime.tracked_context()
+        ledger = ExecutionLedger(Path(info.state_dir))
+        if not await anyio.Path(ledger.path).exists():
+            return []
+        # Rollback recovery is permitted under the selected cooperative lease.
+        # Never remove/repair malformed or corrupt receipt storage.
+        _ = await run_sync(ledger.recover_storage)
+        rows = await run_sync(ledger.list)
+        scope = _scope(info)
+        return [
+            row.id
+            for row in rows
+            if (row.kernel, row.generation, row.environment, row.scope)
+            == (info.kernel_id, info.kernel_generation, info.environment_fingerprint, scope)
+            and (
+                row.state == "DISPATCHING"
+                or (row.state in {"SUBMITTED", "RECONCILING"} and row.uid is not None)
+            )
+        ]
 
-            return await self._reconcile(info, token, op, verify, verify_progress=True)
+    async def reconcile_owned_pending(self, op: str) -> ExecutionRecord:
+        """Observe the already selected runtime under the same lease; never POST or attach."""
+        info = await self.runtime.tracked_context()
+        ledger = ExecutionLedger(Path(info.state_dir))
+        current = await run_sync(ledger.read_owned, op)
+        if (current.kernel, current.generation, current.environment, current.scope) != (
+            info.kernel_id,
+            info.kernel_generation,
+            info.environment_fingerprint,
+            _scope(info),
+        ):
+            message = "Tracked execution belongs to another kernel generation or environment."
+            raise SessionRuntimeError(message)
+        # The caller owns the same session lease and serialized controller lock;
+        # any previous local observer has drained. A RECONCILING claim may have
+        # consumed its terminal GET before cancellation, so settle its exact
+        # nonce without another GET. The durable outcome is explicitly unknown.
+        if current.state == "RECONCILING":
+            if current.claim is None or current.uid is None:
+                raise _invalid()
+            nonce = canonical_id(current.claim)
+            return await run_sync(
+                lambda: ledger.finish_observation(
+                    op, nonce, "UNKNOWN", reason="observation_interrupted"
+                )
+            )
+        # Other prior uncertain observations and input requests are not
+        # background retry opportunities. Deliberate user action remains separate.
+        if current.state not in {"DISPATCHING", "SUBMITTED"}:
+            return current
+        return await self._observe_receipt(info, self.runtime.token, op)
+
+    async def _observe_receipt(self, info: SessionInfo, token: str, op: str) -> ExecutionRecord:
+        async def verify() -> None:
+            if await receipt_generation(info, token) != info.kernel_generation:
+                message = "Saved kernel generation changed; its previous memory is unavailable."
+                raise SessionRuntimeError(message)
+
+        return await self._reconcile(info, token, op, verify, verify_progress=True)
 
     async def _reconcile(
         self,
