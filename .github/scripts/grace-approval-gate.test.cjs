@@ -89,7 +89,30 @@ test('accepts only exact syntax and returns validation receipt, never merger', a
   assert.ok(f.calls.every(path => !path.includes('/pulls/7/files')));
 });
 
+test('standalone trusted read-only loader still handles exact README paths',async()=>{
+  const fs=require('node:fs'), os=require('node:os'), path=require('node:path');
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'grace-standalone-'));
+  try {
+    const file=path.join(dir,'standalone.cjs');
+    fs.copyFileSync(path.join(__dirname,'grace-approval-gate.cjs'),file);
+    const standalone=require(file);
+    const f=fixture(); f.files=[{filename:'README.md',status:'modified'},{filename:'README.ko.md',status:'modified'}];
+    assert.equal((await standalone.validate({env:f.env,event:f.event,get:f.get,now:()=>f.clock})).result,NOT_MERGED);
+    const invalid=fixture();invalid.files[0].filename='docs/README.md';
+    await assert.rejects(standalone.validate({env:invalid.env,event:invalid.event,get:invalid.get,now:()=>invalid.clock}),{message:'PROTECTED_PATH_CHANGED'});
+    delete require.cache[file];
+  } finally { fs.rmSync(dir,{recursive:true,force:true}); }
+});
+
+test('read-only validator permits the two exact existing root README modifications',async()=>{
+  const f=fixture(); f.files=[{filename:'README.md',status:'modified'},{filename:'README.ko.md',status:'modified'}];
+  assert.equal((await run(f)).result,NOT_MERGED);
+});
+
 const invalid = [
+  ['README added rather than modified', f=>Object.assign(f.files[0],{filename:'README.md',status:'added'}), 'PROTECTED_PATH_CHANGED'],
+  ['nested README', f=>f.files[0].filename='docs/README.md', 'PROTECTED_PATH_CHANGED'],
+  ['other root Markdown', f=>f.files[0].filename='CHANGELOG.md', 'PROTECTED_PATH_CHANGED'],
   ['edited event', f => f.event.action = 'edited', 'EVENT_INVALID_OR_RERUN'],
   ['rerun', f => f.env.GITHUB_RUN_ATTEMPT = '2', 'EVENT_INVALID_OR_RERUN'],
   ['non-comment trigger', f => f.env.GITHUB_EVENT_NAME = 'push', 'EVENT_INVALID_OR_RERUN'],
@@ -615,3 +638,4 @@ module.exports = { liveFixture };
 // Required CI entrypoint also executes live controller and candidate suites.
 require("./grace-candidate-gate.test.cjs");
 require("./grace-live-runner.test.cjs");
+require("./grace-readme-policy.test.cjs");

@@ -9,6 +9,12 @@
     ],
     ".github/workflows/grace-*.yml": [
       ".github/scripts/grace-approval-gate.test.cjs"
+    ],
+    "README.md": [
+      ".github/scripts/grace-approval-gate.test.cjs"
+    ],
+    "README.ko.md": [
+      ".github/scripts/grace-approval-gate.test.cjs"
     ]
   }
 }
