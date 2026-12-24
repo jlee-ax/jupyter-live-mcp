@@ -1,0 +1,92 @@
+name: Grace reviewer live publisher
+on:
+  issue_comment:
+    types: [created]
+
+# The workflow token never publishes reviews or touches repository contents.
+permissions:
+  contents: read
+  pull-requests: read
+  issues: read
+  actions: read
+  checks: read
+  statuses: read
+
+jobs:
+  preflight:
+    if: >-
+      github.repository_id == '1412646681' &&
+      github.event.repository.owner.id == 298689536 &&
+      github.event.sender.id == 298689536 &&
+      github.event.comment.user.id == 298689536 &&
+      github.run_attempt == '1' &&
+      github.ref == 'refs/heads/main' &&
+      github.event.issue.pull_request &&
+      startsWith(github.event.comment.body, '/grace-reviewer publish ')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Load trusted immutable main reviewer only (no candidate checkout)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_SHA" =~ ^[a-f0-9]{40}$ ]]
+          [[ "$GITHUB_REF" == refs/heads/main ]]
+          [[ "$GITHUB_REPOSITORY" == jlee-ax/jupyter-live-mcp ]]
+          [[ "$GITHUB_REPOSITORY_ID" == 1412646681 ]]
+          dir="$RUNNER_TEMP/grace-reviewer-trusted"
+          mkdir -m 700 -- "$dir"
+          for file in grace-approval-gate.cjs grace-merge-gate.cjs grace-reviewer-publisher.cjs; do
+            curl --fail --silent --show-error --max-time 30 --max-redirs 0 --proto '=https' \
+              --header "Authorization: Bearer $GH_TOKEN" \
+              --header "Accept: application/vnd.github.raw+json" \
+              --header "X-GitHub-Api-Version: 2026-03-10" \
+              --output "$dir/$file" \
+              "https://api.github.com/repos/jlee-ax/jupyter-live-mcp/contents/.github/scripts/$file?ref=$GITHUB_SHA"
+          done
+      - name: Validate exact independent review dispatch and current evidence without key
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node "$RUNNER_TEMP/grace-reviewer-trusted/grace-reviewer-publisher.cjs" preflight
+
+  publish:
+    needs: preflight
+    if: needs.preflight.result == 'success'
+    concurrency:
+      group: grace-reviewer-jupyter
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: grace-reviewer
+    steps:
+      - name: Independently reload exact trusted main reviewer
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_SHA" =~ ^[a-f0-9]{40}$ ]]
+          [[ "$GITHUB_REF" == refs/heads/main ]]
+          [[ "$GITHUB_REPOSITORY" == jlee-ax/jupyter-live-mcp ]]
+          [[ "$GITHUB_REPOSITORY_ID" == 1412646681 ]]
+          dir="$RUNNER_TEMP/grace-reviewer-trusted"
+          mkdir -m 700 -- "$dir"
+          for file in grace-approval-gate.cjs grace-merge-gate.cjs grace-reviewer-publisher.cjs; do
+            curl --fail --silent --show-error --max-time 30 --max-redirs 0 --proto '=https' \
+              --header "Authorization: Bearer $GH_TOKEN" \
+              --header "Accept: application/vnd.github.raw+json" \
+              --header "X-GitHub-Api-Version: 2026-03-10" \
+              --output "$dir/$file" \
+              "https://api.github.com/repos/jlee-ax/jupyter-live-mcp/contents/.github/scripts/$file?ref=$GITHUB_SHA"
+          done
+      - name: Revalidate without reviewer key
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node "$RUNNER_TEMP/grace-reviewer-trusted/grace-reviewer-publisher.cjs" preflight
+      - name: Publish at most one exact-head review and revoke token
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GRACE_REVIEWER_PRIVATE_KEY: ${{ secrets.GRACE_REVIEWER_PRIVATE_KEY }}
+        run: node "$RUNNER_TEMP/grace-reviewer-trusted/grace-reviewer-publisher.cjs" publish
