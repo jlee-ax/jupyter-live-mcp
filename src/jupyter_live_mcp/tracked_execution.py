@@ -28,9 +28,12 @@ from jupyter_live_mcp.execution_ledger import (
     canonical,
     canonical_id,
 )
+from jupyter_live_mcp.kernel_identity import receipt_generation
 from jupyter_live_mcp.runtime_models import SessionRuntimeError
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
+
     from jupyter_live_mcp.runtime import SessionManager
     from jupyter_live_mcp.runtime_models import SessionInfo
 
@@ -338,6 +341,30 @@ class TrackedExecutions:
     async def reconcile(self, op: str) -> ExecutionRecord:
         """Reconcile a known UID only after current exact provenance/idle verification."""
         info = await self.runtime.tracked_context()
+        return await self._reconcile(info, self.runtime.token, op, self.runtime.ensure_generation)
+
+    async def reconcile_saved(
+        self, op: str, state_dir: Path, project: Path, python: Path
+    ) -> ExecutionRecord:
+        """Observe only a saved exact UID, including a busy kernel, without backend attachment."""
+        async with self.runtime.receipt_context(state_dir, project, python) as (info, token):
+
+            async def verify() -> None:
+                if await receipt_generation(info, token) != info.kernel_generation:
+                    message = "Saved kernel generation changed; its previous memory is unavailable."
+                    raise SessionRuntimeError(message)
+
+            return await self._reconcile(info, token, op, verify, verify_progress=True)
+
+    async def _reconcile(
+        self,
+        info: SessionInfo,
+        token: str,
+        op: str,
+        verify: Callable[[], Awaitable[None]],
+        *,
+        verify_progress: bool = False,
+    ) -> ExecutionRecord:
         ledger = ExecutionLedger(Path(info.state_dir))
         row = await run_sync(ledger.read_owned, op)
         if (row.kernel, row.generation, row.environment, row.scope) != (
@@ -357,21 +384,21 @@ class TrackedExecutions:
         ):
             return row
         await run_sync(_environment_matches, info)
-        await self.runtime.ensure_generation()
+        await verify()
         nonce = await run_sync(
             ledger.claim_observation, op, row.kernel, row.generation, row.environment, row.scope
         )
         if nonce is None:
             return await run_sync(ledger.read, op)
         try:
-            state, receipt, reason = await QueueClient(info, self.runtime.token).observe(row.uid)
+            state, receipt, reason = await QueueClient(info, token).observe(row.uid)
         except (httpx2.HTTPError, TimeoutError):
             state, receipt, reason = "UNKNOWN", None, "observation_interrupted"
         except (SessionRuntimeError, ValidationError):
             state, receipt, reason = "UNKNOWN", None, "invalid_observation"
-        if state == "OBSERVED":
+        if state == "OBSERVED" or (verify_progress and state in {"SUBMITTED", "NEEDS_INPUT"}):
             try:
-                await self.runtime.ensure_generation()
+                await verify()
             except SessionRuntimeError:
                 state, receipt, reason = "UNKNOWN", None, "generation_unverified_after_observation"
         return await run_sync(
