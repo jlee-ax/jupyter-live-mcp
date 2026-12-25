@@ -230,7 +230,11 @@ async function validate({ env, event, get, now = Date.now, verb = 'validate' }) 
   requireEvidence(commit.sha === cmd.head && Array.isArray(commit.parents)
     && commit.parents.length === 1 && commit.parents[0].sha === cmd.base,
   'HEAD_NOT_SINGLE_COMMIT_ON_BASE');
-  const comparison = await read('/compare/' + cmd.base + '...' + cmd.head + '?per_page=100&page=1');
+  // Exact one-commit routine/validation comparisons do not need pagination.
+  // GitHub emits a self-first Link for the optional paging query even when
+  // the complete response contains one commit. Keep the explicit no-Link
+  // guard on the unpaged route; the existing exact body and tree checks follow.
+  const comparison = await read('/compare/' + cmd.base + '...' + cmd.head);
   checkChanges(comparison, pr, cmd, merge);
   if (merge) {
     mergeChecks.checkSafeFiles(comparison.files);
@@ -310,14 +314,29 @@ async function validate({ env, event, get, now = Date.now, verb = 'validate' }) 
       tree: candidate.tree, manifest: candidate.manifest, synthetic, reviewProof, creationReceiptId: creationReceipt.id, validatorWorkflowId: validatorId } : {}) };
 }
 
+// Both the standalone and live transports must admit only this immutable
+// unpaged comparison, never refs, an alternate page, or an encoded alias.
+function isImmutableComparePath(path) {
+  return typeof path === 'string'
+    && /^\/repos\/jlee-ax\/jupyter-live-mcp\/compare\/[a-f0-9]{40}\.\.\.[a-f0-9]{40}$/.test(path)
+    && !/[\r\n]/.test(path);
+}
+function isCompareApiPath(path) {
+  if (typeof path !== 'string') return false;
+  const prefix=ROOT+'/compare';
+  const matches=value => value.toLowerCase()===prefix || value.toLowerCase().startsWith(prefix+'/');
+  if (matches(path.split(/[?#]/,1)[0])) return true;
+  try {
+    return matches(decodeURIComponent(new URL('https://api.github.com'+path).pathname));
+  } catch { return false; }
+}
 function makeGithubGet(token, request = fetch) {
   requireEvidence(typeof token === 'string' && token.length > 0, 'READ_TOKEN_MISSING');
   return async path => {
-    const immutableCompare = typeof path === 'string'
-      && /^\/repos\/jlee-ax\/jupyter-live-mcp\/compare\/[a-f0-9]{40}\.\.\.[a-f0-9]{40}\?per_page=100&page=1$/.test(path)
-      && !/[\r\n]/.test(path);
+    const immutableCompare=isImmutableComparePath(path), compareRoute=isCompareApiPath(path);
     requireEvidence(typeof path === 'string' && path.startsWith(ROOT + '/')
-      && (!path.includes('..') || immutableCompare) && !/[\\\r\n#]/.test(path), 'API_PATH_INVALID');
+      && (!compareRoute || immutableCompare) && (!path.includes('..') || immutableCompare)
+      && !/[\\\r\n#]/.test(path), 'API_PATH_INVALID');
     const response = await request('https://api.github.com' + path, {
       method: 'GET',
       redirect: 'error',
@@ -329,7 +348,9 @@ function makeGithubGet(token, request = fetch) {
       signal: AbortSignal.timeout(15000),
     });
     requireEvidence(response.ok, 'API_READ_FAILED');
-    if (new URL('https://api.github.com'+path).searchParams.get('per_page')==='100')
+    if (immutableCompare)
+      requireEvidence(response.headers?.get('link')===null,'API_COMPARE_PAGINATED');
+    else if (new URL('https://api.github.com'+path).searchParams.get('per_page')==='100')
       requireEvidence(response.headers?.get('link')===null,'API_COMPLETE_LIST_PAGINATED');
     return response.json();
   };
@@ -347,7 +368,7 @@ async function main() {
   }
 }
 
-module.exports = { validate, parseCommand, makeGithubGet, GateError, requireEvidence, NOT_MERGED,
+module.exports = { validate, parseCommand, makeGithubGet, isImmutableComparePath, isCompareApiPath, GateError, requireEvidence, NOT_MERGED,
   checkPR, checkBranch, checkCIRun, checkCIJobs, validatorIdentity,
   constants: { ROOT, REPO_ID, OWNER_ID, CI_ID, CI_PATH, CI_BLOB, JOBS, STEPS, TTL_MS, VALIDATOR_ID, VALIDATOR_PATH, VALIDATOR_BLOB, VALIDATOR_JOBS, VALIDATOR_STEPS, PROTECTED_BLOBS, VALIDATOR_FILENAME } };
 if (require.main === module) main();

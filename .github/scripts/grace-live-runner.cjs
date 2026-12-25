@@ -160,6 +160,9 @@ function makeRequest(fetcher=fetch, monotonic=()=>performance.now()) {
     requireLive(typeof path==='string' && path.startsWith('/') && !/[\\\r\n#]/.test(path),
       'LIVE_API_PATH_INVALID');
     const url=new URL('https://api.github.com'+path);
+    const {isImmutableComparePath,isCompareApiPath}=require('./grace-approval-gate.cjs');
+    const compareRoute=isCompareApiPath(path);
+    requireLive(!compareRoute || (method==='GET'&&isImmutableComparePath(path)),'LIVE_COMPARE_PATH_INVALID');
     const repoPath=url.pathname.startsWith(ROOT+'/');
     requireLive(url.origin==='https://api.github.com' &&
       (repoPath || url.pathname===MINT_PATH || url.pathname===REVOKE_PATH ||
@@ -199,7 +202,9 @@ function makeRequest(fetcher=fetch, monotonic=()=>performance.now()) {
       ...(body===undefined?{}:{body:JSON.stringify(body)}),
     });
     // On refusal never parse/log an error body, which might contain arbitrary input.
-    if(method==='GET'&&response.ok&&url.searchParams.get('per_page')==='100')
+    if(method==='GET'&&response.ok&&compareRoute)
+      requireLive(response.headers?.get('link')===null,'LIVE_COMPARE_PAGINATED');
+    else if(method==='GET'&&response.ok&&url.searchParams.get('per_page')==='100')
       requireLive(response.headers?.get('link')===null,'LIVE_COMPLETE_LIST_PAGINATED');
     return {status:response.status,data:response.ok && response.status!==204?await response.json():null};
   };
