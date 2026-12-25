@@ -56,7 +56,7 @@ function fixture() {
       case '/pulls/7': return structuredClone(f.pr);
       case '/branches/main': return structuredClone(f.branch);
       case '/git/commits/' + H: return structuredClone(f.commit);
-      case '/compare/' + B + '...' + H + '?per_page=100&page=1':
+      case '/compare/' + B + '...' + H:
         return structuredClone({ ...f.comparison, files: f.files });
       case '/contents/' + C.CI_PATH + '?ref=' + B: return structuredClone(f.ciBase);
       case '/contents/' + C.CI_PATH + '?ref=' + H: return structuredClone(f.ciHead);
@@ -85,7 +85,7 @@ test('accepts only exact syntax and returns validation receipt, never merger', a
   assert.equal(f.calls.filter(p => p.endsWith('/branches/main')).length, 2);
   assert.equal(f.calls.filter(p => p.endsWith('/pulls/7')).length, 2);
   assert.equal(f.calls.length, 13+2*(Object.keys(C.PROTECTED_BLOBS).length-1));
-  assert.ok(f.calls.includes(C.ROOT + '/compare/' + B + '...' + H + '?per_page=100&page=1'));
+  assert.ok(f.calls.includes(C.ROOT + '/compare/' + B + '...' + H));
   assert.ok(f.calls.every(path => !path.includes('/pulls/7/files')));
 });
 
@@ -239,10 +239,42 @@ test('API adapter only performs GET against fixed HTTPS host with read token; no
   await assert.rejects(get(C.ROOT + '/../../other'), { message: 'API_PATH_INVALID' });
   await assert.rejects(get(C.ROOT + '/compare/' + B + '...' + H + '?per_page=100&page=2'), { message: 'API_PATH_INVALID' });
   await assert.rejects(get(C.ROOT + '/compare/../../other'), { message: 'API_PATH_INVALID' });
-  await get(C.ROOT + '/compare/' + B + '...' + H + '?per_page=100&page=1');
+  await get(C.ROOT + '/compare/' + B + '...' + H);
   assert.equal(calls.length, 2);
   assert.equal(calls[1].options.method, 'GET');
 });
+// Observed on #34 via both pinned GitHub API versions. The optional page
+// query returned only a self-first Link with a one-commit complete body;
+// the actual unpaged comparison returned identical bytes with no Link.
+const observedB='3285d41262dba0ef01dbae1252471292f17d5b8f';
+const observedH='312b480b2ee0e517f5dc57b5fa0c7139aa26d662';
+const observedCompare=C.ROOT+'/compare/'+observedB+'...'+observedH;
+const observedFirst='<https://api.github.com/repositories/1412646681/compare/'+observedB+'...'+observedH+'?per_page=100&page=1>; rel="first"';
+const badComparePaths=[
+  observedCompare+'?per_page=100&page=1',observedCompare+'?page=1',observedCompare+'?',
+  C.ROOT+'/compare/main...'+observedH,C.ROOT+'/compare/'+observedB.toUpperCase()+'...'+observedH,
+  C.ROOT+'/compare/'+observedB,C.ROOT+'/compare',C.ROOT+'/Compare/'+observedB+'...'+observedH,
+  C.ROOT+'/%63ompare/'+observedB+'...'+observedH,C.ROOT+'/anything/../compare/'+observedB+'...'+observedH,
+];
+test('read-only immutable compare uses exact unpaged route and rejects variants before network',async()=>{
+  const requests=[];const get=makeGithubGet('mock-read-token',async(url,options)=>{
+    requests.push({url,method:options.method,redirect:options.redirect});
+    return {ok:true,headers:new Headers(),json:async()=>({total_commits:1,commits:[{sha:observedH}]})};
+  });
+  assert.deepEqual(await get(observedCompare),{total_commits:1,commits:[{sha:observedH}]});
+  for(const path of badComparePaths)await assert.rejects(get(path),{message:'API_PATH_INVALID'});
+  assert.deepEqual(requests,[{url:'https://api.github.com'+observedCompare,method:'GET',redirect:'error'}]);
+});
+test('read-only unpaged comparison refuses every Link including actual self-first and empty',async()=>{
+  for(const value of [observedFirst,'','<https://api.github.com'+observedCompare+'?page=2>; rel="next"',
+    '<https://example.invalid/compare?page=1>; rel="first"',observedFirst+', '+observedFirst]){
+    let reads=0;const get=makeGithubGet('mock-read-token',async()=>{
+      reads++;return {ok:true,headers:new Headers({Link:value}),json:async()=>{throw Error('must not parse');}};
+    });
+    await assert.rejects(get(observedCompare),{message:'API_COMPARE_PAGINATED'});assert.equal(reads,1);
+  }
+});
+
 test('API error fails closed instead of printing the response', async () => {
   const get = makeGithubGet('mock-read-token', async () => ({
     ok: false, json: async () => { throw Error('must not read error body'); },

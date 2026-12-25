@@ -120,7 +120,8 @@ function scenario(mode, overrides={}) {
     const result=opts.headers.Authorization==='Bearer fixture-read-token'
       ?{status:200,data:await rawGet(path)}
       :await mock(TOKEN,opts.method,path,opts.body?JSON.parse(opts.body):undefined);
-    return {status:result.status,ok:result.status>=200&&result.status<300,headers:new Headers(),json:async()=>result.data};
+    return {status:result.status,ok:result.status>=200&&result.status<300,
+      headers:overrides.responseHeaders?.({path,opts,f,base,head})??new Headers(),json:async()=>result.data};
   },()=>virtualMs):null;
   const get=transport?async path=>{
     const r=await transport('fixture-read-token','GET',path);assert.equal(r.status,200);return r.data;
@@ -729,6 +730,50 @@ test('complete live read proofs deny contradictory Link, including token reposit
     await assert.rejects(request(TOKEN,'GET',path),{message:'LIVE_COMPLETE_LIST_PAGINATED'});
     assert.equal(requests,1);
   }
+});
+
+const observedCompareBase='3285d41262dba0ef01dbae1252471292f17d5b8f';
+const observedCompareHead='312b480b2ee0e517f5dc57b5fa0c7139aa26d662';
+const observedComparePath=C.ROOT+'/compare/'+observedCompareBase+'...'+observedCompareHead;
+const actualSelfFirst='<https://api.github.com/repositories/1412646681/compare/'+observedCompareBase+'...'+observedCompareHead+'?per_page=100&page=1>; rel="first"';
+test('live immutable compare unpaged exact route only; unsafe variants never reach network',async()=>{
+  const requests=[];const request=makeRequest(async(url,opts)=>{
+    requests.push({url,method:opts.method,redirect:opts.redirect});
+    return {status:200,ok:true,headers:new Headers(),json:async()=>({total_commits:1,commits:[{sha:observedCompareHead}]})};
+  });
+  assert.deepEqual((await request(TOKEN,'GET',observedComparePath)).data,{total_commits:1,commits:[{sha:observedCompareHead}]});
+  for(const path of [observedComparePath+'?per_page=100&page=1',observedComparePath+'?page=2',observedComparePath+'?',
+    C.ROOT+'/compare/main...'+observedCompareHead,C.ROOT+'/compare/'+observedCompareBase.toUpperCase()+'...'+observedCompareHead,
+    C.ROOT+'/compare/'+observedCompareBase,C.ROOT+'/compare',C.ROOT+'/Compare/'+observedCompareBase+'...'+observedCompareHead,
+    C.ROOT+'/%63ompare/'+observedCompareBase+'...'+observedCompareHead,C.ROOT+'/x/../compare/'+observedCompareBase+'...'+observedCompareHead])
+    await assert.rejects(request(TOKEN,'GET',path),{message:'LIVE_COMPARE_PATH_INVALID'});
+  await assert.rejects(request(TOKEN,'POST',observedComparePath,{}),{message:'LIVE_COMPARE_PATH_INVALID'});
+  assert.deepEqual(requests,[{url:'https://api.github.com'+observedComparePath,method:'GET',redirect:'error'}]);
+});
+test('live unpaged compare refuses any Link including observed self-first; all paged routes stay strict',async()=>{
+  for(const link of [actualSelfFirst,'','<https://api.github.com'+observedComparePath+'?page=2>; rel="next"',
+    '<https://example.invalid>; rel="first"',actualSelfFirst+', '+actualSelfFirst]){
+    let requests=0;const request=makeRequest(async()=>{
+      requests++;return {status:200,ok:true,headers:new Headers({Link:link}),json:async()=>{throw Error('must not parse');}};
+    });
+    await assert.rejects(request(TOKEN,'GET',observedComparePath),{message:'LIVE_COMPARE_PAGINATED'});
+    await assert.rejects(request(TOKEN,'GET',C.ROOT+'/pulls/7/reviews?per_page=100'),{message:'LIVE_COMPLETE_LIST_PAGINATED'});
+    assert.equal(requests,2);
+  }
+});
+test('actual native mock merge transport uses unpaged compare throughout all fresh gates',async()=>{
+  const comparisons=[];const s=scenario('merge',{timedMs:1,responseHeaders:({path,base,head})=>{
+    if(path.includes('/compare/')){assert.equal(path,C.ROOT+'/compare/'+base+'...'+head);comparisons.push(path);}
+    return new Headers();
+  }});
+  assert.equal((await s.invoke()).result,'BOT_PR_MERGED');
+  assert.ok(comparisons.length>=3);assert.equal(mutations(s).length,1);assert.equal(revoked(s),1);
+  assert.deepEqual(s.counts(),{keyReads:1,mints:1});
+});
+test('observed compare self-first injected into actual full read-only merge gate denies before key',async()=>{
+  const s=scenario('merge',{timedMs:1,responseHeaders:({path})=>path.includes('/compare/')?new Headers({Link:actualSelfFirst}):new Headers()});
+  await assert.rejects(s.invoke(),{message:'LIVE_COMPARE_PAGINATED'});
+  assert.deepEqual(s.counts(),{keyReads:0,mints:0});assert.equal(mutations(s).length,0);assert.equal(revoked(s),0);
 });
 
 function conflictingHistoricalCommand(f,kind){
