@@ -229,7 +229,7 @@ test('API adapter only performs GET against fixed HTTPS host with read token; no
   const calls = [];
   const get = makeGithubGet('mock-read-token', async (url, options) => {
     calls.push({ url, options });
-    return { ok: true, json: async () => ({ result: 'mock' }) };
+    return { ok: true, headers:new Headers(), json: async () => ({ result: 'mock' }) };
   });
   assert.deepEqual(await get(C.ROOT + '/pulls/7'), { result: 'mock' });
   assert.equal(calls[0].url, 'https://api.github.com' + C.ROOT + '/pulls/7');
@@ -425,12 +425,59 @@ function liveFixture() {
     status: 'completed', conclusion: 'success', check_suite: { id: j.run_id === 100 ? 500 : 501 },
     details_url: 'https://github.com/jlee-ax/jupyter-live-mcp/actions/runs/' + j.run_id + '/job/' + j.id,
   })) };
+  // Independent, canonical owner-authorized reviewer evidence. This fixture
+  // models real GitHub read-only resources; no credential or external writes.
+  const P=require('./grace-reviewer-publisher.cjs');
+  const reviewTime='2026-12-23T23:58:20.000Z', dispatchTime='2026-12-23T23:58:30Z';
+  f.jobs.jobs.forEach(j=>j.completed_at='2026-12-23T23:58:10Z');
+  f.validatorJobs.jobs.forEach(j=>j.completed_at='2026-12-23T23:58:11Z');
+  f.synthetic={sha:'3'.repeat(40),tree:{sha:CANDIDATE_TREE},parents:[{sha:B},{sha:H}]};
+  f.pr.merge_commit_sha=f.synthetic.sha;
+  f.reviewPacket={schema:2,repo:'jlee-ax/jupyter-live-mcp',pr:7,head:H,base:B,tree:CANDIDATE_TREE,
+    reviewer:'gpt-6.2-astra-ultra',mode:'routine',verdict:'APPROVE',reviewed_at:reviewTime,
+    evidence_sha256:'1'.repeat(64),findings:[],body:'Independent exact candidate and hosted tests verified.',
+    workflow_runs:{ci:100,validator:101},nonce:'2'.repeat(32),registration:structuredClone(P.constants.REGISTRATION)};
+  f.reviewComment={id:56,user:f.comment.user,author_association:'OWNER',issue_url:f.comment.issue_url,
+    created_at:dispatchTime,updated_at:dispatchTime};
+  f.review={id:650,commit_id:H,state:'APPROVED',user:{id:P.constants.BOT_ID,login:P.constants.BOT_LOGIN,type:'Bot'},
+    submitted_at:'2026-12-23T23:58:48Z'};
+  f.refreshReview=()=>{
+    const raw=Buffer.from(P.encode(f.reviewPacket));const digest=P.hash(raw);
+    f.reviewComment.body='/grace-reviewer publish digest='+digest+' packet='+raw.toString('base64url');
+    f.review.body=P.body({...f.reviewPacket,digest});
+  };
+  f.refreshReview();
+  f.creationComments.push(f.reviewComment);
+  f.pr.comments=f.creationComments.length;
+  f.reviews=[f.review];
+  f.publisherRun={id:700,workflow_id:P.constants.REVIEW_WORKFLOW_ID,path:P.constants.REVIEW_WORKFLOW_PATH,
+    display_title:'Grace reviewer PR 7 comment 56',event:'issue_comment',head_sha:B,head_branch:'main',
+    repository:{id:C.REPO_ID},head_repository:{id:C.REPO_ID},actor:f.comment.user,triggering_actor:f.comment.user,
+    status:'completed',conclusion:'success',run_attempt:1,run_started_at:'2026-12-23T23:58:35Z',updated_at:'2026-12-23T23:58:55Z'};
+  const step=name=>({name,status:'completed',conclusion:'success'});
+  f.publisherJobs={total_count:2,jobs:[
+    {id:701,name:'preflight',run_id:700,run_attempt:1,head_sha:B,status:'completed',conclusion:'success',
+      started_at:'2026-12-23T23:58:36Z',completed_at:'2026-12-23T23:58:40Z',steps:[
+        step('Load trusted immutable main reviewer only (no candidate checkout)'),
+        step('Validate exact independent review dispatch and public visibility without key')]},
+    {id:702,name:'publish',run_id:700,run_attempt:1,head_sha:B,status:'completed',conclusion:'success',
+      started_at:'2026-12-23T23:58:42Z',completed_at:'2026-12-23T23:58:52Z',steps:[
+        step('Independently reload exact trusted main reviewer'),step('Revalidate without reviewer key'),
+        step('Publish at most one exact-head review and revoke token')]}]};
+  f.publisherHistory={total_count:1,workflow_runs:[f.publisherRun]};
   const oldGet = f.get;
   f.get = async path => {
     const suffix = path.slice(C.ROOT.length);
     let value;
     switch (suffix) {
       case '/commits/' + H: value = f.commitAuthor; break;
+      case '/git/commits/' + f.synthetic.sha: value=f.synthetic;break;
+      case '/pulls/7/reviews?per_page=100': value=f.reviews;break;
+      case '/pulls/7/reviews/650': value=f.review;break;
+      case '/issues/comments/56': value=f.reviewComment;break;
+      case '/actions/workflows/467087077/runs?event=issue_comment&head_sha='+B+'&per_page=100&page=1': value=f.publisherHistory;break;
+      case '/actions/runs/700': value=f.publisherRun;break;
+      case '/actions/runs/700/attempts/1/jobs?per_page=100': value=f.publisherJobs;break;
       case '/issues/7/comments?per_page=100': value = f.creationComments; break;
       case '/git/commits/' + B: value = f.baseCommit; break;
       case '/git/trees/' + BASE_TREE + '?recursive=1': value = f.oldTree; break;
@@ -467,7 +514,7 @@ test('live preflight validates bot-authored candidate, exact SHA, three authenti
   assert.equal(result.tree, CANDIDATE_TREE);
   assert.equal(result.manifest, f.manifest);
   assert.equal(result.creationReceiptId, f.creationReceipt.id);
-  assert.equal(f.calls.filter(p => p.endsWith('/issues/7/comments?per_page=100')).length, 2);
+  assert.equal(f.calls.filter(p => p.endsWith('/issues/7/comments?per_page=100')).length, 3);
   assert.equal(f.calls.filter(p => p.endsWith('/rulesets/' + M.RULESET_ID)).length, 2);
   assert.equal(f.calls.filter(p => p.includes('/check-runs?')).length, 2);
   // Rules-only gate is also reusable by the candidate creator.
@@ -632,8 +679,76 @@ for (const [name, suffix, mutate, code] of [
   });
 }
 
+for(const [name,mutate,code] of [
+  ['missing approval',f=>f.reviews=[],'INDEPENDENT_APPROVAL_MISSING_OR_CONFLICT'],
+  ['dismissed approval',f=>f.review.state='DISMISSED','INDEPENDENT_APPROVAL_MISSING_OR_CONFLICT'],
+  ['wrong official actor',f=>f.review.user.id=1,'INDEPENDENT_REVIEW_ACTOR_INVALID'],
+  ['wrong actor login',f=>f.review.user.login='other[bot]','INDEPENDENT_REVIEW_ACTOR_INVALID'],
+  ['wrong official head',f=>f.review.commit_id=X,'INDEPENDENT_APPROVAL_MISSING_OR_CONFLICT'],
+  ['duplicate approval',f=>f.reviews.push({...f.review,id:651}),'INDEPENDENT_APPROVAL_MISSING_OR_CONFLICT'],
+  ['duplicate review ID',f=>f.reviews.push({...f.review}),'INDEPENDENT_REVIEW_HISTORY_INCOMPLETE'],
+  ['wrong review body',f=>f.review.body='APPROVED','INDEPENDENT_REVIEW_BODY_INVALID'],
+  ['tampered owner packet',f=>f.reviewComment.body+='x','INDEPENDENT_REVIEW_PACKET_INVALID'],
+  ['wrong owner packet actor',f=>f.reviewComment.user={id:1,login:'other'},'INDEPENDENT_REVIEW_OWNER_PACKET_MISSING'],
+  ['edited owner packet',f=>f.reviewComment.updated_at=stamp,'INDEPENDENT_REVIEW_OWNER_PACKET_MISSING'],
+  ['wrong packet tree',f=>{f.reviewPacket.tree=X;f.refreshReview();},'INDEPENDENT_REVIEW_PACKET_TUPLE_MISMATCH'],
+  ['wrong packet base',f=>{f.reviewPacket.base=X;f.refreshReview();},'INDEPENDENT_REVIEW_PACKET_TUPLE_MISMATCH'],
+  ['wrong packet mode',f=>{f.reviewPacket.mode='setup';f.refreshReview();},'INDEPENDENT_REVIEW_PACKET_TUPLE_MISMATCH'],
+  ['wrong CI run',f=>{f.reviewPacket.workflow_runs.ci=199;f.refreshReview();},'INDEPENDENT_REVIEW_PACKET_TUPLE_MISMATCH'],
+  ['CI attempt after decision',f=>f.jobs.jobs[0].completed_at=stamp,'INDEPENDENT_REVIEW_CAUSAL_TIME'],
+  ['malformed timestamp array',f=>f.review.submitted_at=[f.review.submitted_at],'INDEPENDENT_APPROVAL_MISSING_OR_CONFLICT'],
+  ['wrong synthetic tree',f=>f.synthetic.tree.sha=X,'SYNTHETIC_MERGE_TUPLE_MISMATCH'],
+  ['wrong synthetic parents',f=>f.synthetic.parents.reverse(),'SYNTHETIC_MERGE_TUPLE_MISMATCH'],
+  ['missing publisher',f=>{f.publisherHistory.workflow_runs=[];f.publisherHistory.total_count=0;},'INDEPENDENT_PUBLISHER_RUN_NOT_PROVEN'],
+  ['ambiguous publisher',f=>{f.publisherHistory.workflow_runs.push({...f.publisherRun,id:710});f.publisherHistory.total_count++;},'INDEPENDENT_PUBLISHER_RUN_NOT_PROVEN'],
+  ['failed publisher',f=>f.publisherRun.conclusion='failure','INDEPENDENT_PUBLISHER_RUN_NOT_PROVEN'],
+  ['wrong publisher actor',f=>f.publisherRun.actor={id:9,login:'other'},'INDEPENDENT_PUBLISHER_RUN_NOT_PROVEN'],
+  ['wrong publisher attempt',f=>f.publisherRun.run_attempt=2,'INDEPENDENT_PUBLISHER_RUN_NOT_PROVEN'],
+  ['wrong publisher step',f=>f.publisherJobs.jobs[1].steps[2].conclusion='failure','INDEPENDENT_PUBLISHER_JOB_FAILED'],
+  ['old approval outside publication',f=>f.review.submitted_at='2026-12-23T23:58:30Z','INDEPENDENT_REVIEW_PUBLICATION_TIME'],
+]) test('merge gate blocks '+name,async()=>{const f=liveFixture();mutate(f);await assert.rejects(runMerge(f),{message:code});});
+
+test('unrelated public review does not replace or conflict with the trusted reviewer',async()=>{
+  const f=liveFixture();f.reviews.push({id:651,commit_id:H,state:'CHANGES_REQUESTED',user:{id:9,login:'reader',type:'User'}});
+  assert.equal((await runMerge(f)).reviewProof.reviewId,650);
+});
+test('direct review readback conflict fails closed',async()=>{
+  const f=liveFixture(),get=f.get;
+  f.get=async path=>path.endsWith('/pulls/7/reviews/650')?{...f.review,state:'DISMISSED'}:get(path);
+  await assert.rejects(runMerge(f),{message:'INDEPENDENT_REVIEW_CHANGED'});
+});
+function addSafeResume(f){
+  const P=require('./grace-reviewer-publisher.cjs'),get=f.get;
+  const original=f.reviewComment;
+  const digest=f.reviewComment.body.split(' ')[2].slice(7);
+  const resumePacket={schema:1,repo:'jlee-ax/jupyter-live-mcp',pr:7,original_comment:56,original_digest:digest,
+    prior_run:710,nonce:'4'.repeat(32),registration:structuredClone(P.constants.REGISTRATION)};
+  const raw=Buffer.from(P.encode(resumePacket));const resume={...original,id:57,
+    body:'/grace-reviewer resume digest='+P.hash(raw)+' packet='+raw.toString('base64url'),
+    created_at:'2026-12-23T23:58:34Z',updated_at:'2026-12-23T23:58:34Z'};
+  const prior={...f.publisherRun,id:710,run_started_at:'2026-12-23T23:58:30Z',updated_at:'2026-12-23T23:58:33Z',conclusion:'failure'};
+  const priorJobs={total_count:2,jobs:[
+    {...f.publisherJobs.jobs[0],id:711,run_id:710,conclusion:'failure',started_at:'2026-12-23T23:58:31Z',completed_at:'2026-12-23T23:58:32Z'},
+    {...f.publisherJobs.jobs[1],id:712,run_id:710,conclusion:'skipped',steps:[],runner_id:null,runner_name:null}]};
+  f.publisherRun.display_title='Grace reviewer PR 7 comment 57';f.publisherHistory.workflow_runs.push(prior);f.publisherHistory.total_count++;
+  f.creationComments.push(resume);f.pr.comments++;
+  f.get=async path=>path.endsWith('/actions/runs/710')?prior:path.endsWith('/actions/runs/710/attempts/1/jobs?per_page=100')?priorJobs:path.endsWith('/issues/comments/57')?resume:get(path);
+  return {resume,packet:resumePacket,priorJobs};
+}
+test('approved owner review resume proves prior publisher never started',async()=>{
+  const f=liveFixture(),{priorJobs}=addSafeResume(f);
+  const proof=(await runMerge(f)).reviewProof;assert.equal(proof.priorRunId,710);assert.equal(proof.dispatchId,57);
+  priorJobs.jobs[1].runner_id=1;
+  await assert.rejects(runMerge(f),{message:'INDEPENDENT_PRIOR_PUBLISHER_MAY_HAVE_STARTED'});
+});
+
+test('read-only complete proof refuses contradictory Link',async()=>{
+  const get=makeGithubGet('mock-read-token',async()=>({ok:true,headers:new Headers({Link:'<next>; rel="next"'}),json:async()=>{throw Error('must not parse');}}));
+  await assert.rejects(get(C.ROOT+'/pulls/7/reviews?per_page=100'),{message:'API_COMPLETE_LIST_PAGINATED'});
+});
+
 // Shared with the integrated local live runner tests.
-module.exports = { liveFixture };
+module.exports = { liveFixture, addSafeResume };
 
 // Required CI entrypoint also executes live controller and candidate suites.
 require("./grace-candidate-gate.test.cjs");

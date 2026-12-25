@@ -37,3 +37,57 @@ Only trusted default-branch code at the immutable issue-comment event SHA is loa
 The controller includes regression cases for absent PR metadata, exact GitHub-generated event fallback, incomplete/ambiguous events, actor/link/SHA/time conflicts, and no duplicate mutation. The validator workflow runs `node --test .github/scripts/grace-approval-gate.test.cjs`, integrating all shared candidate and live mock regression suites, including the readback repair. Jupyter-specific tests additionally prove independent job-step policies, locked inputs, path scope, validator identity and exact rule shape. The owner co-author policy includes strict candidate and squash message regressions, malformed or missing/duplicate/unrelated identities, mutable title rejection before key access, and no second merge on readback conflict. Local mock tests are not proof of live co-author rendering; the next real approved bot feature PR must verify the actual GitHub-linked authors and review, merged tree, and hosted CI. Existing PR #4 remains untouched; after final setup, rebase its independently reviewed patch to current main for a new genuine bot candidate, full hosted checks and separate exact approval.
 
 The GStack policy maps the actual saved_sessions.py source to existing sessions lifecycle tests, not a future test file. Any newly added tests are selected and verified on their actual candidate. GStack local checks never replace hosted locked CI. For each README architecture correction, inspect the exact current code and both existing figures first. Update them only if the represented architecture, components, protocols or data flow actually change or a genuine cumulative omission is established. Use the same Mermaid block in both READMEs, localize explanatory prose, and render the exact block with an official pinned Mermaid renderer locally (for example DOM-free Mermaid 13.0.0 installed in an isolated temporary tool directory with lifecycle scripts disabled). Inspect the rendered SVG and independently review its semantics; record the source hash and rendering result before creating the immutable candidate. The exact README paths map to the existing required trusted controller test command in GStack. Hosted tests validate the conservative flowchart syntax and parity, not pixels or a full Mermaid render; do not claim rendering unless it was actually performed. No secrets, real token values, credentials or private paths belong in the diagrams.
+
+
+## Cumulative integration and independent approval gate
+
+The protected integration workflow separately collects the exact immutable PR
+base (or single-parent protected main push predecessor) in an isolated archive
+using the locked pytest/Jupyter environment. The actual PR checkout must have
+the expected base/head parents and the candidate head tree. The 18 individually
+verified integration identities from #30 are a permanent floor; the selected
+candidate inventory must also retain all cases collected from the immutable base.
+The actual JUnit result must match that selected inventory exactly, with no
+missing, extra, duplicate, failed, skipped or malformed cases. Newly verified
+cases are part of the next base. A deliberate rename/removal requires separately
+reviewed protected migration; a marker or collection change cannot silently
+delete existing coverage. The same locked dependency, genuine Actions check,
+required job and step policies remain. The baseline and selected inventories
+are retained beside the JUnit artifact. The protected self-contained verifier
+contains the regression cases exercising its actual executable functions, and CI
+runs these cases before the verifier. This is a completeness assertion for
+reviewed tests, not proof against hostile Python deliberately fabricating its own
+test reports.
+
+Ordinary protected Maintainer merge now intrinsically requires the genuine
+independent Reviewer App's unique current-head APPROVED review, not merely
+the external coordinator's assertion. It binds exact actor, canonical immutable
+owner review command, packet decision digest/nonce/evidence, base/head/tree,
+current CI run and attempt/job evidence, signed candidate and synthetic tree.
+The exact successful trusted publisher run and both required jobs must establish
+causal publication before the separate owner merge command. A safe preflight-only
+resume is supported only when its original dispatch demonstrably never started
+the publisher. Creation of a candidate remains independent of later review.
+Read-only evidence includes complete historical canonical dispatch uniqueness,
+including earlier schema or edited owner commands, and current CI/publisher
+attempts and official checks refreshed before privilege and the one-shot SHA-bound
+merge. Only exact content-addressed Git blob bytes independently verified by
+object SHA may be re-used inside one invocation; no mutable review, comment,
+CI, run, branch or signature evidence is cached. Existing API and revocation
+deadlines remain unchanged; a changed/missing/dismissed review, incomplete paginated history or stale
+authorization fails closed. Any known token is revoked on late failure. The
+native ruleset and owner approval remain unchanged. This preflight is not an
+atomic condition on GitHub's merge endpoint: it does not prevent dismissal
+after the last read, nor claim native rules impose a particular reviewer for all
+manual operations. A separate owner-authorized native rules change would be
+needed to strengthen that boundary.
+
+Protected workflow/hash or gate migrations cannot be submitted through their
+own ordinary routine policy. They require separate exact owner authorization,
+independent source/acceptance review, actual required hosted checks, a distinct
+owner-approved protected setup PR merge, and post-main validation; never
+relax protection, bypass the gate, fabricate an independent review, or treat
+a local check as hosted success. The ordinary reviewer publisher cannot
+approve a change to the CI definition pinned by the current main; this
+bootstrap limitation is explicit and scoped to the separately reviewed
+migration.

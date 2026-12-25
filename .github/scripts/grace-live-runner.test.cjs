@@ -6,7 +6,7 @@ const crypto=require('node:crypto');
 const {spawnSync}=require('node:child_process');
 const {execute,makeRequest,jwtForApp,constants:C}=require('./grace-live-runner.cjs');
 const {fixture:candidateFixture}=require('./grace-candidate-gate.test.cjs');
-const {liveFixture:mergeFixture}=require('./grace-approval-gate.test.cjs');
+const {liveFixture:mergeFixture,addSafeResume}=require('./grace-approval-gate.test.cjs');
 const BOT={id:C.BOT_ID,login:C.BOT_LOGIN,type:'Bot'};
 const WEB_SIGNER={id:19864447,login:'web-flow',type:'User'};
 const SHA='e'.repeat(40), MERGED='9'.repeat(40);
@@ -39,7 +39,7 @@ function scenario(mode, overrides={}) {
   const readbackCommit=()=>({sha:MERGED,tree:{sha:tree},parents:[{sha:base}],message:squashMessage(title,f.pr.number)});
   const readbackDisplay=()=>({sha:MERGED,parents:[{sha:base}],author:BOT,committer:WEB_SIGNER,
     commit:{tree:{sha:tree},verification:{verified:true,reason:'valid'},message:squashMessage(title,f.pr.number)}});
-  const get=async path=>{
+  const rawGet=async path=>{
     if(mode==='merge'&&submitted){
       assert.equal(calls.at(-1)?.method,'DELETE','App token must be revoked before reconciliation');
       reads.push(path);
@@ -113,11 +113,23 @@ function scenario(mode, overrides={}) {
     }
     throw new Error('UNEXPECTED_MOCK_CALL');
   };
-  const invoke=()=>execute({env:f.env,event:f.event,get,request:mock,now,
+  let virtualMs=0,networkRequests=0;
+  const transport=overrides.timedMs?makeRequest(async(url,opts)=>{
+    virtualMs+=overrides.timedMs;networkRequests++;
+    const u=new URL(url),path=u.pathname+u.search;
+    const result=opts.headers.Authorization==='Bearer fixture-read-token'
+      ?{status:200,data:await rawGet(path)}
+      :await mock(TOKEN,opts.method,path,opts.body?JSON.parse(opts.body):undefined);
+    return {status:result.status,ok:result.status>=200&&result.status<300,headers:new Headers(),json:async()=>result.data};
+  },()=>virtualMs):null;
+  const get=transport?async path=>{
+    const r=await transport('fixture-read-token','GET',path);assert.equal(r.status,200);return r.data;
+  }:rawGet;
+  const invoke=()=>execute({env:f.env,event:f.event,get,request:transport??mock,now,
     report:(...x)=>reports.push(x),sleep:async ms=>{sleeps.push(ms);},
     keyProvider:()=>{keyReads++;return Buffer.from('synthetic fixture, not a private key');},
-    mintToken:async()=>{mints++;if(overrides.onMint)overrides.onMint(f,metadata);return metadata;}});
-  return {f,rules,calls,reads,reports,sleeps,invoke,counts:()=>({keyReads,mints}),metadata};
+    mintToken:async()=>{mints++;if(transport){networkRequests++;virtualMs+=overrides.timedMs;}if(overrides.onMint)overrides.onMint(f,metadata);return metadata;}});
+  return {f,rules,calls,reads,reports,sleeps,invoke,counts:()=>({keyReads,mints}),metadata,timing:()=>({elapsed:virtualMs,networkRequests})};
 }
 const mutations=s=>s.calls.filter(c=>['POST','PUT'].includes(c.method));
 const revoked=s=>s.calls.filter(c=>c.method==='DELETE'&&c.path===C.REVOKE_PATH).length;
@@ -662,10 +674,132 @@ test('transport rejects other repository, direct main ref update, and wrong bran
 });
 test('workflow exact immutable loader, no candidate checkout, no key until validated execute step',()=>{
   const content=fs.readFileSync('.github/workflows/grace-maintainer-live.yml','utf8');
-  const expected="name: Grace maintainer live controller\non:\n  issue_comment:\n    types: [created]\n\npermissions:\n  contents: read\n  pull-requests: read\n  issues: read\n  actions: read\n  checks: read\n  statuses: read\n\njobs:\n  preflight:\n    if: >-\n      github.repository_id == '1412646681' &&\n      github.event.repository.owner.id == 298689536 &&\n      github.event.sender.id == 298689536 &&\n      github.run_attempt == '1' &&\n      (\n        (github.event.issue.number == 6 && github.event.issue.id == 7238728226 &&\n         !github.event.issue.pull_request && startsWith(github.event.comment.body, '/grace-maintainer create ')) ||\n        (github.event.issue.pull_request && startsWith(github.event.comment.body, '/grace-maintainer merge '))\n      )\n    runs-on: ubuntu-latest\n    timeout-minutes: 5\n    steps:\n      - name: Load immutable trusted controller (no candidate checkout)\n        env:\n          GH_TOKEN: ${{ github.token }}\n        shell: bash\n        run: |\n          set -euo pipefail\n          [[ \"$GITHUB_SHA\" =~ ^[a-f0-9]{40}$ ]]\n          [[ \"$GITHUB_REF\" == refs/heads/main ]]\n          [[ \"$GITHUB_REPOSITORY\" == jlee-ax/jupyter-live-mcp ]]\n          dir=\"$RUNNER_TEMP/grace-live-trusted\"\n          mkdir -m 700 -- \"$dir\"\n          for file in grace-approval-gate.cjs grace-merge-gate.cjs grace-candidate-gate.cjs grace-live-runner.cjs; do\n            curl --fail --silent --show-error --max-time 30 \\\n              --header \"Authorization: Bearer $GH_TOKEN\" \\\n              --header \"Accept: application/vnd.github.raw+json\" \\\n              --header \"X-GitHub-Api-Version: 2026-03-10\" \\\n              --output \"$dir/$file\" \\\n              \"https://api.github.com/repos/jlee-ax/jupyter-live-mcp/contents/.github/scripts/$file?ref=$GITHUB_SHA\"\n          done\n      - name: Validate owner command and exact evidence (no key)\n        env:\n          GH_TOKEN: ${{ github.token }}\n        run: node \"$RUNNER_TEMP/grace-live-trusted/grace-live-runner.cjs\" preflight\n\n  execute:\n    needs: preflight\n    # Serialize writes; if GitHub replaces a pending run, no retry is allowed.\n    concurrency:\n      group: grace-maintainer-jupyter\n      cancel-in-progress: false\n    if: needs.preflight.result == 'success'\n    runs-on: ubuntu-latest\n    timeout-minutes: 10\n    environment: grace-maintainer\n    steps:\n      - name: Independently load trusted controller at event main SHA\n        env:\n          GH_TOKEN: ${{ github.token }}\n        shell: bash\n        run: |\n          set -euo pipefail\n          [[ \"$GITHUB_SHA\" =~ ^[a-f0-9]{40}$ ]]\n          [[ \"$GITHUB_REF\" == refs/heads/main ]]\n          [[ \"$GITHUB_REPOSITORY\" == jlee-ax/jupyter-live-mcp ]]\n          dir=\"$RUNNER_TEMP/grace-live-trusted\"\n          mkdir -m 700 -- \"$dir\"\n          for file in grace-approval-gate.cjs grace-merge-gate.cjs grace-candidate-gate.cjs grace-live-runner.cjs; do\n            curl --fail --silent --show-error --max-time 30 \\\n              --header \"Authorization: Bearer $GH_TOKEN\" \\\n              --header \"Accept: application/vnd.github.raw+json\" \\\n              --header \"X-GitHub-Api-Version: 2026-03-10\" \\\n              --output \"$dir/$file\" \\\n              \"https://api.github.com/repos/jlee-ax/jupyter-live-mcp/contents/.github/scripts/$file?ref=$GITHUB_SHA\"\n          done\n      - name: Repeat preflight without key\n        env:\n          GH_TOKEN: ${{ github.token }}\n        run: node \"$RUNNER_TEMP/grace-live-trusted/grace-live-runner.cjs\" preflight\n      - name: Execute one exact operation and revoke App token\n        env:\n          GH_TOKEN: ${{ github.token }}\n          GRACE_APP_KEY: ${{ secrets.GRACE_MAINTAINER_PRIVATE_KEY }}\n        run: node \"$RUNNER_TEMP/grace-live-trusted/grace-live-runner.cjs\" execute\n";
+  const expected="name: Grace maintainer live controller\non:\n  issue_comment:\n    types: [created]\n\npermissions:\n  contents: read\n  pull-requests: read\n  issues: read\n  actions: read\n  checks: read\n  statuses: read\n\njobs:\n  preflight:\n    if: >-\n      github.repository_id == '1412646681' &&\n      github.event.repository.owner.id == 298689536 &&\n      github.event.sender.id == 298689536 &&\n      github.run_attempt == '1' &&\n      (\n        (github.event.issue.number == 6 && github.event.issue.id == 7238728226 &&\n         !github.event.issue.pull_request && startsWith(github.event.comment.body, '/grace-maintainer create ')) ||\n        (github.event.issue.pull_request && startsWith(github.event.comment.body, '/grace-maintainer merge '))\n      )\n    runs-on: ubuntu-latest\n    timeout-minutes: 5\n    steps:\n      - name: Load immutable trusted controller (no candidate checkout)\n        env:\n          GH_TOKEN: ${{ github.token }}\n        shell: bash\n        run: |\n          set -euo pipefail\n          [[ \"$GITHUB_SHA\" =~ ^[a-f0-9]{40}$ ]]\n          [[ \"$GITHUB_REF\" == refs/heads/main ]]\n          [[ \"$GITHUB_REPOSITORY\" == jlee-ax/jupyter-live-mcp ]]\n          dir=\"$RUNNER_TEMP/grace-live-trusted\"\n          mkdir -m 700 -- \"$dir\"\n          for file in grace-approval-gate.cjs grace-merge-gate.cjs grace-candidate-gate.cjs grace-live-runner.cjs grace-reviewer-publisher.cjs; do\n            curl --fail --silent --show-error --max-time 30 \\\n              --header \"Authorization: Bearer $GH_TOKEN\" \\\n              --header \"Accept: application/vnd.github.raw+json\" \\\n              --header \"X-GitHub-Api-Version: 2026-03-10\" \\\n              --output \"$dir/$file\" \\\n              \"https://api.github.com/repos/jlee-ax/jupyter-live-mcp/contents/.github/scripts/$file?ref=$GITHUB_SHA\"\n          done\n      - name: Validate owner command and exact evidence (no key)\n        env:\n          GH_TOKEN: ${{ github.token }}\n        run: node \"$RUNNER_TEMP/grace-live-trusted/grace-live-runner.cjs\" preflight\n\n  execute:\n    needs: preflight\n    # Serialize writes; if GitHub replaces a pending run, no retry is allowed.\n    concurrency:\n      group: grace-maintainer-jupyter\n      cancel-in-progress: false\n    if: needs.preflight.result == 'success'\n    runs-on: ubuntu-latest\n    timeout-minutes: 10\n    environment: grace-maintainer\n    steps:\n      - name: Independently load trusted controller at event main SHA\n        env:\n          GH_TOKEN: ${{ github.token }}\n        shell: bash\n        run: |\n          set -euo pipefail\n          [[ \"$GITHUB_SHA\" =~ ^[a-f0-9]{40}$ ]]\n          [[ \"$GITHUB_REF\" == refs/heads/main ]]\n          [[ \"$GITHUB_REPOSITORY\" == jlee-ax/jupyter-live-mcp ]]\n          dir=\"$RUNNER_TEMP/grace-live-trusted\"\n          mkdir -m 700 -- \"$dir\"\n          for file in grace-approval-gate.cjs grace-merge-gate.cjs grace-candidate-gate.cjs grace-live-runner.cjs grace-reviewer-publisher.cjs; do\n            curl --fail --silent --show-error --max-time 30 \\\n              --header \"Authorization: Bearer $GH_TOKEN\" \\\n              --header \"Accept: application/vnd.github.raw+json\" \\\n              --header \"X-GitHub-Api-Version: 2026-03-10\" \\\n              --output \"$dir/$file\" \\\n              \"https://api.github.com/repos/jlee-ax/jupyter-live-mcp/contents/.github/scripts/$file?ref=$GITHUB_SHA\"\n          done\n      - name: Repeat preflight without key\n        env:\n          GH_TOKEN: ${{ github.token }}\n        run: node \"$RUNNER_TEMP/grace-live-trusted/grace-live-runner.cjs\" preflight\n      - name: Execute one exact operation and revoke App token\n        env:\n          GH_TOKEN: ${{ github.token }}\n          GRACE_APP_KEY: ${{ secrets.GRACE_MAINTAINER_PRIVATE_KEY }}\n        run: node \"$RUNNER_TEMP/grace-live-trusted/grace-live-runner.cjs\" execute\n";
   assert.equal(content,expected,'review required for workflow change');
   assert.equal((content.match(/secrets\.GRACE_MAINTAINER_PRIVATE_KEY/g)||[]).length,1);
   const blocks=[...content.matchAll(/        run: \|\n((?: {10}.*\n)+)/g)].map(m=>m[1].split('\n').map(l=>l.slice(10)).join('\n'));
   assert.equal(blocks.length,2);assert.equal(blocks[0],blocks[1]);
   for(const script of blocks)assert.equal(spawnSync('bash',['-n'],{input:script}).status,0);
+});
+
+test('intrinsic review absent before key and no mutation',async()=>{
+  const s=scenario('merge');s.f.reviews=[];await assert.rejects(s.invoke(),{message:'INDEPENDENT_APPROVAL_MISSING_OR_CONFLICT'});
+  assert.deepEqual(s.counts(),{keyReads:0,mints:0});assert.equal(mutations(s).length,0);
+});
+test('intrinsic review dismissed after mint revokes once without merge',async()=>{
+  const s=scenario('merge',{onMint:f=>f.review.state='DISMISSED'});
+  await assert.rejects(s.invoke(),{message:'INDEPENDENT_APPROVAL_MISSING_OR_CONFLICT'});
+  assert.equal(mutations(s).length,0);assert.equal(revoked(s),1);assert.deepEqual(s.counts(),{keyReads:1,mints:1});
+});
+test('late final review readback changes after initial and post-mint proofs',async()=>{
+  const s=scenario('merge'),get=s.f.get;let reads=0;
+  s.f.get=async path=>{
+    if(path.endsWith('/pulls/7/reviews/650')&&++reads===6)return {...s.f.review,state:'DISMISSED'};
+    return get(path);
+  };
+  await assert.rejects(s.invoke(),{message:'INDEPENDENT_REVIEW_CHANGED'});
+  assert.equal(mutations(s).length,0);assert.equal(revoked(s),1);
+});
+test('immutable owner age expires in final awaited review proof before key',async()=>{
+  const s=scenario('merge'),get=s.f.get;let reads=0;
+  s.f.get=async path=>{
+    const r=await get(path);
+    if(path.endsWith('/pulls/7/reviews/650')&&++reads===2)s.f.clock=Date.parse(s.f.event.comment.created_at)+15*60*1000+1;
+    return r;
+  };
+  await assert.rejects(s.invoke(),{message:'INDEPENDENT_REVIEW_OR_OWNER_EXPIRED'});
+  assert.deepEqual(s.counts(),{keyReads:0,mints:0});assert.equal(mutations(s).length,0);
+});
+test('immutable owner age expires in final awaited review proof after mint without merge',async()=>{
+  const s=scenario('merge'),get=s.f.get;let reads=0;
+  s.f.get=async path=>{
+    const r=await get(path);
+    if(path.endsWith('/pulls/7/reviews/650')&&++reads===6)s.f.clock=Date.parse(s.f.event.comment.created_at)+15*60*1000+1;
+    return r;
+  };
+  await assert.rejects(s.invoke(),{message:'INDEPENDENT_REVIEW_OR_OWNER_EXPIRED'});
+  assert.equal(mutations(s).length,0);assert.equal(revoked(s),1);
+});
+test('complete live read proofs deny contradictory Link, including token repository scope',async()=>{
+  for(const path of [C.ROOT+'/pulls/7/reviews?per_page=100',C.ROOT+'/issues/7/comments?per_page=100',
+    C.ROOT+'/actions/workflows/467087077/runs?event=issue_comment&per_page=100&page=1',
+    '/installation/repositories?per_page=100']){
+    let requests=0;
+    const request=makeRequest(async()=>{requests++;return {status:200,ok:true,headers:new Headers({Link:'<next>; rel="next"'}),json:async()=>{throw Error('must not parse');}};});
+    await assert.rejects(request(TOKEN,'GET',path),{message:'LIVE_COMPLETE_LIST_PAGINATED'});
+    assert.equal(requests,1);
+  }
+});
+
+function conflictingHistoricalCommand(f,kind){
+  const p=require('./grace-reviewer-publisher.cjs'),packet={...f.reviewPacket,nonce:'9'.repeat(32)};
+  if(kind==='legacy'){packet.schema=1;delete packet.registration;}
+  const raw=Buffer.from(p.encode(packet)),created_at='2026-12-23T23:58:22Z';
+  const c={...f.reviewComment,id:58,created_at,updated_at:kind==='edited'?'2026-12-23T23:58:23Z':created_at,
+    body:'/grace-reviewer publish digest='+p.hash(raw)+' packet='+raw.toString('base64url')};
+  f.creationComments.push(c);f.pr.comments++;
+}
+for(const kind of ['legacy','edited'])test('canonical historical '+kind+' same-head command fails before key',async()=>{
+  const s=scenario('merge');conflictingHistoricalCommand(s.f,kind);
+  await assert.rejects(s.invoke(),{message:'INDEPENDENT_REVIEW_DUPLICATE_DISPATCH'});
+  assert.deepEqual(s.counts(),{keyReads:0,mints:0});assert.equal(mutations(s).length,0);
+});
+for(const [name,mutate,code] of [
+  ['publisher rerun',f=>{f.publisherRun.run_attempt=2;f.publisherRun.status='in_progress';f.publisherRun.conclusion=null;},'INDEPENDENT_PUBLISHER_RUN_NOT_PROVEN'],
+  ['CI rerun',f=>{f.runs.workflow_runs[0].run_attempt=2;f.runs.workflow_runs[0].status='in_progress';f.runs.workflow_runs[0].conclusion=null;},'CI_LATEST_NOT_SUCCESSFUL'],
+  ['owner duplicate dispatch',f=>conflictingHistoricalCommand(f,'current'),'INDEPENDENT_REVIEW_DUPLICATE_DISPATCH'],
+])test('late '+name+' during sixth direct review GET prevents one-shot PUT',async()=>{
+  const s=scenario('merge'),get=s.f.get;let reads=0;
+  s.f.get=async path=>{if(path.endsWith('/reviews/650')&&++reads===6)mutate(s.f);return get(path);};
+  await assert.rejects(s.invoke(),{message:code});
+  assert.deepEqual(s.counts(),{keyReads:1,mints:1});assert.equal(mutations(s).length,0);assert.equal(revoked(s),1);
+});
+test('E2E normal protected merge supports exact proven safe reviewer resume',async()=>{
+  const s=scenario('merge');addSafeResume(s.f);
+  const result=await s.invoke();assert.equal(result.result,'BOT_PR_MERGED');
+  assert.deepEqual(s.counts(),{keyReads:1,mints:1});assert.equal(mutations(s).length,1);assert.equal(revoked(s),1);
+});
+test('canonical unrelated-original recovery nonce reuse fails before key',async()=>{
+  const s=scenario('merge'),{resume,packet}=addSafeResume(s.f),P=require('./grace-reviewer-publisher.cjs');
+  const raw=Buffer.from(P.encode({...packet,original_comment:999,original_digest:'8'.repeat(64),prior_run:720}));
+  const earlier={...resume,id:58,created_at:'2026-12-23T23:58:16Z',updated_at:'2026-12-23T23:58:16Z',
+    body:'/grace-reviewer resume digest='+P.hash(raw)+' packet='+raw.toString('base64url')};
+  s.f.creationComments.push(earlier);s.f.pr.comments++;
+  await assert.rejects(s.invoke(),{message:'INDEPENDENT_RESUME_TUPLE_INVALID'});
+  assert.deepEqual(s.counts(),{keyReads:0,mints:0});assert.equal(mutations(s).length,0);
+});
+
+function tenChangedPaths(f){
+  const before=f.manifest;
+  for(let i=0;i<8;i++){
+    const path='tests/test_budget_'+i+'.py',bytes=Buffer.from('assert '+i+' == '+i+'\\n');
+    const sha=crypto.createHash('sha1').update(Buffer.concat([Buffer.from('blob '+bytes.length+'\0'),bytes])).digest('hex');
+    f.files.push({filename:path,status:'added'});
+    f.newTree.tree.push({path,mode:'100644',type:'blob',sha,size:bytes.length});
+    f.blobs[sha]={sha,size:bytes.length,encoding:'base64',content:bytes.toString('base64')};
+    f.changes.push([path,null,sha,'100644']);
+  }
+  f.changes.sort((a,b)=>a[0]<b[0]?-1:a[0]>b[0]?1:0);
+  f.manifest=crypto.createHash('sha256').update(JSON.stringify(f.changes)).digest('hex');
+  f.pr.body=f.pr.body.replace(before,f.manifest);f.pr.changed_files=f.files.length;
+  f.creationReceipt.body=f.creationReceipt.body.replace(before,f.manifest);
+}
+test('bounded measured ten-path inert HTTP gate within existing 120s at 500ms/read',async()=>{
+  const s=scenario('merge',{timedMs:500});tenChangedPaths(s.f);
+  assert.equal((await s.invoke()).result,'BOT_PR_MERGED');
+  assert.equal(s.f.files.length,10);
+  assert.equal(s.f.calls.filter(p=>p.includes('/git/blobs/')).length,10);
+  assert.ok(s.timing().elapsed<120000);assert.equal(revoked(s),1);assert.equal(mutations(s).length,1);
+  console.log('LIVE_TIMED_TEN_PATH_PASS '+JSON.stringify(s.timing()));
+});
+test('bounded slow ten-path HTTP gate denies PUT and revokes known token in reserved window',async()=>{
+  const s=scenario('merge',{timedMs:1000});tenChangedPaths(s.f);
+  await assert.rejects(s.invoke(),{message:'LIVE_API_TIME_BUDGET_EXCEEDED'});
+  assert.deepEqual(s.counts(),{keyReads:1,mints:1});assert.equal(mutations(s).length,0);assert.equal(revoked(s),1);
+  assert.ok(s.timing().elapsed<=140000);
+  console.log('LIVE_TIMED_TEN_PATH_STOP '+JSON.stringify(s.timing()));
+});
+test('invalid blob bytes are not admitted before mint',async()=>{
+  const s=scenario('merge'),blob=Object.values(s.f.blobs)[0];blob.content=Buffer.from('different').toString('base64');
+  await assert.rejects(s.invoke());assert.deepEqual(s.counts(),{keyReads:0,mints:0});
 });
