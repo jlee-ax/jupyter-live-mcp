@@ -8,6 +8,8 @@ Codex 앱에서 노트북 작업을 요청하고, 내장 브라우저의 Jupyter
 
 ![CLI 설치·Python 환경 선택·JupyterLab 실행](docs/assets/codex-install-and-start.gif)
 
+이 영상은 2026년 10월의 과거 CLI 작업 경로이며 현재 Codex 앱/플러그인 UI 검증 결과가 아닙니다.
+
 ## 설치
 
 Python 3.11 이상, `uv`, Codex 앱과 MCP 등록용 `codex` CLI가 필요합니다.
@@ -17,65 +19,79 @@ uv tool install git+https://github.com/jlee-ax/jupyter-live-mcp@main
 codex mcp add jupyterLive -- jupyter-live-mcp serve
 ```
 
+`@main`은 변경되는 개발 소스를 설치하며 새 안정 릴리스를 뜻하지 않습니다.
+
 ## 아키텍처
 
-Jupyter 실행 전에 Python 환경을 선택할 수 있도록 컨트롤러를 `uv`가 관리하는 도구 전용 환경에서 실행합니다. Jupyter 서버·MCP 백엔드·노트북 커널은 선택한 Python으로 실행합니다. 컨트롤러는 로컬 파일시스템에 비공개 세션 상태를 생성하며 MCP 백엔드뿐 아니라 인증된 루프백 REST를 통해 Jupyter에 접근합니다. `session_info`는 인증 토큰 자체가 아닌 URL과 로컬 토큰 파일 경로를 반환합니다. 지원되는 경우 호스트의 자격 증명 인식 브라우저 워크플로가 JupyterLab을 엽니다. MCP 서버 자체가 브라우저를 여는 것은 아닙니다.
+컨트롤러는 `uv`가 관리하는 독립적인 도구 환경에서 동작하고 JupyterLab, 노트북 백엔드와 커널은 사용자가 명시적으로 선택한 Python을 사용합니다. 세션 선택 및 인증된 루프백 접근은 노트북 작업과 구분됩니다. 연결별 감독 작업은 내부 백엔드의 전송 장애를 감지하고 새 백엔드나 커널을 만들지 않은 채 기존 연결을 정리합니다. 실행 영수증은 일반 노트북 실행과 분리된 선택형 기능입니다. 관리 문서 프로필은 비공개 출처 검증과 소유권 경계를 마련하며, 공개 문서 재연결을 자동화하는 기능은 아직 제공하지 않습니다. `session_info`는 토큰 내용이 아닌 깨끗한 URL과 토큰 파일 경로를 반환합니다. 지원되는 경우 호스트가 브라우저를 열며 MCP 서버가 직접 여는 것은 아닙니다.
 
 ```mermaid
 flowchart TB
     User["User"]
-    subgraph CodexApp["Codex app"]
-        Codex["Chat / MCP client"]
-        Browser["JupyterLab in-app browser<br/>Host credential workflow"]
+    subgraph Host["Codex host"]
+        Codex["MCP client"]
+        Browser["JupyterLab browser<br/>Host credential workflow"]
     end
-
     subgraph ToolEnv["uv-managed tool environment"]
-        Relay["Optional thin stdio relay"]
-        Daemon["Preloaded local controller daemon<br/>One independent controller per connection"]
-        Controller["Jupyter Live MCP Controller<br/>Discover / Inspect / Start / Attach / Detach / Stop<br/>Standalone receipt observation"]
+        Relay["Optional authenticated relay / daemon<br/>Private endpoint / capability<br/>One controller per connection"]
+        Controller["Jupyter Live MCP controller<br/>Environment, session, notebook routing"]
+        Supervisor["Backend loss supervisor<br/>Fence, drain, retire"]
+        Receipts["Opt-in receipt state machine<br/>Known UID / UNKNOWN"]
+        CLI["Local session / daemon CLI<br/>Explicit status and stop"]
     end
-
-    CLI["Separate uv session CLI<br/>sessions / stop"]
-    Admin["Optional daemon CLI<br/>daemon-status / stop-daemon"]
-    DaemonState["Private daemon state<br/>endpoint / capability / ownership locks"]
-
-    subgraph AnalysisEnv["User-selected Python environment"]
-        Backend["Datalayer Jupyter MCP Backend"]
-        Probe["Read-only native generation probe<br/>Selected interpreter"]
-        Server["JupyterLab / Jupyter Server<br/>127.0.0.1"]
-        Kernel["Python Kernel"]
+    subgraph PrivateState["Private local state"]
+        State["Saved registry, token, config<br/>Kernel connection file / lease"]
+        Ledger["Bounded SQLite receipt ledger<br/>UUID, generation, UID, result"]
+        Owner["Optional document owner fence<br/>Capability / process lock / actual lease"]
     end
+    subgraph AnalysisEnv["Selected Python environment"]
+        Backend["Datalayer MCP backend"]
+        Server["JupyterLab / Jupyter Server<br/>Authenticated loopback"]
+        Probe["Signed native generation<br/>Receipt-only control probe"]
+        Profile["Optional managed source profile<br/>Physical source / file ID / YDoc room<br/>Fault latch; no public consumer"]
+        Kernel["Python kernel"]
+    end
+    Project["Project .ipynb files"]
 
-    State["Persistent private local state<br/>session.json (nonsecret), token,<br/>config / kernelspec / kernel connection file / controller lock<br/>Optional execution receipt ledger"]
-    Project["Selected project filesystem<br/>.ipynb files"]
+    User -->|"Select tasks / Python"| Codex
+    User -->|"Explicit session / daemon admin"| CLI
+    Codex -->|"Direct MCP / stdio"| Controller
+    Codex -->|"Optional MCP / stdio"| Relay
+    Relay -->|"Independent lifecycle"| Controller
+    Codex -->|"Clean URL / token-file path"| Browser
 
-    User <-->|"Select Python / notebook tools"| Codex
-    User <-->|"Explicit sessions / stop"| CLI
-    Codex <-->|"Default: MCP / stdio"| Controller
-    Codex <-->|"Optional: MCP / stdio"| Relay
-    Relay <-->|"Authenticated loopback TCP<br/>Per-client working directory"| Daemon
-    Daemon -->|"Fresh connection lifecycle"| Controller
-    Relay <-->|"Private descriptor / capability"| DaemonState
-    Daemon <-->|"Publish endpoint / ownership"| DaemonState
-    User <-->|"Inspect / idle-only stop"| Admin
-    Admin <-->|"Authenticated admin request"| Daemon
-    Codex -->|"session_info: URL + token_file path"| Browser
-    Browser -->|"Host credential file access"| State
-    Controller <-->|"Verified registry / lock<br/>Opt-in durable claims / receipts"| State
-    Controller <-->|"Process launch / stop<br/>Authenticated REST: readiness, kernels, notebooks<br/>Tracked snippet POST / exact UID GET"| Server
-    Controller <-->|"MCP / STDIO"| Backend
-    Controller -->|"Bounded local subprocess"| Probe
-    State -->|"Private kernel connection metadata"| Probe
-    Probe <-->|"Signed loopback ZeroMQ: kernel_info<br/>Shell / receipt-only control channel"| Kernel
-    Backend <-->|"Token-authenticated<br/>HTTP / WebSocket"| Server
-    Browser <-->|"Authenticated HTTP / WebSocket"| Server
-    State -->|"Config / token / kernelspec"| Server
-    Server -->|"Writes kernel connection file"| State
-    CLI -->|"sessions: metadata + marker<br/>stop: validate / clear token"| State
-    CLI <-->|"Authenticated HTTP:<br/>POST shutdown / GET status"| Server
-    Server <-->|"Kernel start / execution / results"| Kernel
-    Server <-->|"Read / write notebooks"| Project
+    Controller <-->|"MCP / stdio"| Backend
+    Controller <-->|"Start / stop / verified REST"| Server
+    Browser <-->|"Independent HTTP / WS"| Server
+    Backend <-->|"Authenticated HTTP / WS"| Server
+    Backend -->|"Transport loss"| Supervisor
+    Supervisor -->|"Fence / retire, no replacement"| Controller
+    Supervisor -->|"Known UID observation only"| Receipts
+    Controller <-->|"Explicit tracked submit / read"| Receipts
+    Receipts <-->|"Durable evidence"| Ledger
+    Receipts <-->|"Explicit POST / known UID GET"| Server
+    Controller -->|"Native verification / receipt control"| Probe
+    State -->|"Kernel connection metadata"| Probe
+    Probe <-->|"Signed ZeroMQ, no new WS"| Kernel
+
+    Controller <-->|"Selection / lease"| State
+    Server <-->|"Config / token / connection"| State
+    Controller -->|"Managed profile setup / fencing"| Owner
+    Owner -->|"Private owner verification"| Profile
+    Server -->|"Source read / room events"| Profile
+    Profile -->|"Held source descriptor"| Project
+    Server <-->|"Ordinary notebook I/O"| Project
+    Server <-->|"Kernel execution / results"| Kernel
+    CLI -->|"Saved metadata / stop marker"| State
+    CLI -->|"Explicit shutdown"| Server
+    CLI -->|"Authenticated daemon admin"| Relay
 ```
+
+### 선택형 관리 문서의 출처·소유권 경계
+
+호환되는 관리형 POSIX 런타임은 [document_profile.py](src/jupyter_live_mcp/document_profile.py)에 명시된 고정 버전을 확인한 뒤 비공개 문서 프로필을 활성화할 수 있습니다. 구성된 ContentsManager는 실제로 열린 노트북 파일 디스크립터와 기존 file-ID mapping 및 YDoc room 사이의 관계를 기록합니다. 비공개 경계는 컨트롤러의 인증값과 프로세스 잠금, 실제 배타적 세션 잠금을 함께 검증합니다. 출처 관계가 불확실하거나 mapping을 확인할 수 없으면 해당 증거를 무효화합니다. mapping 장애를 관측한 관리 서버에서는 그 수명 동안 선택형 출처 검증을 중단하되 일반 콘텐츠 접근은 기존 동작을 유지합니다. 최초 SQLite mapping BUSY 장애는 기존 대기 시간(고정 환경의 실험에서 약 5초)이 발생할 수 있지만 장애 이후 일반 접근에서 mapping 조회를 반복하지 않습니다. 성능 우위를 입증한 것은 아닙니다. 호환되지 않는 환경에서는 문서 출처를 검증했다고 표시하지 않고 기존 런타임을 사용합니다. 저장된 `document_profile` 값은 과거 기동 설정이지 현재 소유권을 입증하는 정보가 아닙니다.
+
+여기까지는 문서 식별을 검증하기 위한 기반입니다. 공개 MCP 노트북 읽기나 문서 재연결을 자동 복구하는 기능은 아직 제공하지 않습니다. 일반 MCP 백엔드는 기존 방식으로 실행됩니다. 비공개 관측 경로는 정확한 소유권과 검증된 기존 room이 없으면 사용할 수 없으며, 공개 MCP 도구로 노출하지 않습니다.
 
 ## 선택형 상시 컨트롤러
 
@@ -87,7 +103,7 @@ jupyter-live-mcp daemon-status
 jupyter-live-mcp stop-daemon
 ```
 
-릴레이와 데몬은 비공개 인증값 자체를 전송하지 않고 루프백에서 상호 인증한 뒤 프로젝트 및 MCP 데이터를 교환합니다. 동일한 도구 인터프리터·소스 버전·상속된 도구 환경(셸 내부 상태 변수 제외)에서만 데몬을 재사용합니다. 각 연결은 릴레이의 작업 디렉터리를 사용하며 데몬 프로세스 전체의 작업 디렉터리는 변경하지 않습니다. 도구 환경이나 코드 버전이 달라지면 직접 `serve`를 실행하거나 연결이 없는 데몬을 명시적으로 종료한 뒤 재연결해야 합니다. `stop-daemon`은 연결된 클라이언트가 있으면 종료를 거부하며, 데몬 자체는 15분간 연결이 없으면 자동 종료됩니다. 어느 경우에도 Jupyter 서버나 커널은 종료되지 않습니다. 재연결 시에는 기존과 같이 검증된 세션을 명시적으로 선택해야 합니다. 이 모드는 컨트롤러만 미리 로드하며, MCP 백엔드의 연결별 수명은 그대로이고 실행 중인 요청을 영속적으로 보존하지 않습니다. Windows에서는 기존 직접 `serve`를 사용합니다.
+릴레이와 데몬은 비공개 인증값 자체를 전송하지 않고 루프백에서 상호 인증한 뒤 프로젝트 및 MCP 데이터를 교환합니다. 동일한 도구 인터프리터·소스 버전·상속된 도구 환경(셸 내부 상태 변수 제외)에서만 데몬을 재사용합니다. 각 연결은 릴레이의 작업 디렉터리를 사용하며 데몬 프로세스 전체의 작업 디렉터리는 변경하지 않습니다. 도구 환경이나 코드 버전이 달라지면 직접 `serve`를 실행하거나 연결이 없는 데몬을 명시적으로 종료한 뒤 재연결해야 합니다. `stop-daemon`은 연결된 클라이언트가 있으면 종료를 거부하며, 데몬 자체는 15분간 연결이 없으면 자동 종료됩니다. 어느 경우에도 Jupyter 서버나 커널은 종료되지 않습니다. 재연결 시에는 기존과 같이 검증된 세션을 명시적으로 선택해야 합니다. 이 모드는 컨트롤러만 미리 로드하며, MCP 백엔드는 각 연결의 수명에 따릅니다. 미리 로드하는 기능 자체는 실행 중인 일반 요청을 영속적으로 보존하지 않습니다. 선택형 실행 영수증은 별도의 기능입니다. Windows에서는 기존 직접 `serve`를 사용합니다.
 
 ## Python 환경
 
@@ -125,14 +141,16 @@ jupyter-live-mcp stop --state-dir /path/to/session
 제한된 비공개 실행 기록을 명시적으로 남기려면 일반 `execute_code` 대신 `submit_tracked_code`를 사용합니다. 이 선택형 코드 실행 경로는 검증된 유휴 커널과 실제 검증한 로컬 `jupyter-server-nbmodel==0.2.10` 큐를 사용합니다. 해당 의존성을 자동으로 설치하거나 업그레이드하지 않으며, 기존 노트북 셀 실행 및 공동 편집 문서 갱신 흐름은 변경되지 않습니다. 실행 영수증 보관은 현재 POSIX 비공개 파일 권한을 요구하며 Linux에서 검증합니다. Windows에서는 기존 노트북 실행 경로를 제공합니다.
 
 1. 고유하고 고정된 UUID를 생성해 `submit_tracked_code(operation_id, code)`를 호출합니다. `session_info`에서 반환된 `state_dir`와 UUID를 보관합니다. 요청을 보내기 전에 실행 의도를 기록합니다. `SUBMITTED`는 큐 UID가 로컬에 지속적으로 기록되었다는 뜻이지 실행 완료를 의미하지 않습니다.
-2. MCP 연결이 끊겨도 `read_execution_receipt(state_dir, operation_id)`를 통해 서버 연결, 인증 토큰 또는 재실행 없이 마지막 로컬 기록을 읽을 수 있습니다. `list_execution_receipts(state_dir)`는 요약을 확인하는 도구입니다. 노트북 백엔드에 재접속하지 않고 저장된 큐 UID를 확인하려면 `reconcile_saved_execution(state_dir, project, python_path, operation_id)`를 명시적으로 호출합니다. 임시 배타적 세션 잠금 아래 저장된 환경 선택과 네이티브 커널 세대를 검증하며, 커널을 직접 연결 상태로 변경하지 않습니다. 실행 중 관측은 Jupyter Server 2.21.3, ipykernel 7.4.0, Jupyter Client 8.10.0 및 고정된 큐로 구성된 관리형 프로필에서 시작된 런타임에만 제공하며, 네이티브 kernel-info 메시지가 실행 상태 추적을 변경하지 않도록 명시적으로 설정합니다. 기존 및 호환되지 않는 저장 런타임은 유휴 상태에서 독립 관측을 사용할 수 있으며 실행 중 제어 채널 검증은 수행하지 않습니다. 검증된 유휴 세션에 이미 연결되어 있다면 기존 `reconcile_execution(operation_id)`도 사용할 수 있습니다. 같은 UUID와 같은 소스를 다시 전달해도 저장된 상태만 반환하며, 같은 UUID에 다른 소스를 제출하면 거부합니다.
+2. MCP 연결이 끊겨도 `read_execution_receipt(state_dir, operation_id)`를 통해 서버 연결, 인증 토큰 또는 재실행 없이 마지막 로컬 기록을 읽을 수 있습니다. `list_execution_receipts(state_dir)`는 요약을 확인하는 도구입니다. 노트북 백엔드에 재접속하지 않고 저장된 큐 UID를 확인하려면 `reconcile_saved_execution(state_dir, project, python_path, operation_id)`를 명시적으로 호출합니다. 임시 배타적 세션 잠금 아래 저장된 환경 선택과 네이티브 커널 세대를 검증하며, 커널을 직접 연결 상태로 변경하지 않습니다. 실행 중 관측은 Jupyter Server 2.21.3, ipykernel 7.4.0, Jupyter Client 8.10.0 및 고정된 큐로 구성된 관리형 프로필에서 시작된 런타임에만 제공하며, 네이티브 kernel-info 메시지가 실행 상태 추적을 변경하지 않도록 명시적으로 설정합니다. 기존 및 호환되지 않는 저장 런타임은 유휴 상태에서 독립 관측을 사용할 수 있으며 실행 중 제어 채널 검증은 수행하지 않습니다. 검증된 유휴 세션에 이미 연결되어 있다면 기존 `reconcile_execution(operation_id)`도 사용할 수 있습니다. 연결이 정상인 상태에서 같은 UUID와 같은 소스를 다시 제출하면 저장된 상태만 반환하며, 같은 UUID에 다른 소스를 제출하면 거부합니다. 백엔드 장애로 새 제출이 차단된 상태에서는 기존 영수증 조회를 사용합니다. 독립 관측은 기존 소유권이 해제되어 아직 세션을 선택하지 않은 컨트롤러에서 수행합니다.
 3. `OBSERVED`는 요청 해시, 정확한 UID, 커널 세대, 환경 메타데이터에 연결된 종료 증거이며, 커널 오류나 상위 큐 오류일 수도 있습니다. `UNKNOWN`은 응답 유실 또는 결과가 소비되었으나 저장하지 못한 경우처럼 실행 효과나 결과를 확인할 수 없음을 의미합니다. 부작용이 없었다고 간주하거나 자동으로 재실행하지 않습니다. 실행 중인 커널을 중단하거나 입력 응답을 보내지 않으며, 종료된 커널의 메모리를 복원하거나 외부 커널 재시작을 차단하지 않습니다. 로컬 기록 조회는 실시간 상태 확인이 아닙니다. 독립 관측 기능은 대기 중인 실행에 대해 `SUBMITTED`, 고정된 큐가 해당 UID의 입력 대기를 보고하면 `NEEDS_INPUT`을 반환할 수 있습니다. 입력 프롬프트를 보관하거나 반환하지 않으며 입력 응답을 보내지도 않습니다. 실제 진행 상태나 결과 관측 전후에 세대를 검증하고, 세대가 변경되면 실행 효과를 확정하지 않습니다. 큐의 종료 결과를 소비할 수 있으므로 읽기 전용 도구가 아닙니다. 확정된 영수증은 추가 조회 없이 로컬에서 반환하며, 기존 실행 중 노트북 재연결은 계속 거부합니다.
 
 외부 컨트롤러와 선택 세션의 배타적 잠금이 유지되는 동안 내부 노트북 백엔드의 표준 입출력 연결이 종료되면, 컨트롤러는 새 백엔드 호출을 차단하고 기존 백엔드를 종료한 뒤 이미 기록된 제출 실행 UID를 동일한 검증된 영수증 관측 경로로 자동 확인합니다. 새 백엔드 생성, 노트북 재연결, 입력 응답, 커널 재시작 또는 실행 재전송은 하지 않습니다. 제출 상태로 확인된 UID만 간격을 늘리며 확인하고, 종료 영수증을 영속화한 뒤 확인을 멈춥니다. 이미 종료된 관측 호출의 중단된 소비 조회 기록은 동일한 세션 잠금 아래 정확한 claim nonce를 검증해 UNKNOWN으로 확정하며 추가 GET은 수행하지 않습니다. 입력 대기, 불확실한 관측, 미검증 커널 세대 또는 저장소는 자동으로 재시도하지 않습니다. 별도의 복구 도구 없이 기존 영수증 조회로 보관된 결과를 읽을 수 있습니다. 연결이 손실된 상태에서는 `session_info`의 구조화된 응답에 연결 및 영수증 복구 상태를 표시하며 새 실행을 거부합니다. 이 범위는 컨트롤러가 살아 있는 상태의 내부 백엔드 연결 장애에 한정하며, 외부 컨트롤러나 호스트 자체의 장애, 일반 노트북 작업의 재실행, 자동 문서 재연결까지 보장하지 않습니다. 원래 소유자가 사라진 경우 기존의 명시적 검증 연결 또는 독립 영수증 관측이 필요합니다.
 
-명시적 세션 종료 이후에도 관리되는 로컬 세션 디렉터리에 기록이 남습니다. 제출한 소스와 인증 토큰은 저장하지 않지만 실행 출력 자체에 민감정보가 들어 있을 수 있습니다. 선택형 ledger는 세션당 최대 256건, 기록당 최대 256 KiB의 JSON 출력을 보관합니다. 보관 한도를 넘는 출력은 크기와 해시를 기록하고 명시적으로 생략하며, 전송 한도를 넘는 응답은 종료 증거로 확정하지 않습니다. 상위 큐의 원본 오류 진단 문자열은 보관하지 않습니다. 데이터베이스 쓰기 도중 프로세스가 종료되어 SQLite의 롤백 저널(hot journal)이 남아 있으면 읽기 전용 조회가 실패할 수 있습니다. `recover_receipt_storage(state_dir)`는 세션 종료 이후에도 배타적 세션 잠금을 확보한 상태에서 기존 데이터베이스를 로컬 복구합니다. 서버, 인증 토큰 또는 코드 실행을 사용하지 않으며 다른 컨트롤러가 세션을 소유 중이면 거부합니다. 기록의 묵시적 삭제나 자동 재실행은 없습니다. 환경 버전 지문과 관측된 출력은 완전한 재현성 또는 정확히 한 번 실행을 보장하지 않습니다. 이 기록은 프로세스 단절 복구를 위한 것이며 전원 장애 또는 동일 사용자 권한의 악성 프로세스에 대한 보장을 제공하지 않습니다.
+명시적 세션 종료 이후에도 관리되는 로컬 세션 디렉터리에 기록이 남습니다. 제출한 소스와 인증 토큰은 저장하지 않지만 실행 출력 자체에 민감정보가 들어 있을 수 있습니다. 선택형 ledger는 비어 있지 않은 최대 256 KiB의 UTF-8 코드만 제출할 수 있으며 세션당 최대 256건, 기록당 최대 256 KiB의 JSON 출력을 보관합니다. 보관 한도를 넘는 출력은 크기와 해시를 기록하고 명시적으로 생략하며, 전송 한도를 넘는 응답은 종료 증거로 확정하지 않습니다. 상위 큐의 원본 오류 진단 문자열은 보관하지 않습니다. 비공개 저장소를 확인할 때 개별 관리 데이터베이스 또는 저널 파일이 96 MiB를 넘으면 거부하며, 이는 전체 디스크 사용량의 상한을 보장하는 것이 아닙니다. 데이터베이스 쓰기 도중 프로세스가 종료되어 SQLite의 롤백 저널(hot journal)이 남아 있으면 읽기 전용 조회가 실패할 수 있습니다. `recover_receipt_storage(state_dir)`는 세션 종료 이후에도 배타적 세션 잠금을 확보한 상태에서 기존 데이터베이스를 로컬 복구합니다. 서버, 인증 토큰 또는 코드 실행을 사용하지 않으며 다른 컨트롤러가 세션을 소유 중이면 거부합니다. 기록의 묵시적 삭제나 자동 재실행은 없습니다. 환경 버전 지문과 관측된 출력은 완전한 재현성 또는 정확히 한 번 실행을 보장하지 않습니다. 이 기록은 프로세스 단절 복구를 위한 것이며 전원 장애 또는 동일 사용자 권한의 악성 프로세스에 대한 보장을 제공하지 않습니다.
 
-## 환경·세션 관리 도구
+## 환경·세션·영수증 관리 도구
+
+도구 목록은 연결 상태에 따라 달라집니다. 환경 선택 전, 연결 해제 후 또는 백엔드 장애 시 관리·영수증 도구는 남고, 노트북 도구는 백엔드가 연결되어 있을 때만 제공됩니다. 사용할 수 없는 노트북 작업 호출은 거부합니다. 세션 선택이나 연결 장애 후에는 도구 목록을 다시 확인하세요. 이 버전은 자동 백엔드 정리 시 도구 목록 변경 알림을 아직 전송하지 않습니다. 새 연결에서는 기존 세션을 명시적으로 검증해 연결해야 하며, 연결 실패를 새 세션 생성으로 바꾸지 않습니다.
 
 | 도구 | 입력 | 기능 |
 | --- | --- | --- |
@@ -145,22 +163,31 @@ jupyter-live-mcp stop --state-dir /path/to/session
 | `list_preserved_sessions` | 없음 | 저장 세션 메타데이터 조회(실행 여부 미확인) |
 | `attach_session` | `state_dir`, `project`, `python_path` | 검증된 기존 커널 세대에 재연결 |
 | `detach_session` | 없음 | Jupyter를 유지하며 컨트롤러 연결 해제 |
-| `stop_session` | 없음 | 현재 세션 종료 |
+| `stop_session` | 없음 | 현재 세션 명시적 종료 |
+| `recover_receipt_storage` | `state_dir` | 쓰기 중단 후 분리된 저장소에서 배타적으로 수행하는 로컬 복구 |
+| `submit_tracked_code` | `operation_id`, `code` | 검증된 유휴 커널에서 선택형 영수증과 함께 코드 한 번 제출 |
+| `read_execution_receipt` | `state_dir`, `operation_id` | 마지막 영속 기록을 순수 로컬 조회 |
+| `list_execution_receipts` | `state_dir` | 순수 로컬 요약 목록 조회 |
+| `reconcile_execution` | `operation_id` | 선택된 검증 유휴 세션에서 알려진 큐 실행 관측 |
+| `reconcile_saved_execution` | `state_dir`, `project`, `python_path`, `operation_id` | 임시 배타적 소유권으로 노트북 백엔드 접속 없이 저장 UID 관측 |
+
+이 16개 관리·영수증 도구는 항상 목록에 나타나지만 각 작업에는 해당 상태와 사용자 승인이 필요합니다. 백엔드 연결 시 허용된 노트북 도구는 최대 17개입니다: `list_files`, `list_kernels`, `list_notebooks`, `use_notebook`, `unuse_notebook`, `read_notebook`, `insert_cell`, `overwrite_cell_source`, `edit_cell_source`, `execute_cell`, `insert_execute_code_cell`, `read_cell`, `delete_cell`, `clear_cell_output`, `move_cell`, `execute_code`, `restart_notebook`. 읽기 전용 5개는 `list_files`, `list_kernels`, `list_notebooks`, `read_notebook`, `read_cell`이며, 변경·실행에는 별도의 커널 세대 확인이 적용됩니다. 재시작은 사용자 요청 시에만 수행합니다.
 
 ## 개발 및 검증
 
 로컬 소스 설치는 저장소 루트에서 `uv tool install .`을 실행합니다.
 
 ```sh
-uv sync --group dev
-uv run ruff check .
-uv run ruff format --check .
-uv run basedpyright
-uv run pytest -m 'not integration'
-uv build --wheel
+uv sync --locked --group dev
+uv run --locked --no-sync ruff check .
+uv run --locked --no-sync ruff format --check .
+uv run --locked --no-sync basedpyright
+uv run --locked --no-sync pytest -m 'not integration'
+uv run --locked --no-sync pytest ci/test_integration_inventory.py
+uv build --wheel --no-sources
 ```
 
-통합 테스트 준비·실행 방법과 검증 범위는 [검증 기록](VERIFICATION.ko.md)을 참고하세요. [GitHub Actions 워크플로](.github/workflows/ci.yml)는 호스팅 러너에서 품질 및 통합 검사를 실행합니다.
+통합 테스트 준비·실행 방법과 검증 범위는 [검증 기록](VERIFICATION.ko.md)을 참고하세요. [CI 워크플로](.github/workflows/ci.yml)는 호스팅 러너에서 품질 및 보호된 누적 통합 검사를 실행하고, [검증기 워크플로](.github/workflows/grace-approval-validator-tests.yml)는 별도의 필수 gate 테스트를 실행합니다. 성공 표시만으로 판단하지 않고 실제 테스트 식별자와 증거 파일을 확인하는 방법은 [통합 CI 설명](ci/README.md)을 참고하세요.
 
 ## 라이선스
 

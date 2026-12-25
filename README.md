@@ -6,7 +6,9 @@ An MCP server that runs JupyterLab and notebook kernels in a user-selected Pytho
 
 Use the Codex app for notebook operations and its in-app browser to view JupyterLab.
 
-![CLI installation, Python environment selection, and JupyterLab startup](docs/assets/codex-install-and-start.gif)
+![Historical October 2026 CLI installation, Python environment selection, and JupyterLab startup](docs/assets/codex-install-and-start.gif)
+
+The recording shows the historical October CLI workflow, not verification of the current Codex app/plugin UI.
 
 ## Installation
 
@@ -17,65 +19,79 @@ uv tool install git+https://github.com/jlee-ax/jupyter-live-mcp@main
 codex mcp add jupyterLive -- jupyter-live-mcp serve
 ```
 
+`@main` installs the moving development source, not a new stable release.
+
 ## Architecture
 
-The controller runs in a dedicated tool environment managed by `uv` so that the Python environment can be selected before Jupyter starts. The Jupyter server, MCP backend, and notebook kernel run with the selected Python interpreter. The controller creates private session state on the local filesystem and accesses Jupyter through authenticated loopback REST as well as the MCP backend. `session_info` returns a clean URL and the local token-file path, not the token contents; the host credential-aware browser workflow opens JupyterLab when available. The MCP server itself does not open a browser.
+The controller runs in a dedicated tool environment managed by `uv`; JupyterLab, the notebook backend and kernel use the explicitly selected Python interpreter. Session selection and authenticated loopback access are separate from notebook operations. The connection-scoped supervisor handles nested backend transport loss without creating a new backend or kernel. Tracked snippet receipts are opt-in and stored separately from ordinary notebook execution. The optional managed document profile establishes a private source and owner boundary, not automatic public document reattachment. `session_info` exposes a clean nonsecret URL and token-file path, not the credential; the host opens the browser when supported, not the MCP server.
 
 ```mermaid
 flowchart TB
     User["User"]
-    subgraph CodexApp["Codex app"]
-        Codex["Chat / MCP client"]
-        Browser["JupyterLab in-app browser<br/>Host credential workflow"]
+    subgraph Host["Codex host"]
+        Codex["MCP client"]
+        Browser["JupyterLab browser<br/>Host credential workflow"]
     end
-
     subgraph ToolEnv["uv-managed tool environment"]
-        Relay["Optional thin stdio relay"]
-        Daemon["Preloaded local controller daemon<br/>One independent controller per connection"]
-        Controller["Jupyter Live MCP Controller<br/>Discover / Inspect / Start / Attach / Detach / Stop<br/>Standalone receipt observation"]
+        Relay["Optional authenticated relay / daemon<br/>Private endpoint / capability<br/>One controller per connection"]
+        Controller["Jupyter Live MCP controller<br/>Environment, session, notebook routing"]
+        Supervisor["Backend loss supervisor<br/>Fence, drain, retire"]
+        Receipts["Opt-in receipt state machine<br/>Known UID / UNKNOWN"]
+        CLI["Local session / daemon CLI<br/>Explicit status and stop"]
     end
-
-    CLI["Separate uv session CLI<br/>sessions / stop"]
-    Admin["Optional daemon CLI<br/>daemon-status / stop-daemon"]
-    DaemonState["Private daemon state<br/>endpoint / capability / ownership locks"]
-
-    subgraph AnalysisEnv["User-selected Python environment"]
-        Backend["Datalayer Jupyter MCP Backend"]
-        Probe["Read-only native generation probe<br/>Selected interpreter"]
-        Server["JupyterLab / Jupyter Server<br/>127.0.0.1"]
-        Kernel["Python Kernel"]
+    subgraph PrivateState["Private local state"]
+        State["Saved registry, token, config<br/>Kernel connection file / lease"]
+        Ledger["Bounded SQLite receipt ledger<br/>UUID, generation, UID, result"]
+        Owner["Optional document owner fence<br/>Capability / process lock / actual lease"]
     end
+    subgraph AnalysisEnv["Selected Python environment"]
+        Backend["Datalayer MCP backend"]
+        Server["JupyterLab / Jupyter Server<br/>Authenticated loopback"]
+        Probe["Signed native generation<br/>Receipt-only control probe"]
+        Profile["Optional managed source profile<br/>Physical source / file ID / YDoc room<br/>Fault latch; no public consumer"]
+        Kernel["Python kernel"]
+    end
+    Project["Project .ipynb files"]
 
-    State["Persistent private local state<br/>session.json (nonsecret), token,<br/>config / kernelspec / kernel connection file / controller lock<br/>Optional execution receipt ledger"]
-    Project["Selected project filesystem<br/>.ipynb files"]
+    User -->|"Select tasks / Python"| Codex
+    User -->|"Explicit session / daemon admin"| CLI
+    Codex -->|"Direct MCP / stdio"| Controller
+    Codex -->|"Optional MCP / stdio"| Relay
+    Relay -->|"Independent lifecycle"| Controller
+    Codex -->|"Clean URL / token-file path"| Browser
 
-    User <-->|"Select Python / notebook tools"| Codex
-    User <-->|"Explicit sessions / stop"| CLI
-    Codex <-->|"Default: MCP / stdio"| Controller
-    Codex <-->|"Optional: MCP / stdio"| Relay
-    Relay <-->|"Authenticated loopback TCP<br/>Per-client working directory"| Daemon
-    Daemon -->|"Fresh connection lifecycle"| Controller
-    Relay <-->|"Private descriptor / capability"| DaemonState
-    Daemon <-->|"Publish endpoint / ownership"| DaemonState
-    User <-->|"Inspect / idle-only stop"| Admin
-    Admin <-->|"Authenticated admin request"| Daemon
-    Codex -->|"session_info: URL + token_file path"| Browser
-    Browser -->|"Host credential file access"| State
-    Controller <-->|"Verified registry / lock<br/>Opt-in durable claims / receipts"| State
-    Controller <-->|"Process launch / stop<br/>Authenticated REST: readiness, kernels, notebooks<br/>Tracked snippet POST / exact UID GET"| Server
-    Controller <-->|"MCP / STDIO"| Backend
-    Controller -->|"Bounded local subprocess"| Probe
-    State -->|"Private kernel connection metadata"| Probe
-    Probe <-->|"Signed loopback ZeroMQ: kernel_info<br/>Shell / receipt-only control channel"| Kernel
-    Backend <-->|"Token-authenticated<br/>HTTP / WebSocket"| Server
-    Browser <-->|"Authenticated HTTP / WebSocket"| Server
-    State -->|"Config / token / kernelspec"| Server
-    Server -->|"Writes kernel connection file"| State
-    CLI -->|"sessions: metadata + marker<br/>stop: validate / clear token"| State
-    CLI <-->|"Authenticated HTTP:<br/>POST shutdown / GET status"| Server
-    Server <-->|"Kernel start / execution / results"| Kernel
-    Server <-->|"Read / write notebooks"| Project
+    Controller <-->|"MCP / stdio"| Backend
+    Controller <-->|"Start / stop / verified REST"| Server
+    Browser <-->|"Independent HTTP / WS"| Server
+    Backend <-->|"Authenticated HTTP / WS"| Server
+    Backend -->|"Transport loss"| Supervisor
+    Supervisor -->|"Fence / retire, no replacement"| Controller
+    Supervisor -->|"Known UID observation only"| Receipts
+    Controller <-->|"Explicit tracked submit / read"| Receipts
+    Receipts <-->|"Durable evidence"| Ledger
+    Receipts <-->|"Explicit POST / known UID GET"| Server
+    Controller -->|"Native verification / receipt control"| Probe
+    State -->|"Kernel connection metadata"| Probe
+    Probe <-->|"Signed ZeroMQ, no new WS"| Kernel
+
+    Controller <-->|"Selection / lease"| State
+    Server <-->|"Config / token / connection"| State
+    Controller -->|"Managed profile setup / fencing"| Owner
+    Owner -->|"Private owner verification"| Profile
+    Server -->|"Source read / room events"| Profile
+    Profile -->|"Held source descriptor"| Project
+    Server <-->|"Ordinary notebook I/O"| Project
+    Server <-->|"Kernel execution / results"| Kernel
+    CLI -->|"Saved metadata / stop marker"| State
+    CLI -->|"Explicit shutdown"| Server
+    CLI -->|"Authenticated daemon admin"| Relay
 ```
+
+### Optional managed document source boundary
+
+On a compatible managed POSIX runtime, startup can activate a verified private document profile using the pinned versions listed in [document_profile.py](src/jupyter_live_mcp/document_profile.py). The configured contents manager records the actual opened notebook source descriptor and its relationship to the existing file-ID mapping and YDoc room. The private boundary checks the controller's capability, process lock and actual exclusive session lease; uncertain provenance or unavailable mapping invalidates the proof. An observed mapping fault disables optional proof for that managed server epoch, while ordinary contents access retains the stock behavior. The first SQLite mapping BUSY failure can incur the existing wait (about five seconds in the pinned experiment); subsequent ordinary access does not repeatedly query that failed mapping. This is not a speed improvement claim. Unsupported profiles fall back to the ordinary runtime without asserting document provenance; a saved `document_profile` value is historical configuration, not proof of a current owner.
+
+This is infrastructure for verified document identity, not an automatic public notebook-reading or rebinding feature. The ordinary MCP backend still runs unchanged. The private observer is unavailable without the exact owner and already-verified existing room; there is no public tool for it.
 
 ## Optional persistent controller
 
@@ -87,7 +103,7 @@ jupyter-live-mcp daemon-status
 jupyter-live-mcp stop-daemon
 ```
 
-The relay and daemon mutually authenticate over loopback before exchanging project or MCP data, without sending the private capability itself. Reuse requires the same tool interpreter, source version and inherited tool environment (shell bookkeeping is excluded). The relay passes its own working directory to each independent connection; the daemon does not change process-wide working directory. A changed tool environment or code version requires direct `serve` or an explicit idle daemon stop before reconnecting. `stop-daemon` refuses while clients are connected; the daemon exits automatically after 15 minutes idle. Neither path stops Jupyter or its kernels. Explicit verified session attachment remains required after reconnect. The daemon preloads the controller only: the backend remains connection-scoped, and in-flight execution is not durably retained by this mode. Windows continues to use direct `serve`.
+The relay and daemon mutually authenticate over loopback before exchanging project or MCP data, without sending the private capability itself. Reuse requires the same tool interpreter, source version and inherited tool environment (shell bookkeeping is excluded). The relay passes its own working directory to each independent connection; the daemon does not change process-wide working directory. A changed tool environment or code version requires direct `serve` or an explicit idle daemon stop before reconnecting. `stop-daemon` refuses while clients are connected; the daemon exits automatically after 15 minutes idle. Neither path stops Jupyter or its kernels. Explicit verified session attachment remains required after reconnect. The daemon preloads the controller only: the backend remains connection-scoped, and preloading alone does not durably retain ordinary in-flight execution; opt-in tracked receipts are a separate mechanism. Windows continues to use direct `serve`.
 
 ## Python environments
 
@@ -125,14 +141,16 @@ Use the `state_dir` value returned by `sessions` for `--state-dir`.
 Use `submit_tracked_code` instead of ordinary `execute_code` when you explicitly want a bounded private execution receipt. This opt-in snippet path uses the selected, verified idle kernel and the tested local `jupyter-server-nbmodel==0.2.10` queue; it does not install or upgrade that dependency automatically. Tracked receipt storage currently requires POSIX-private state; it is tested on Linux. Windows retains ordinary notebook execution. Ordinary notebook cell execution and its shared document updates are unchanged.
 
 1. Generate a stable UUID and call `submit_tracked_code(operation_id, code)`. Keep the returned `state_dir` from `session_info` and the UUID. Submission is recorded before the request is sent; `SUBMITTED` means its queue UID was durably recorded, not that execution completed.
-2. If the MCP connection closes, `read_execution_receipt(state_dir, operation_id)` gives the last durable local evidence without the server, credential, or another execution. `list_execution_receipts(state_dir)` lists summaries. To observe the known queue UID without attaching the notebook backend, explicitly call `reconcile_saved_execution(state_dir, project, python_path, operation_id)`. It verifies the saved selection and native kernel generation under a temporary exclusive session lease, without adopting it. Busy observation is available only for a runtime launched with the controlled local profile (Jupyter Server 2.21.3, ipykernel 7.4.0, Jupyter Client 8.10.0, and the pinned queue), which explicitly excludes native kernel-info messages from execution-state tracking. Older or incompatible saved runtimes can still use standalone observation once idle; they do not use busy control probing. With an attached, verified idle session, the existing `reconcile_execution(operation_id)` remains available. Repeating an identical tracked submission returns the stored state, not another code execution. A different source with the same UUID is refused.
+2. If the MCP connection closes, `read_execution_receipt(state_dir, operation_id)` gives the last durable local evidence without the server, credential, or another execution. `list_execution_receipts(state_dir)` lists summaries. To observe the known queue UID without attaching the notebook backend, explicitly call `reconcile_saved_execution(state_dir, project, python_path, operation_id)`. It verifies the saved selection and native kernel generation under a temporary exclusive session lease, without adopting it. Busy observation is available only for a runtime launched with the controlled local profile (Jupyter Server 2.21.3, ipykernel 7.4.0, Jupyter Client 8.10.0, and the pinned queue), which explicitly excludes native kernel-info messages from execution-state tracking. Older or incompatible saved runtimes can still use standalone observation once idle; they do not use busy control probing. With an attached, verified idle session, the existing `reconcile_execution(operation_id)` remains available. While the submission route is available, repeating an identical tracked submission returns the stored state, not another code execution. A different source with the same UUID is refused. In the degraded state new submission is fenced; read the stored receipt instead. Standalone saved observation requires an unselected controller after the previous owner releases its lease.
 3. `OBSERVED` binds terminal evidence to the request digest, exact UID, kernel generation and environment metadata; it may be a kernel error or upstream error. `UNKNOWN` means an effect or result cannot be confirmed (for example, an acknowledgement was lost, or the queue consumed the result before the receipt could be saved). Never assume no side effects or automatically rerun it. The feature does not interrupt a busy kernel, answer input, restore dead-kernel memory, or fence an external restart. A local read receipt is not a live status check. Standalone observation can return `SUBMITTED` for pending work or `NEEDS_INPUT` when the pinned queue reports input pending for that UID; it does not retain or return the input prompt or send a reply. It verifies generation before and after a live progress/result observation and cannot confirm an effect if identity changes. The queue may consume a terminal result, so this operation is not a read-only tool. An already finalized receipt is returned locally without polling; ordinary busy notebook attachment remains refused.
 
 If the nested notebook backend’s stdio transport closes while the outer controller and its selected-session lease stay alive, the controller fences new backend admissions, retires that backend, and automatically observes already-recorded submitted tracked UIDs through the same verified receipt-only route. This does not create a new backend, reattach a notebook, send input, restart the kernel, or replay execution. Only known submitted UIDs are observed, with bounded backoff while they remain submitted; a terminal receipt is persisted before polling stops. A drained, interrupted consuming-observation claim is settled as explicit UNKNOWN under the same lease using its exact claim nonce, without another GET. Input-required, uncertain observation, or unverified generation/storage is not automatically retried. An ordinary read of the stored receipt can return the result without a repair tool. In this degraded state `session_info` adds transport and receipt-recovery status in structured content, and new execution is refused. This covers nested backend loss with a surviving owner, not outer-controller or host loss, default ordinary notebook-operation replay, or automatic document rebinding. An explicit verified attachment/standalone receipt path remains necessary if the original owner is gone.
 
-Receipts remain in the managed local session directory after explicit shutdown. They do not store submitted source or authentication tokens, but retained outputs may themselves contain sensitive data. The opt-in ledger holds at most 256 operations per saved session, with up to 256 KiB of JSON outputs per receipt; larger retained outputs are explicitly omitted with their size and digest, and over-limit transport responses cannot establish a terminal receipt. Raw upstream diagnostic text is not retained. If a process dies during a database write, pure read-only access may fail while SQLite has a hot rollback journal. `recover_receipt_storage(state_dir)` explicitly recovers the existing database locally under an exclusive session lock, even after shutdown, without a server, credential or code execution. It refuses an active owner. There is no silent eviction or automatic replay. Environment version fingerprints and observed outputs are not complete reproducibility or exactly-once guarantees. The ledger is a process-recovery mechanism, not a power-loss or malicious same-owner-process guarantee.
+Receipts remain in the managed local session directory after explicit shutdown. They do not store submitted source or authentication tokens, but retained outputs may themselves contain sensitive data. The opt-in ledger admits nonempty UTF-8 snippets up to 256 KiB and at most 256 operations per saved session, with up to 256 KiB of JSON outputs per receipt; larger retained outputs are explicitly omitted with their size and digest, and over-limit transport responses cannot establish a terminal receipt. Raw upstream diagnostic text is not retained. A managed database or journal file larger than 96 MiB is rejected when the ledger checks private storage; this is not a total on-disk size guarantee. If a process dies during a database write, pure read-only access may fail while SQLite has a hot rollback journal. `recover_receipt_storage(state_dir)` explicitly recovers the existing database locally under an exclusive session lock, even after shutdown, without a server, credential or code execution. It refuses an active owner. There is no silent eviction or automatic replay. Environment version fingerprints and observed outputs are not complete reproducibility or exactly-once guarantees. The ledger is a process-recovery mechanism, not a power-loss or malicious same-owner-process guarantee.
 
-## Environment and session tools
+## Environment, session and receipt tools
+
+The tool inventory is state-dependent: before selection, after detach or degraded backend loss, the management/receipt tools remain; notebook tools are present only while the backend is connected. Calls for unavailable notebook operations are rejected. Refresh the tool inventory after selection or transport failure; this version does not yet emit a tool-list-change notification on autonomous retirement. A new connection requires explicit verified attachment; a failed attach must not be converted into a new session.
 
 | Tool | Input | Purpose |
 | --- | --- | --- |
@@ -145,22 +163,31 @@ Receipts remain in the managed local session directory after explicit shutdown. 
 | `list_preserved_sessions` | None | List saved session metadata (not a liveness check) |
 | `attach_session` | `state_dir`, `project`, `python_path` | Reattach a verified live kernel generation |
 | `detach_session` | None | Release the controller without stopping Jupyter |
-| `stop_session` | None | Stop the current session |
+| `stop_session` | None | Explicitly stop the current session |
+| `recover_receipt_storage` | `state_dir` | Explicit local recovery after an interrupted write, while exclusively detached |
+| `submit_tracked_code` | `operation_id`, `code` | Opt in to a single tracked snippet in the selected verified idle kernel |
+| `read_execution_receipt` | `state_dir`, `operation_id` | Pure local read of last durable evidence |
+| `list_execution_receipts` | `state_dir` | Pure local summary list |
+| `reconcile_execution` | `operation_id` | Observe the known queue request in a selected verified idle session |
+| `reconcile_saved_execution` | `state_dir`, `project`, `python_path`, `operation_id` | Observe a saved UID under temporary exclusive ownership without attaching the notebook backend |
+
+These 16 management and receipt tools are always discoverable; their operations still require the matching state and user authorization. Connected backends expose up to 17 notebook tools from the allowlist: `list_files`, `list_kernels`, `list_notebooks`, `use_notebook`, `unuse_notebook`, `read_notebook`, `insert_cell`, `overwrite_cell_source`, `edit_cell_source`, `execute_cell`, `insert_execute_code_cell`, `read_cell`, `delete_cell`, `clear_cell_output`, `move_cell`, `execute_code`, and `restart_notebook`. The five read-only tools are `list_files`, `list_kernels`, `list_notebooks`, `read_notebook`, and `read_cell`; mutations and execution have separate generation checks. Restart remains user-requested only.
 
 ## Development and verification
 
 To install from local source, run `uv tool install .` at the repository root.
 
 ```sh
-uv sync --group dev
-uv run ruff check .
-uv run ruff format --check .
-uv run basedpyright
-uv run pytest -m 'not integration'
-uv build --wheel
+uv sync --locked --group dev
+uv run --locked --no-sync ruff check .
+uv run --locked --no-sync ruff format --check .
+uv run --locked --no-sync basedpyright
+uv run --locked --no-sync pytest -m 'not integration'
+uv run --locked --no-sync pytest ci/test_integration_inventory.py
+uv build --wheel --no-sources
 ```
 
-See [Verification](VERIFICATION.md) for integration test setup, execution, and validation scope. The [GitHub Actions workflow](.github/workflows/ci.yml) runs the quality and integration checks on a hosted runner.
+See [Verification](VERIFICATION.md) for integration test setup, execution, and validation scope. The [CI workflow](.github/workflows/ci.yml) runs quality and protected cumulative integration checks, and the [validator workflow](.github/workflows/grace-approval-validator-tests.yml) runs the separate required gate tests on a hosted runner. See [the integration dependency and inventory policy](ci/README.md) for the exact expected test identities and proof artifacts, not merely a green status.
 
 ## License
 
