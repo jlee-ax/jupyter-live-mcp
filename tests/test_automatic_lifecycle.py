@@ -21,6 +21,7 @@ import pytest
 from anyio.to_thread import run_sync
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
+from mcp.types import ServerNotification, ToolListChangedNotification
 from pydantic import BaseModel, TypeAdapter
 
 # diff-guard-ok: pytest top-level fixture imports; actual module collection verifies resolution.
@@ -54,7 +55,7 @@ from test_native_routes import (  # pyright: ignore[reportImplicitRelativeImport
 
 from jupyter_live_mcp.backend import BackendConnection
 from jupyter_live_mcp.controller import Controller
-from jupyter_live_mcp.daemon_control import daemon_home, read_endpoint
+from jupyter_live_mcp.daemon_control import daemon_home, daemon_status, read_endpoint
 from jupyter_live_mcp.environments import inspect_environment
 from jupyter_live_mcp.execution_ledger import ExecutionLedger
 from jupyter_live_mcp.http_client import create_client
@@ -87,6 +88,30 @@ async def pause(marker: str) -> str:
 
 server.run()
 """
+
+
+class HostNotificationRecorder:
+    def __init__(self) -> None:
+        self.count: int = 0
+        self.changed: anyio.Event = anyio.Event()
+
+    async def handle(self, message: object) -> None:
+        if isinstance(message, ServerNotification) and isinstance(
+            message.root, ToolListChangedNotification
+        ):
+            self.count += 1
+            self.changed.set()
+
+    async def wait_count(self, expected: int) -> None:
+        with anyio.fail_after(10):
+            while self.count < expected:
+                await self.changed.wait()
+                self.changed = anyio.Event()
+        assert self.count == expected
+
+
+async def public_tool_names(client: ClientSession) -> set[str]:
+    return {x.name for x in (await client.list_tools()).tools}
 
 
 @pytest.fixture
@@ -575,18 +600,47 @@ async def test_real_backend_death_automatically_observes_current_receipt(  # noq
         )
     )
     params = params_for(project, persistent=True)
+    observer_project = tmp_path / "independent-relay"
+    await anyio.Path(observer_project).mkdir()
+    observer_params = params_for(observer_project, persistent=True)
+    active_notices, observer_notices = HostNotificationRecorder(), HostNotificationRecorder()
     info: SessionInfo | None = None
     try:
         async with (
             stdio_client(params) as (reader, writer),
-            ClientSession(reader, writer, read_timeout_seconds=timedelta(seconds=120)) as session,
+            ClientSession(
+                reader,
+                writer,
+                read_timeout_seconds=timedelta(seconds=120),
+                message_handler=active_notices.handle,
+            ) as session,
+            stdio_client(observer_params) as (observer_reader, observer_writer),
+            ClientSession(
+                observer_reader,
+                observer_writer,
+                read_timeout_seconds=timedelta(seconds=120),
+                message_handler=observer_notices.handle,
+            ) as observer,
         ):
             _ = await session.initialize()
+            _ = await observer.initialize()
+            base_tools = await public_tool_names(session)
+            assert await public_tool_names(observer) == base_tools
+            assert "execute_code" not in base_tools
             started = await session.call_tool(
                 "start_session", {"project": str(project), "python_path": env.python}
             )
             assert not started.isError, text(started)
             info = SessionInfo.model_validate_json(text(started))
+            await active_notices.wait_count(1)
+            selected_tools = await public_tool_names(session)
+            assert selected_tools > base_tools
+            assert "execute_code" in selected_tools
+            assert observer_notices.count == 0
+            assert (await run_sync(daemon_status))["active_clients"] == 2
+            assert json.loads(text(await observer.call_tool("session_info", {}))) == {
+                "status": "selection_required"
+            }
             token = await anyio.Path(info.token_file).read_text(encoding="utf-8")
             assert info.receipt_control_profile == "local-pinned-v1"
             parent, _ = read_endpoint(daemon_home())
@@ -613,6 +667,12 @@ async def test_real_backend_death_automatically_observes_current_receipt(  # noq
                 killed_at = time.perf_counter()
                 # The exact controller-owned MCP subprocess, not daemon or kernel.
                 os.kill(child, signal.SIGKILL)
+                # Observe the actual unsolicited MCP notification before any
+                # session-info or repair/receipt call, on the failed relay only.
+                await active_notices.wait_count(2)
+                assert await public_tool_names(session) == base_tools
+                assert await public_tool_names(observer) == base_tools
+                assert observer_notices.count == 0
                 with anyio.fail_after(15):
                     while True:
                         status = await session.call_tool("session_info", {})
@@ -672,6 +732,13 @@ async def test_real_backend_death_automatically_observes_current_receipt(  # noq
                 assert (await anyio.Path(effect).read_text(encoding="utf-8")).splitlines() == [
                     "effect"
                 ]
+                assert active_notices.count == 2
+                assert observer_notices.count == 0
+                assert await public_tool_names(session) == base_tools
+                assert await public_tool_names(observer) == base_tools
+                assert json.loads(text(await observer.call_tool("session_info", {}))) == {
+                    "status": "selection_required"
+                }
                 recovered_ms = (time.perf_counter() - killed_at) * 1000
                 with capsys.disabled():
                     # diff-guard-ok: aggregate actual hosted fixture metrics without raw output.
@@ -682,6 +749,7 @@ async def test_real_backend_death_automatically_observes_current_receipt(  # noq
                                 "backend_deaths=1 original_uid=1 effects=1",
                                 "replacement_backends=0",
                                 "manual_repair_calls=0",
+                                "host_notification=1 other_relay_notifications=0",
                                 f"kill_to_verified_ms={recovered_ms:.3f}",
                             )
                         )
@@ -1267,3 +1335,160 @@ async def test_cancelled_admitted_stop_cleans_old_owner_before_explicit_new_star
                     await backend.stop()
                 tasks.cancel_scope.cancel()
         await runtime.detach()
+
+
+def _direct_controller_params(project: Path, marker: Path) -> StdioServerParameters:
+    # Record the exact fixture controller PID then exec the unchanged production
+    # stdio command. No process enumeration across unrelated applications.
+    params = params_for(project)
+    wrapper = (
+        "import os, sys; from pathlib import Path; "
+        "Path(sys.argv[1]).write_text(str(os.getpid()), encoding='utf-8'); "
+        "os.execv(sys.executable,[sys.executable,*sys.argv[2:]])"
+    )
+    return params.model_copy(update={"args": ["-c", wrapper, str(marker), *params.args]})
+
+
+def _verified_direct_controller(marker: Path, project: Path) -> int:
+    pid = int(marker.read_text(encoding="utf-8"))
+    assert pid > 1
+    assert pid != os.getpid()
+    # Exact child relationship, working directory and production command.
+    stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8").rsplit(")", 1)[1].split()
+    assert int(stat[1]) == os.getpid()
+    assert Path(f"/proc/{pid}/cwd").resolve() == project.resolve()
+    args = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\x00")[1:-1]
+    assert args == [b"-m", b"jupyter_live_mcp", b"serve"]
+    return pid
+
+
+@pytest.mark.anyio
+@pytest.mark.integration
+# diff-guard-ok: actual direct host, selected Jupyter kernel, receipt and one owned child fault.
+async def test_real_direct_host_notification_and_exact_known_receipt(  # noqa: PLR0915
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Unsolicited cache invalidation on the ordinary direct host path, no replay."""
+    python = os.environ.get("JUPYTER_LIVE_TEST_PYTHON")
+    if python is None:
+        pytest.skip("Select the locked Jupyter analysis environment.")
+    assert sys.platform == "linux", "Actual direct controller fault gate is Linux hosted."
+    env = await run_sync(inspect_environment, Path(python))
+    assert env.ready
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    project = tmp_path / "direct-project"
+    await anyio.Path(project).mkdir()
+    marker, effect = project / "controller-pid", project / "direct-effect"
+    waiting, release = project / "waiting", project / "release"
+    code = "\n".join(
+        (
+            "from pathlib import Path",
+            "import time, os",
+            f"with open({str(effect)!r}, 'a', encoding='utf-8') as fixture:",
+            "    fixture.write('effect\\n')",
+            "    fixture.flush()",
+            "    os.fsync(fixture.fileno())",
+            f"Path({str(waiting)!r}).touch()",
+            f"while not Path({str(release)!r}).exists(): time.sleep(0.05)",
+            "print('direct-notification-receipt', flush=True)",
+        )
+    )
+    notices = HostNotificationRecorder()
+    params = _direct_controller_params(project, marker)
+    info: SessionInfo | None = None
+    try:
+        async with (
+            stdio_client(params) as (reader, writer),
+            ClientSession(
+                reader,
+                writer,
+                read_timeout_seconds=timedelta(seconds=120),
+                message_handler=notices.handle,
+            ) as session,
+        ):
+            _ = await session.initialize()
+            parent = await run_sync(_verified_direct_controller, marker, project)
+            base_tools = await public_tool_names(session)
+            assert "execute_code" not in base_tools
+            started = await session.call_tool(
+                "start_session", {"project": str(project), "python_path": env.python}
+            )
+            assert not started.isError, text(started)
+            info = SessionInfo.model_validate_json(text(started))
+            assert info.receipt_control_profile == "local-pinned-v1"
+            await notices.wait_count(1)
+            active_tools = await public_tool_names(session)
+            assert active_tools > base_tools
+            assert "execute_code" in active_tools
+            token = await anyio.Path(info.token_file).read_text(encoding="utf-8")
+            child = await run_sync(_backend_child, parent)
+            operation = str(uuid.uuid4())
+            submitted = record(
+                await session.call_tool(
+                    "submit_tracked_code", {"operation_id": operation, "code": code}
+                )
+            )
+            assert submitted.state == "SUBMITTED"
+            assert submitted.uid is not None
+            async with create_client(info.url, token) as http:
+                with anyio.fail_after(15):
+                    while not await anyio.Path(waiting).exists():  # noqa: ASYNC110
+                        await anyio.sleep(0.05)
+                live = await http.get(f"/api/kernels/{info.kernel_id}")
+                _ = live.raise_for_status()
+                assert KernelInfo.model_validate_json(live.content).execution_state == "busy"
+                killed_at = time.perf_counter()
+                os.kill(child, signal.SIGKILL)
+                await notices.wait_count(2)
+                notice_ms = (time.perf_counter() - killed_at) * 1000
+                assert await public_tool_names(session) == base_tools
+                assert not await anyio.Path(release).exists()
+                # No repair or execution request after the detected backend fault.
+                _ = await anyio.Path(release).write_text("go", encoding="utf-8")
+                await wait_idle(info, token)
+                with anyio.fail_after(20):
+                    while True:
+                        current = await run_sync(
+                            ExecutionLedger(Path(info.state_dir)).read, operation
+                        )
+                        if current.state == "OBSERVED":
+                            break
+                        assert current.state in {"SUBMITTED", "RECONCILING"}
+                        await anyio.sleep(0.05)
+                saved = record(
+                    await session.call_tool(
+                        "read_execution_receipt",
+                        {"state_dir": info.state_dir, "operation_id": operation},
+                    )
+                )
+                assert saved == current
+                assert saved.uid == submitted.uid
+                assert saved.generation == info.kernel_generation
+                assert saved.receipt is not None
+                assert saved.receipt.status == "ok"
+                assert "direct-notification-receipt" in json.dumps(saved.receipt.outputs)
+                listing = await http.get("/api/kernels")
+                _ = listing.raise_for_status()
+                assert [
+                    x.id for x in TypeAdapter(list[KernelInfo]).validate_json(listing.content)
+                ] == [info.kernel_id]
+                assert not await run_sync(_has_backend_child, parent)
+                assert not child_alive(child)
+                assert child_alive(parent)
+                with pytest.raises(SessionRuntimeError):
+                    _ = SessionLease.acquire(Path(info.state_dir))
+                assert await anyio.Path(effect).read_text(encoding="utf-8") == "effect\n"
+                assert notices.count == 2
+                assert await public_tool_names(session) == base_tools
+                with capsys.disabled():
+                    print(  # noqa: T201
+                        "JUPYTER_HOST_NOTIFICATION mode=direct host_notification=1",
+                        "original_uid=1 effects=1 replacement_backends=0 manual_repair_calls=0",
+                        f"kill_to_notification_ms={notice_ms:.3f}",
+                    )
+    finally:
+        if not await anyio.Path(release).exists():
+            _ = await anyio.Path(release).write_text("cleanup", encoding="utf-8")
+        if info is not None:
+            await stop_saved_session(Path(info.state_dir))

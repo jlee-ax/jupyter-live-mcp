@@ -23,7 +23,7 @@ codex mcp add jupyterLive -- jupyter-live-mcp serve
 
 ## Architecture
 
-The controller runs in a dedicated tool environment managed by `uv`; JupyterLab, the notebook backend and kernel use the explicitly selected Python interpreter. Session selection and authenticated loopback access are separate from notebook operations. The connection-scoped supervisor handles nested backend transport loss without creating a new backend or kernel. Tracked snippet receipts are opt-in and stored separately from ordinary notebook execution. The optional managed document profile establishes a private source and owner boundary, not automatic public document reattachment. `session_info` exposes a clean nonsecret URL and token-file path, not the credential; the host opens the browser when supported, not the MCP server.
+The controller runs in a dedicated tool environment managed by `uv`; JupyterLab, the notebook backend and kernel use the explicitly selected Python interpreter. Session selection and authenticated loopback access are separate from notebook operations. Each direct or authenticated relay connection has its own MCP Server instance, validation cache and controller. The connection-scoped supervisor handles nested backend transport loss without creating a new backend or kernel; an independent bounded sender notifies that same MCP host when its visible tool inventory changes. Tracked snippet receipts are opt-in and stored separately from ordinary notebook execution. The optional managed document profile establishes a private source and owner boundary, not automatic public document reattachment. `session_info` exposes a clean nonsecret URL and token-file path, not the credential; the host opens the browser when supported, not the MCP server.
 
 ```mermaid
 flowchart TB
@@ -33,8 +33,8 @@ flowchart TB
         Browser["JupyterLab browser<br/>Host credential workflow"]
     end
     subgraph ToolEnv["uv-managed tool environment"]
-        Relay["Optional authenticated relay / daemon<br/>Private endpoint / capability<br/>One controller per connection"]
-        Controller["Jupyter Live MCP controller<br/>Environment, session, notebook routing"]
+        Relay["Optional authenticated relay / daemon<br/>Private endpoint / capability<br/>Preloaded imports"]
+        Controller["MCP Server / Controller per connection<br/>Own tool cache / bounded notifier<br/>Environment, session, notebook routing"]
         Supervisor["Backend loss supervisor<br/>Fence, drain, retire"]
         Receipts["Opt-in receipt state machine<br/>Known UID / UNKNOWN"]
         CLI["Local session / daemon CLI<br/>Explicit status and stop"]
@@ -55,9 +55,9 @@ flowchart TB
 
     User -->|"Select tasks / Python"| Codex
     User -->|"Explicit session / daemon admin"| CLI
-    Codex -->|"Direct MCP / stdio"| Controller
-    Codex -->|"Optional MCP / stdio"| Relay
-    Relay -->|"Independent lifecycle"| Controller
+    Codex <-->|"Direct MCP / stdio, invalidations"| Controller
+    Codex <-->|"Optional MCP / stdio"| Relay
+    Relay <-->|"Per-connection MCP / notifications"| Controller
     Codex -->|"Clean URL / token-file path"| Browser
 
     Controller <-->|"MCP / stdio"| Backend
@@ -65,7 +65,7 @@ flowchart TB
     Browser <-->|"Independent HTTP / WS"| Server
     Backend <-->|"Authenticated HTTP / WS"| Server
     Backend -->|"Transport loss"| Supervisor
-    Supervisor -->|"Fence / retire, no replacement"| Controller
+    Supervisor -->|"Fence / retire, notify; no replacement"| Controller
     Supervisor -->|"Known UID observation only"| Receipts
     Controller <-->|"Explicit tracked submit / read"| Receipts
     Receipts <-->|"Durable evidence"| Ledger
@@ -103,7 +103,7 @@ jupyter-live-mcp daemon-status
 jupyter-live-mcp stop-daemon
 ```
 
-The relay and daemon mutually authenticate over loopback before exchanging project or MCP data, without sending the private capability itself. Reuse requires the same tool interpreter, source version and inherited tool environment (shell bookkeeping is excluded). The relay passes its own working directory to each independent connection; the daemon does not change process-wide working directory. A changed tool environment or code version requires direct `serve` or an explicit idle daemon stop before reconnecting. `stop-daemon` refuses while clients are connected; the daemon exits automatically after 15 minutes idle. Neither path stops Jupyter or its kernels. Explicit verified session attachment remains required after reconnect. The daemon preloads the controller only: the backend remains connection-scoped, and preloading alone does not durably retain ordinary in-flight execution; opt-in tracked receipts are a separate mechanism. Windows continues to use direct `serve`.
+The relay and daemon mutually authenticate over loopback before exchanging project or MCP data, without sending the private capability itself. Reuse requires the same tool interpreter, source version and inherited tool environment (shell bookkeeping is excluded). The relay passes its own working directory to each independent connection; the daemon does not change process-wide working directory. A changed tool environment or code version requires direct `serve` or an explicit idle daemon stop before reconnecting. `stop-daemon` refuses while clients are connected; the daemon exits automatically after 15 minutes idle. Neither path stops Jupyter or its kernels. Explicit verified session attachment remains required after reconnect. The daemon preloads the tool imports, not a shared SDK Server or tool cache. Each authenticated relay creates an independent Server, controller, validation cache and notification sender; its backend remains connection-scoped. Preloading alone does not durably retain ordinary in-flight execution; opt-in tracked receipts are a separate mechanism. Windows continues to use direct `serve`.
 
 ## Python environments
 
@@ -150,7 +150,7 @@ Receipts remain in the managed local session directory after explicit shutdown. 
 
 ## Environment, session and receipt tools
 
-The tool inventory is state-dependent: before selection, after detach or degraded backend loss, the management/receipt tools remain; notebook tools are present only while the backend is connected. Calls for unavailable notebook operations are rejected. Refresh the tool inventory after selection or transport failure; this version does not yet emit a tool-list-change notification on autonomous retirement. A new connection requires explicit verified attachment; a failed attach must not be converted into a new session.
+The management/receipt tools remain discoverable before selection, after detach or degraded backend loss. Conditional notebook tools require a verified selected environment and an initialized, healthy, nonclosing backend; proved transport loss fences them immediately even while retirement drains accepted work. Calls for unavailable notebook operations are rejected, including calls using an old cached list. When an actual visible surface change is established after explicit lifecycle operations or autonomous retirement, the controller schedules the standard MCP `notifications/tools/list_changed` message to that same initialized host, not to other connections. If both fingerprints of an evaluated list are unavailable, its next valid observation schedules one conservative invalidation without asserting an exact change. For an explicit lifecycle operation, the controller awaits settlement of its already scheduled invalidation before the normal result or error, outside the ownership lock; autonomous loss still schedules independently. Each connection serializes its list evaluations through handler return, so an older waiting list cannot overwrite a newer SDK validation cache. A list likewise settles only a newly scheduled invalidation from that evaluation before returning, including SDK validation cache fills. An uncontended unchanged list or ordinary cache hit does not add a notification wait; concurrent list evaluations are ordered within that connection. Each notification send is bounded and is not retried. A cancelled request or a later independent autonomous change is not ordered by that response barrier. The sender never replays a notebook operation or starts a backend. Delivery and host UI refresh are not guaranteed if the host closes, the send times out or the client ignores the notification. Refresh explicitly when needed. A new connection requires explicit verified attachment; failed attachment must not become a new session.
 
 | Tool | Input | Purpose |
 | --- | --- | --- |

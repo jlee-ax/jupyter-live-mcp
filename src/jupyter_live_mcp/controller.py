@@ -37,6 +37,7 @@ from jupyter_live_mcp.tool_models import (
     TrackedSavedInput,
     TrackedSubmitInput,
 )
+from jupyter_live_mcp.tool_notifications import ToolChangeNotifier
 from jupyter_live_mcp.tracked_execution import TrackedExecutions
 
 if TYPE_CHECKING:
@@ -226,6 +227,11 @@ class Controller:
         self._working_dir: Path = connection_working_dir.get() or Path.cwd()
         self._receipt_recovery: str | None = None
         self._receipt_recovery_epoch: int | None = None
+        # Runtime.attach obtains an owned saved record before the backend's
+        # final generation verification. Discovery must not advertise a
+        # merely provisional notebook surface during that await.
+        self._selection_confirmed: bool = False
+        self.tool_changes: ToolChangeNotifier = ToolChangeNotifier()
 
     async def supervise_backend(self) -> None:
         """Retire failed transports and observe known receipts without a manual repair tool."""
@@ -233,6 +239,10 @@ class Controller:
         while True:
             epoch = await self.backend.wait_loss(last)
             last = epoch
+            # Failure is already fenced. Advertise the actual surface change
+            # independently of the operation/drain lock and receipt observer.
+            if self.backend.failed_epoch(epoch):
+                self.tool_changes.observe()
             async with self._lock:
                 if not self.backend.failed_epoch(epoch):
                     continue
@@ -281,15 +291,39 @@ class Controller:
             return False
 
     def tools(self) -> list[Tool]:
-        """Expose notebook operations only when a backend is connected."""
-        return management_tools(self._working_dir) + [
-            tool for tool in self.backend.tools if tool.name in NOTEBOOK_TOOLS
-        ]
+        """Expose notebook operations only after a confirmed selection and live backend."""
+        tools = management_tools(self._working_dir)
+        info = self.runtime.info
+        if (
+            self._selection_confirmed
+            and self.backend.ready
+            and info is not None
+            and info.kernel_generation is not None
+            and info.environment_fingerprint is not None
+        ):
+            tools.extend(tool for tool in self.backend.tools if tool.name in NOTEBOOK_TOOLS)
+        return tools
 
     async def call(self, name: str, args: dict[str, JsonValue]) -> CallToolResult:
-        """Validate and serialize operations across the shared session."""
-        async with self._lock:
-            return await self._dispatch(name, args)
+        """Serialize shared operations; order explicit inventory changes before their result."""
+        explicit = name in {"start_session", "attach_session", "detach_session", "stop_session"}
+        watermark = 0
+        try:
+            async with self._lock:
+                try:
+                    return await self._dispatch(name, args)
+                finally:
+                    # Ordinary notebook calls never pay for a fresh inventory.
+                    # Explicit lifecycle can change discovery even on failure.
+                    if explicit:
+                        self.tool_changes.observe()
+                        watermark = self.tool_changes.watermark
+        finally:
+            if explicit:
+                # The controller lock has been released. Settle the exact
+                # already-recorded invalidation (and any earlier work) before
+                # returning this explicit operation's result or error.
+                await self.tool_changes.drain_through(watermark)
 
     def _path(self, value: str, *, expand_user: bool = False) -> Path:
         path = Path(value)
@@ -335,6 +369,7 @@ class Controller:
                 # Once admitted, caller cancellation must not strand a closing
                 # backend or release the cooperative owner before cleanup.
                 with anyio.CancelScope(shield=True):
+                    self._selection_confirmed = False
                     await self.backend.stop()
                     await self.runtime.stop()
                 return result({"status": "stopped"})
@@ -416,6 +451,7 @@ class Controller:
         if name == "list_preserved_sessions":
             return result(await run_sync(self.runtime.preserved))
         with anyio.CancelScope(shield=True):
+            self._selection_confirmed = False
             await self.backend.stop()
             await self.runtime.detach()
         return result({"status": "detached"})
@@ -466,6 +502,8 @@ class Controller:
             inspect_environment, self._path(request.python_path, expand_user=True)
         )
         already_owned = self.runtime.info is not None
+        if not already_owned:
+            self._selection_confirmed = False
         info = await self.runtime.start(self._path(request.project), environment)
         if already_owned:
             if self.backend.transport_lost:
@@ -479,6 +517,7 @@ class Controller:
             await self.runtime.ensure_generation()
             await self.backend.start(info, self.runtime.token)
             await self.runtime.ensure_generation()
+            self._selection_confirmed = True
             return result(info)
         success = False
         try:
@@ -489,6 +528,7 @@ class Controller:
                 message = "Kernel generation changed during environment verification."
                 raise RuntimeError(message)
             info = self.runtime.record_verified(generation, environment)
+            self._selection_confirmed = True
             success = True
         finally:
             if not success:
@@ -503,6 +543,8 @@ class Controller:
         environment = await run_sync(
             inspect_environment, self._path(request.python_path, expand_user=True)
         )
+        if self.runtime.info is None:
+            self._selection_confirmed = False
         info = await self.runtime.attach(
             self._path(request.state_dir, expand_user=True),
             self._path(request.project),
@@ -512,6 +554,7 @@ class Controller:
         try:
             await self.backend.start(info, self.runtime.token)
             await self.runtime.ensure_generation()
+            self._selection_confirmed = True
             success = True
         finally:
             if not success:
