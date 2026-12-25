@@ -291,7 +291,7 @@ async function readIndependentReview(read,pr,cmd,candidate,approvalComment,group
   const resumes=[],otherResumes=[];
   for(const c of comments){
     if(!isOwner(c.user)||typeof c.body!=='string'||!c.body.startsWith('/grace-reviewer resume '))continue;
-    let decoded;try{decoded=publisher.parseResume(c.body);}catch{requireEvidence(false,'INDEPENDENT_RESUME_HISTORY_INVALID');}
+    let decoded;try{decoded=publisher.parseHistoricalResume(c.body);}catch{requireEvidence(false,'INDEPENDENT_RESUME_HISTORY_INVALID');}
     if(decoded.original_comment===original.id||decoded.original_digest===digest)resumes.push({c,decoded});
     else otherResumes.push(decoded);
   }
@@ -301,6 +301,7 @@ async function readIndependentReview(read,pr,cmd,candidate,approvalComment,group
   let dispatch=original,prior=null;
   if(resumes.length){
     const {c,decoded}=resumes[0];
+    try{publisher.parseResume(c.body);}catch{requireEvidence(false,'INDEPENDENT_RESUME_POLICY_INVALID');}
     requireEvidence(ownerComment(c,cmd.pr)&&decoded.pr===cmd.pr&&decoded.original_comment===original.id&&decoded.original_digest===digest&&
       decoded.nonce!==nonce&&!otherResumes.some(x=>x.nonce===decoded.nonce)&&githubStamp(original.created_at)<githubStamp(c.created_at),
       'INDEPENDENT_RESUME_TUPLE_INVALID');

@@ -778,7 +778,7 @@ test('observed compare self-first injected into actual full read-only merge gate
 
 function conflictingHistoricalCommand(f,kind){
   const p=require('./grace-reviewer-publisher.cjs'),packet={...f.reviewPacket,nonce:'9'.repeat(32)};
-  if(kind==='legacy'){packet.schema=1;delete packet.registration;}
+  if(kind==='legacy'){packet.schema=1;delete packet.registration_policy_sha256;}
   const raw=Buffer.from(p.encode(packet)),created_at='2026-12-23T23:58:22Z';
   const c={...f.reviewComment,id:58,created_at,updated_at:kind==='edited'?'2026-12-23T23:58:23Z':created_at,
     body:'/grace-reviewer publish digest='+p.hash(raw)+' packet='+raw.toString('base64url')};
