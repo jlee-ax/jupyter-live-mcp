@@ -30,6 +30,7 @@ async def lifespan(_server: Server[Controller, None]) -> AsyncGenerator[Controll
             backend = BackendConnection(tasks)
             controller = Controller(backend, runtime)
             _ = tasks.start_soon(controller.supervise_backend)
+            _ = tasks.start_soon(controller.tool_changes.run)
             try:
                 yield controller
             finally:
@@ -45,46 +46,54 @@ async def lifespan(_server: Server[Controller, None]) -> AsyncGenerator[Controll
             await runtime.detach()
 
 
-server = Server[Controller, None](
-    "jupyter-live-mcp",
-    version=__version__,
-    lifespan=lifespan,
-    instructions=(
-        "Before starting Jupyter, discover environments and ask the user which Python to use. "
-        "Only start or attach after explicit selection of project and Python. To resume, "
-        "list preserved sessions, then attach the explicitly selected verified session. "
-        "Never replace a session after a failed attach. Creation and package installation "
-        "require the user's request. Never stop or restart a kernel unless asked. "
-        "After startup, list tools again. Use MCP for all notebook edits and read cells before "
-        "and after changing them. Default to code cells. Never reveal authentication tokens."
-    ),
-)
+def create_server() -> Server[Controller, None]:
+    """Keep the SDK validation cache and request handlers connection-local."""
+    server = Server[Controller, None](
+        "jupyter-live-mcp",
+        version=__version__,
+        lifespan=lifespan,
+        instructions=(
+            "Before starting Jupyter, discover environments and ask the user which Python to use. "
+            "Only start or attach after explicit selection of project and Python. To resume, "
+            "list preserved sessions, then attach the explicitly selected verified session. "
+            "Never replace a session after a failed attach. Creation and package installation "
+            "require the user's request. Never stop or restart a kernel unless asked. "
+            "After startup, list tools again. Use MCP for all notebook edits and read cells before "
+            "and after changing them. Default to code cells. Never reveal authentication tokens."
+        ),
+    )
 
-
-@server.list_tools()
-async def list_tools() -> list[Tool]:
-    """Return the tool surface for the current selection state."""
-    return server.request_context.lifespan_context.tools()
-
-
-@server.call_tool()
-async def call_tool(name: str, arguments: dict[str, JsonValue]) -> CallToolResult:
-    """Return bounded operation errors through MCP without raw process output."""
-    controller = server.request_context.lifespan_context
-    try:
-        response = await controller.call(name, arguments)
-    except (RuntimeError, OSError, TimeoutError, ValidationError) as error:
-        return CallToolResult(
-            content=[TextContent(type="text", text=str(error))],
-            isError=True,
+    @server.list_tools()
+    async def list_tools() -> list[Tool]:
+        """Return one evaluated inventory and record its actual visible surface."""
+        context = server.request_context
+        controller = context.lifespan_context
+        tools = controller.tools()
+        controller.tool_changes.bind(
+            context.session.send_tool_list_changed, controller.tools, inventory=tools
         )
-    if name in {"start_session", "attach_session", "detach_session", "stop_session"}:
-        await server.request_context.session.send_tool_list_changed()
-    return response
+        return tools
+
+    @server.call_tool()
+    async def call_tool(name: str, arguments: dict[str, JsonValue]) -> CallToolResult:
+        """Return bounded operation errors through MCP without raw process output."""
+        context = server.request_context
+        controller = context.lifespan_context
+        controller.tool_changes.bind(context.session.send_tool_list_changed, controller.tools)
+        try:
+            return await controller.call(name, arguments)
+        except (RuntimeError, OSError, TimeoutError, ValidationError) as error:
+            return CallToolResult(
+                content=[TextContent(type="text", text=str(error))],
+                isError=True,
+            )
+
+    return server
 
 
 async def serve() -> None:
     """Serve the environment-selection controller over standard input/output."""
+    server = create_server()
     async with stdio_server() as (reader, writer):
         await server.run(
             reader,

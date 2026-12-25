@@ -1,0 +1,878 @@
+# Copyright (c) 2026 jlee-ax
+"""Exact per-host SDK tool-list invalidation, independent of receipt observation."""
+
+from __future__ import annotations
+
+import os
+import signal
+import sys
+import uuid
+from contextlib import asynccontextmanager
+from datetime import timedelta
+from pathlib import Path
+from typing import TYPE_CHECKING, cast
+
+import anyio
+import pytest
+from anyio.to_thread import run_sync
+from mcp import ClientSession, StdioServerParameters
+from mcp.server.lowlevel import NotificationOptions
+from mcp.shared.message import SessionMessage
+from mcp.types import CallToolResult, Tool
+
+# diff-guard-ok: actual shared host-recorder test helper, no runtime imports.
+from test_automatic_lifecycle import (  # pyright: ignore[reportImplicitRelativeImport]
+    HostNotificationRecorder,
+    public_tool_names,
+)
+
+# diff-guard-ok: pytest collects this exact existing fixture module.
+from test_continuity_integration import text  # pyright: ignore[reportImplicitRelativeImport]
+from test_execution_receipts import (  # pyright: ignore[reportImplicitRelativeImport]
+    GEN,
+    TOKEN,
+    fake_environment_matches,
+    fake_generation,
+    peer,
+    record,
+    selected,
+)
+from typing_extensions import override
+
+from jupyter_live_mcp.controller import Controller, management_tools
+from jupyter_live_mcp.execution_ledger import ExecutionLedger
+from jupyter_live_mcp.runtime import SessionManager
+from jupyter_live_mcp.runtime_models import SessionRuntimeError
+from jupyter_live_mcp.server import create_server
+from jupyter_live_mcp.session_registry import SessionLease
+from jupyter_live_mcp.tool_notifications import ToolChangeNotifier
+
+if TYPE_CHECKING:
+    from collections.abc import AsyncGenerator
+
+    from pydantic import JsonValue
+
+    from jupyter_live_mcp.backend import BackendConnection
+    from jupyter_live_mcp.environment_models import EnvironmentInfo
+    from jupyter_live_mcp.runtime_models import SessionInfo
+
+_TOY = r"""
+import os
+from pathlib import Path
+from mcp.server.fastmcp import FastMCP
+server = FastMCP("isolated notification transport fixture")
+
+@server.tool()
+def list_notebooks(value: PARAMETER_TYPE) -> int:
+    with Path("notification-tool-invocations").open("a", encoding="utf-8") as fixture:
+        fixture.write(repr(value) + "\n")
+    return os.getpid()
+
+server.run()
+"""
+
+
+@pytest.fixture
+def anyio_backend() -> str:
+    return "asyncio"
+
+
+@asynccontextmanager
+async def host(recorder: HostNotificationRecorder) -> AsyncGenerator[ClientSession]:
+    """Use the actual per-connection production factory and distinct SDK sessions."""
+    server = create_server()
+    send, incoming = anyio.create_memory_object_stream[SessionMessage](8)
+    outgoing, receive = anyio.create_memory_object_stream[SessionMessage](8)
+    options = server.create_initialization_options(
+        notification_options=NotificationOptions(tools_changed=True),
+    )
+    async with anyio.create_task_group() as tasks:
+        _ = tasks.start_soon(server.run, incoming, outgoing, options)
+        try:
+            async with ClientSession(
+                receive,
+                send,
+                read_timeout_seconds=timedelta(seconds=10),
+                message_handler=recorder.handle,
+            ) as client:
+                initialized = await client.initialize()
+                assert initialized.capabilities.tools is not None
+                assert initialized.capabilities.tools.listChanged is True
+                yield client
+        finally:
+            await send.aclose()
+            tasks.cancel_scope.cancel()
+
+
+def _toy_params(**kwargs: object) -> StdioServerParameters:
+    # Two actual toy child transports intentionally expose differing schemas.
+    # No claim is made about different real Datalayer package schemas.
+    cwd = kwargs.get("cwd")
+    assert isinstance(cwd, str)
+    name = Path(cwd).name
+    assert name in {"owner-a", "owner-b"}
+    parameter_type = "str" if name == "owner-a" else "int"
+    return StdioServerParameters(
+        command=sys.executable,
+        args=["-I", "-c", _TOY.replace("PARAMETER_TYPE", parameter_type)],
+        cwd=cwd,
+        env={"PATH": os.environ["PATH"]},
+    )
+
+
+def value_schema_type(tool: Tool) -> object:
+    properties = cast("object", tool.inputSchema.get("properties"))
+    assert isinstance(properties, dict)
+    value = cast("dict[str, object]", properties).get("value")
+    assert isinstance(value, dict)
+    return cast("dict[str, object]", value).get("type")
+
+
+async def _receipt_generation(info: SessionInfo, token: str) -> str:
+    assert token == TOKEN
+    assert info.kernel_generation == GEN
+    return GEN
+
+
+@pytest.mark.anyio
+@pytest.mark.skipif(os.name != "posix", reason="POSIX-private receipt and exact toy child signal")
+# diff-guard-ok: preserve exact independent SDK, owner, held lock and autonomous receipt order.
+async def test_two_actual_sdk_hosts_notify_only_failed_controller_before_drain(  # noqa: PLR0915
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Real MCP sessions and backend EOF, exact SQLite receipts, synthetic queue peers."""
+    root_a, root_b = tmp_path / "owner-a", tmp_path / "owner-b"
+    monkeypatch.setattr("jupyter_live_mcp.runtime.kernel_generation", fake_generation)
+    monkeypatch.setattr(
+        "jupyter_live_mcp.tracked_execution.receipt_generation", _receipt_generation
+    )
+    monkeypatch.setattr(
+        "jupyter_live_mcp.tracked_execution._environment_matches", fake_environment_matches
+    )
+    monkeypatch.setattr("jupyter_live_mcp.backend.StdioServerParameters", _toy_params)
+    with peer() as fixture_a, peer() as fixture_b:
+        info_a, env_a = selected(root_a, fixture_a)
+        info_b, env_b = selected(root_b, fixture_b)
+        assert env_a == env_b
+
+        def selected_environment(_path: Path) -> EnvironmentInfo:
+            return env_a
+
+        monkeypatch.setattr("jupyter_live_mcp.controller.inspect_environment", selected_environment)
+        roots = iter((root_a, root_b))
+        monkeypatch.setattr(
+            "jupyter_live_mcp.server.SessionManager", lambda: SessionManager(next(roots))
+        )
+        controllers: list[Controller] = []
+
+        def capture(backend: BackendConnection, runtime: SessionManager) -> Controller:
+            controller = Controller(backend, runtime)
+            controllers.append(controller)
+            return controller
+
+        monkeypatch.setattr("jupyter_live_mcp.server.Controller", capture)
+        rec_a, rec_b = HostNotificationRecorder(), HostNotificationRecorder()
+        base = {tool.name for tool in management_tools()}
+        async with host(rec_a) as a, host(rec_b) as b:
+            assert await public_tool_names(a) == base
+            assert await public_tool_names(b) == base
+            for client, info, events in ((a, info_a, rec_a), (b, info_b, rec_b)):
+                attached = await client.call_tool(
+                    "attach_session",
+                    {
+                        "state_dir": info.state_dir,
+                        "project": info.project,
+                        "python_path": info.python,
+                    },
+                )
+                assert not attached.isError, text(attached)
+                await events.wait_count(1)
+                assert await public_tool_names(client) == base | {"list_notebooks"}
+            assert len(controllers) == 2
+            ca, cb = controllers
+            a_schema = next(
+                tool for tool in (await a.list_tools()).tools if tool.name == "list_notebooks"
+            )
+            b_schema = next(
+                tool for tool in (await b.list_tools()).tools if tool.name == "list_notebooks"
+            )
+            assert value_schema_type(a_schema) == "string"
+            assert value_schema_type(b_schema) == "integer"
+
+            # B's latest list must not poison A's schema validation. Prove the
+            # opposite invalid argument is rejected before either actual toy.
+            a_valid = await a.call_tool("list_notebooks", {"value": "alpha"})
+            b_valid = await b.call_tool("list_notebooks", {"value": 7})
+            assert not a_valid.isError, text(a_valid)
+            assert not b_valid.isError, text(b_valid)
+            pid_a, pid_b = int(text(a_valid)), int(text(b_valid))
+            assert pid_a != pid_b
+            assert (await a.call_tool("list_notebooks", {"value": 7})).isError
+            assert (await b.call_tool("list_notebooks", {"value": "alpha"})).isError
+            a_invocations = anyio.Path(root_a / "notification-tool-invocations")
+            b_invocations = anyio.Path(root_b / "notification-tool-invocations")
+            assert (await a_invocations.read_text(encoding="utf-8")).splitlines() == ["'alpha'"]
+            assert (await b_invocations.read_text(encoding="utf-8")).splitlines() == ["7"]
+            op = str(uuid.uuid4())
+            submitted = record(
+                await a.call_tool(
+                    "submit_tracked_code", {"operation_id": op, "code": "notification fixture"}
+                )
+            )
+            assert submitted.state == "SUBMITTED"
+            assert submitted.uid is not None
+            fixture_a.progress[submitted.uid] = "running"
+
+            # This is the actual controller lock used for lifecycle/receipt work.
+            # Keep it held across the real EOF: the notifier and fresh discovery
+            # must not wait for retirement or for any host repair/status call.
+            # diff-guard-ok: test actual controller lock; not a production bypass.
+            async with ca._lock:  # pyright: ignore[reportPrivateUsage]
+                os.kill(pid_a, signal.SIGKILL)
+                await rec_a.wait_count(2)
+                assert ca.backend.transport_lost
+                assert "list_notebooks" in {tool.name for tool in ca.backend.tools}
+                assert await public_tool_names(a) == base
+                assert await public_tool_names(b) == base | {"list_notebooks"}
+                assert int(text(await b.call_tool("list_notebooks", {"value": 8}))) == pid_b
+                assert rec_b.count == 1
+                assert not cb.backend.transport_lost
+                assert fixture_a.gets == 0
+            denied = await a.call_tool("list_notebooks", {"value": "stale"})
+            assert denied.isError
+            with anyio.fail_after(10):
+                while fixture_a.gets < 1:  # noqa: ASYNC110
+                    await anyio.sleep(0.05)
+            _ = fixture_a.progress.pop(submitted.uid)
+            with anyio.fail_after(10):
+                while True:
+                    observed = await run_sync(ExecutionLedger(Path(info_a.state_dir)).read, op)
+                    if observed.state == "OBSERVED":
+                        break
+                    assert observed.state in {"SUBMITTED", "RECONCILING"}
+                    await anyio.sleep(0.05)
+            saved = record(
+                await a.call_tool(
+                    "read_execution_receipt", {"state_dir": info_a.state_dir, "operation_id": op}
+                )
+            )
+            assert saved == observed
+            assert saved.uid == submitted.uid
+            assert saved.receipt is not None
+            assert saved.receipt.status == "ok"
+            assert fixture_a.posts == 1
+            assert fixture_a.effects["notification fixture"] == 1
+            assert fixture_b.posts == fixture_b.gets == 0
+            assert ca.runtime.info == info_a
+            assert cb.runtime.info == info_b
+            assert not ca.backend.ready
+            assert cb.backend.ready
+            assert rec_a.count == 2
+            assert rec_b.count == 1
+            assert await public_tool_names(a) == base
+            assert await public_tool_names(b) == base | {"list_notebooks"}
+
+            # Independently requested lifecycle operations still invalidate
+            # actual surface changes, not repetitions of the same state.
+            detached = await b.call_tool("detach_session", {})
+            assert not detached.isError
+            await rec_b.wait_count(2)
+            assert await public_tool_names(b) == base
+            repeated = await b.call_tool("detach_session", {})
+            assert not repeated.isError
+            assert await public_tool_names(b) == base
+            rec_b.changed = anyio.Event()
+            with anyio.move_on_after(0.25):
+                await rec_b.changed.wait()
+            assert rec_b.count == 2
+            assert rec_a.count == 2
+            attached = await b.call_tool(
+                "attach_session",
+                {
+                    "state_dir": info_b.state_dir,
+                    "project": info_b.project,
+                    "python_path": info_b.python,
+                },
+            )
+            assert not attached.isError
+            await rec_b.wait_count(3)
+            assert await public_tool_names(b) == base | {"list_notebooks"}
+            assert int(text(await b.call_tool("list_notebooks", {"value": 9}))) != pid_b
+            assert cb.runtime.info == info_b
+            assert rec_a.count == 2
+            assert (await a_invocations.read_text(encoding="utf-8")).splitlines() == ["'alpha'"]
+            assert (await b_invocations.read_text(encoding="utf-8")).splitlines() == ["7", "8", "9"]
+        for info in (info_a, info_b):
+            lease = SessionLease.acquire(Path(info.state_dir))
+            lease.close()
+
+
+@pytest.mark.anyio
+async def test_tool_invalidation_deduplicates_and_bounds_host_backpressure() -> None:
+    changes = ToolChangeNotifier()
+    surface = [Tool(name="one", inputSchema={"type": "object"})]
+    attempts = 0
+    began, timed_out, second = anyio.Event(), anyio.Event(), anyio.Event()
+
+    def tools() -> list[Tool]:
+        return surface
+
+    async def send() -> None:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            began.set()
+            try:
+                await anyio.sleep_forever()
+            finally:
+                timed_out.set()
+        else:
+            second.set()
+
+    async def foreign() -> None:
+        raise AssertionError
+
+    changes.bind(send, tools)
+    with pytest.raises(RuntimeError, match="context changed"):
+        changes.bind(foreign, tools)
+    async with anyio.create_task_group() as tasks:
+        _ = tasks.start_soon(changes.run)
+        changes.observe()  # no actual visible change
+        surface.append(Tool(name="two", inputSchema={"type": "object"}))
+        changes.observe()
+        with anyio.fail_after(1):
+            await began.wait()
+        # This transition is coalesced while the first host send is blocked.
+        # The caller can continue independently, and the sender still times out.
+        _ = surface.pop()
+        changes.observe()
+        changes.observe()
+        with anyio.fail_after(2):
+            await timed_out.wait()
+            await second.wait()
+        assert attempts == 2
+        tasks.cancel_scope.cancel()
+
+
+@pytest.mark.anyio
+async def test_closed_host_does_not_retry_or_switch_session() -> None:
+    changes = ToolChangeNotifier()
+    surface = [Tool(name="one", inputSchema={"type": "object"})]
+    calls = 0
+    reached = anyio.Event()
+
+    async def send() -> None:
+        nonlocal calls
+        calls += 1
+        reached.set()
+        raise anyio.BrokenResourceError
+
+    def tools() -> list[Tool]:
+        return surface
+
+    changes.bind(send, tools)
+    async with anyio.create_task_group() as tasks:
+        _ = tasks.start_soon(changes.run)
+        surface.clear()
+        changes.observe()
+        with anyio.fail_after(1):
+            await reached.wait()
+        # An actual invalidation must not revive a known closed host.
+        surface.append(Tool(name="next", inputSchema={"type": "object"}))
+        changes.observe()
+        await anyio.lowlevel.checkpoint()
+        assert calls == 1
+        tasks.cancel_scope.cancel()
+
+
+@pytest.mark.anyio
+async def test_notification_callback_or_snapshot_failure_never_cancels_owner(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    changes = ToolChangeNotifier()
+    surface = [Tool(name="one", inputSchema={"type": "object"})]
+    failed_snapshot = False
+    deliveries = 0
+    first, second = anyio.Event(), anyio.Event()
+
+    def tools() -> list[Tool]:
+        if failed_snapshot:
+            message = "unavailable synthetic discovery metadata"
+            raise ValueError(message)
+        return surface
+
+    async def send() -> None:
+        nonlocal deliveries
+        deliveries += 1
+        if deliveries == 1:
+            first.set()
+            message = "unexpected synthetic host callback failure"
+            raise ValueError(message)
+        second.set()
+
+    changes.bind(send, tools)
+    async with anyio.create_task_group() as tasks:
+        _ = tasks.start_soon(changes.run)
+        failed_snapshot = True
+        surface.clear()
+        changes.observe()  # no verified transition; owner must continue
+        failed_snapshot = False
+        changes.observe()
+        with anyio.fail_after(1):
+            await first.wait()
+        changes.observe()  # same surface cannot retry the failed message
+        surface.append(Tool(name="two", inputSchema={"type": "object"}))
+        changes.observe()
+        with anyio.fail_after(1):
+            await second.wait()
+        assert deliveries == 2
+        assert "Tool inventory change could not be evaluated." in caplog.text
+        assert "Tool inventory notification delivery failed." in caplog.text
+        assert "synthetic" not in caplog.text
+        tasks.cancel_scope.cancel()
+
+
+@pytest.mark.anyio
+async def test_initial_snapshot_failure_does_not_reject_host_or_fake_change(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    changes = ToolChangeNotifier()
+    surface = [Tool(name="one", inputSchema={"type": "object"})]
+    unavailable = True
+    deliveries = 0
+    delivered = anyio.Event()
+
+    def tools() -> list[Tool]:
+        if unavailable:
+            message = "synthetic initial snapshot unavailable"
+            raise ValueError(message)
+        return surface
+
+    async def send() -> None:
+        nonlocal deliveries
+        deliveries += 1
+        delivered.set()
+
+    # Binding is ancillary, so an unprovable snapshot must not reject a
+    # management operation. A later valid baseline must not fake a transition.
+    changes.bind(send, tools)
+    async with anyio.create_task_group() as tasks:
+        _ = tasks.start_soon(changes.run)
+        unavailable = False
+        changes.observe()
+        await anyio.lowlevel.checkpoint()
+        assert deliveries == 0
+        surface.clear()
+        changes.observe()
+        with anyio.fail_after(1):
+            await delivered.wait()
+        assert deliveries == 1
+        assert "Initial tool inventory could not be evaluated." in caplog.text
+        assert "synthetic" not in caplog.text
+        tasks.cancel_scope.cancel()
+
+
+async def _expect_no_new_notification(recorder: HostNotificationRecorder, count: int) -> None:
+    recorder.changed = anyio.Event()
+    with anyio.move_on_after(0.15):
+        await recorder.changed.wait()
+    assert recorder.count == count
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("via_cache_fill", [False, True])
+async def test_actual_host_list_baseline_and_internal_sdk_cache_fill(  # noqa: PLR0915
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    tmp_path: Path,
+    *,
+    via_cache_fill: bool,
+) -> None:
+    """A returned list proves the baseline; an internal cache fill cannot hide a change."""
+    surface_extra = False
+    discovery_fails = False
+    discovery_calls = 0
+    controllers: list[Controller] = []
+    original_snapshot = ToolChangeNotifier._snapshot  # pyright: ignore[reportPrivateUsage]
+    original_result = ToolChangeNotifier._result_snapshot  # pyright: ignore[reportPrivateUsage]
+    fail_next = True
+    fallback_calls = 0
+
+    class SurfaceController(Controller):
+        @override
+        def tools(self) -> list[Tool]:
+            nonlocal discovery_calls
+            discovery_calls += 1
+            if discovery_fails:
+                message = "synthetic bad discovery"
+                raise ValueError(message)
+            tools = super().tools()
+            if surface_extra:
+                tools.append(Tool(name="list_notebooks", inputSchema={"type": "object"}))
+            return tools
+
+    def capture(backend: BackendConnection, runtime: SessionManager) -> Controller:
+        controller = SurfaceController(backend, runtime)
+        controllers.append(controller)
+        return controller
+
+    def snapshot(tools: list[Tool]) -> tuple[str, ...]:
+        nonlocal fail_next
+        if fail_next:
+            fail_next = False
+            message = "synthetic ancillary serialization"
+            raise ValueError(message)
+        return original_snapshot(tools)
+
+    def result_snapshot(tools: list[Tool]) -> tuple[str, ...]:
+        nonlocal fallback_calls
+        fallback_calls += 1
+        return original_result(tools)
+
+    monkeypatch.setattr("jupyter_live_mcp.server.Controller", capture)
+    monkeypatch.setattr("jupyter_live_mcp.server.SessionManager", lambda: SessionManager(tmp_path))
+    # diff-guard-ok: actual SDK/production list path with ancillary snapshot faults.
+    monkeypatch.setattr(ToolChangeNotifier, "_snapshot", staticmethod(snapshot))
+    monkeypatch.setattr(ToolChangeNotifier, "_result_snapshot", staticmethod(result_snapshot))
+    recorder = HostNotificationRecorder()
+    base = {tool.name for tool in management_tools()}
+    async with host(recorder) as client:
+        # Exactly one list reaches the host despite the failed primary
+        # fingerprint. The independent SDK result captures that same baseline.
+        assert await public_tool_names(client) == base
+        assert discovery_calls == fallback_calls == 1
+        await _expect_no_new_notification(recorder, 0)
+
+        # No second list is necessary. A cache miss evaluates the changed
+        # surface through the same official handler; it cannot swallow the event.
+        surface_extra = True
+        if via_cache_fill:
+            rejected = await client.call_tool("list_notebooks", {})
+            assert rejected.isError
+        else:
+            controllers[0].tool_changes.observe()
+        assert discovery_calls == 2
+        await recorder.wait_count(1)
+        controllers[0].tool_changes.observe()
+        await _expect_no_new_notification(recorder, 1)
+        assert await public_tool_names(client) == base | {"list_notebooks"}
+
+        # Known B, failed optional observation, then a genuine returned A
+        # with its primary fingerprint failing again. The exact fallback
+        # records A, and a later return to B must not be suppressed.
+        surface_extra = False
+        discovery_fails = True
+        controllers[0].tool_changes.observe()
+        discovery_fails = False
+        fail_next = True
+        assert await public_tool_names(client) == base
+        assert fallback_calls == 2
+        await recorder.wait_count(2)
+        controllers[0].tool_changes.observe()
+        await _expect_no_new_notification(recorder, 2)
+        surface_extra = True
+        controllers[0].tool_changes.observe()
+        await recorder.wait_count(3)
+
+        # A fallback of the same actual surface is not a false transition.
+        fail_next = True
+        assert await public_tool_names(client) == base | {"list_notebooks"}
+        assert fallback_calls == 3
+        await _expect_no_new_notification(recorder, 3)
+        assert "synthetic" not in caplog.text
+
+
+@pytest.mark.anyio
+@pytest.mark.skipif(os.name != "posix", reason="POSIX-private actual toy backend and registry")
+@pytest.mark.parametrize("final_verified", [False, True])
+# diff-guard-ok: keep exact real SDK, owned saved session, provisional barrier and release together.
+async def test_actual_host_attach_never_advertises_or_admits_provisional_backend(  # noqa: C901,PLR0915
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, final_verified: bool
+) -> None:
+    """Only a completed attach exposes the notebook toolkit; failed attach has no fake event."""
+    entered, release, notebook_received = anyio.Event(), anyio.Event(), anyio.Event()
+    root = tmp_path / "owner-a"
+    controllers: list[Controller] = []
+    attached: list[CallToolResult] = []
+    notebook: list[CallToolResult] = []
+
+    class CrossingController(Controller):
+        @override
+        async def call(self, name: str, args: dict[str, JsonValue]) -> CallToolResult:
+            if name == "list_notebooks":
+                notebook_received.set()
+            return await super().call(name, args)
+
+    def capture(backend: BackendConnection, runtime: SessionManager) -> Controller:
+        controller = CrossingController(backend, runtime)
+        controllers.append(controller)
+        return controller
+
+    async def final_check(runtime: SessionManager) -> None:
+        assert runtime.info is not None
+        entered.set()
+        await release.wait()
+        if not final_verified:
+            message = "synthetic final generation mismatch"
+            raise SessionRuntimeError(message)
+
+    async def failed_repeat(_runtime: SessionManager) -> None:
+        message = "synthetic repeated verification failure"
+        raise SessionRuntimeError(message)
+
+    monkeypatch.setattr("jupyter_live_mcp.runtime.kernel_generation", fake_generation)
+    monkeypatch.setattr("jupyter_live_mcp.backend.StdioServerParameters", _toy_params)
+    monkeypatch.setattr("jupyter_live_mcp.runtime.SessionManager.ensure_generation", final_check)
+    monkeypatch.setattr("jupyter_live_mcp.server.Controller", capture)
+    monkeypatch.setattr("jupyter_live_mcp.server.SessionManager", lambda: SessionManager(root))
+    with peer() as fixture:
+        info, env = selected(root, fixture)
+
+        def selected_environment(_path: Path) -> EnvironmentInfo:
+            return env
+
+        monkeypatch.setattr("jupyter_live_mcp.controller.inspect_environment", selected_environment)
+        recorder = HostNotificationRecorder()
+        base = {tool.name for tool in management_tools()}
+        marker = anyio.Path(root / "notification-tool-invocations")
+        async with host(recorder) as client:
+            assert await public_tool_names(client) == base
+
+            async def attach() -> None:
+                attached.append(
+                    await client.call_tool(
+                        "attach_session",
+                        {
+                            "state_dir": info.state_dir,
+                            "project": info.project,
+                            "python_path": info.python,
+                        },
+                    )
+                )
+
+            async def pending_notebook() -> None:
+                notebook.append(
+                    await client.call_tool("list_notebooks", {"value": "after-final-check"})
+                )
+
+            async with anyio.create_task_group() as tasks:
+                _ = tasks.start_soon(attach)
+                try:
+                    with anyio.fail_after(10):
+                        await entered.wait()
+                    controller = controllers[0]
+                    assert controller.backend.ready
+                    assert controller.runtime.info == info
+                    assert "list_notebooks" in {tool.name for tool in controller.backend.tools}
+                    # The actual ready toy backend and saved record are
+                    # provisional until the final generation fence returns.
+                    assert await public_tool_names(client) == base
+                    await _expect_no_new_notification(recorder, 0)
+                    # An actual concurrent host call reaches Controller.call,
+                    # but the lock prevents operation admission before the fence.
+                    _ = tasks.start_soon(pending_notebook)
+                    with anyio.fail_after(10):
+                        await notebook_received.wait()
+                    assert not notebook
+                    assert not await marker.exists()
+                finally:
+                    release.set()
+            assert len(attached) == len(notebook) == 1
+            controller = controllers[0]
+            assert fixture.posts == fixture.gets == 0
+            if not final_verified:
+                assert attached[0].isError
+                assert notebook[0].isError
+                assert not await marker.exists()
+                assert not controller.backend.ready
+                assert controller.runtime.info is None
+                assert await public_tool_names(client) == base
+                await _expect_no_new_notification(recorder, 0)
+            else:
+                assert not attached[0].isError, text(attached[0])
+                assert not notebook[0].isError, text(notebook[0])
+                await recorder.wait_count(1)
+                assert await public_tool_names(client) == base | {"list_notebooks"}
+                assert (await marker.read_text(encoding="utf-8")).splitlines() == [
+                    "'after-final-check'"
+                ]
+                # Failed idempotent verification does not silently revoke a
+                # previously confirmed, existing selected owner or start another.
+                monkeypatch.setattr(
+                    "jupyter_live_mcp.runtime.SessionManager.ensure_generation", failed_repeat
+                )
+                repeated = await client.call_tool(
+                    "start_session", {"project": info.project, "python_path": info.python}
+                )
+                assert repeated.isError
+                assert controller.runtime.info == info
+                assert controller.backend.ready
+                assert await public_tool_names(client) == base | {"list_notebooks"}
+                await _expect_no_new_notification(recorder, 1)
+                detached = await client.call_tool("detach_session", {})
+                assert not detached.isError, text(detached)
+                await recorder.wait_count(2)
+                assert await public_tool_names(client) == base
+            assert await anyio.Path(info.token_file).exists()
+            SessionLease.acquire(Path(info.state_dir)).close()
+
+
+def test_sdk_list_fingerprint_matches_structural_tool_fields() -> None:
+    """The actual result and per-tool representations have one canonical meaning."""
+    # diff-guard-ok: exact actual SDK Tool objects, public JSON schema and metadata.
+    tools = [
+        *management_tools(),
+        Tool(
+            name="fixture",
+            title="한글",
+            description="canonical structure",
+            inputSchema={
+                "properties": {"amount": {"minimum": 0, "type": "integer"}},
+                "type": "object",
+            },
+            outputSchema={"type": "object", "additionalProperties": True},
+        ),
+    ]
+    primary = ToolChangeNotifier._snapshot  # pyright: ignore[reportPrivateUsage]
+    fallback = ToolChangeNotifier._result_snapshot  # pyright: ignore[reportPrivateUsage]
+    assert primary(tools) == fallback(tools)
+    # Field ordering inside an otherwise identical schema is not a change.
+    last = tools[-1].model_copy(
+        update={
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "amount": {
+                        "type": "integer",
+                        "minimum": 0,
+                    }
+                },
+            }
+        }
+    )
+    equivalent = [*tools[:-1], last]
+    assert primary(equivalent) == fallback(equivalent) == primary(tools)
+    assert primary(tools[:-1]) != fallback(tools)
+
+
+@pytest.mark.anyio
+async def test_actual_host_unknown_list_invalidates_conservatively_once(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, tmp_path: Path
+) -> None:
+    """Both fingerprints unavailable for a returned list require one generic invalidation."""
+    unavailable = True
+    surface_extra = False
+    controllers: list[Controller] = []
+    primary = ToolChangeNotifier._snapshot  # pyright: ignore[reportPrivateUsage]
+    fallback = ToolChangeNotifier._result_snapshot  # pyright: ignore[reportPrivateUsage]
+
+    class SurfaceController(Controller):
+        @override
+        def tools(self) -> list[Tool]:
+            tools = super().tools()
+            if surface_extra:
+                tools.append(Tool(name="list_notebooks", inputSchema={"type": "object"}))
+            return tools
+
+    def capture(backend: BackendConnection, runtime: SessionManager) -> Controller:
+        controller = SurfaceController(backend, runtime)
+        controllers.append(controller)
+        return controller
+
+    def primary_snapshot(tools: list[Tool]) -> tuple[str, ...]:
+        if unavailable:
+            message = "synthetic primary fingerprint failure"
+            raise ValueError(message)
+        return primary(tools)
+
+    def result_snapshot(tools: list[Tool]) -> tuple[str, ...]:
+        if unavailable:
+            message = "synthetic result fingerprint failure"
+            raise ValueError(message)
+        return fallback(tools)
+
+    monkeypatch.setattr("jupyter_live_mcp.server.Controller", capture)
+    monkeypatch.setattr("jupyter_live_mcp.server.SessionManager", lambda: SessionManager(tmp_path))
+    # diff-guard-ok: the actual host receives its list; only both notification fingerprints fail.
+    monkeypatch.setattr(ToolChangeNotifier, "_snapshot", staticmethod(primary_snapshot))
+    monkeypatch.setattr(ToolChangeNotifier, "_result_snapshot", staticmethod(result_snapshot))
+    recorder = HostNotificationRecorder()
+    base = {tool.name for tool in management_tools()}
+    async with host(recorder) as client:
+        assert await public_tool_names(client) == base
+        await _expect_no_new_notification(recorder, 0)
+        unavailable = False
+        controllers[0].tool_changes.observe()
+        await recorder.wait_count(1)
+        controllers[0].tool_changes.observe()
+        await _expect_no_new_notification(recorder, 1)
+
+        # The older proven A must not erase an actually returned but
+        # unverified B when the next valid server inventory is A again.
+        unavailable = True
+        surface_extra = True
+        assert await public_tool_names(client) == base | {"list_notebooks"}
+        await _expect_no_new_notification(recorder, 1)
+        unavailable = False
+        surface_extra = False
+        controllers[0].tool_changes.observe()
+        await recorder.wait_count(2)
+        controllers[0].tool_changes.observe()
+        assert await public_tool_names(client) == base
+        await _expect_no_new_notification(recorder, 2)
+        assert "Initial tool inventory could not be evaluated." in caplog.text
+        assert "Listed tool inventory could not be evaluated." in caplog.text
+        assert "synthetic" not in caplog.text
+
+
+@pytest.mark.anyio
+async def test_unknown_ancillary_snapshot_before_any_list_stays_silent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An attempted ancillary fingerprint alone is not a prior evaluated host list."""
+    changes = ToolChangeNotifier()
+    surface = [Tool(name="one", inputSchema={"type": "object"})]
+    unavailable = True
+    deliveries = 0
+    delivered = anyio.Event()
+    primary = ToolChangeNotifier._snapshot  # pyright: ignore[reportPrivateUsage]
+    fallback = ToolChangeNotifier._result_snapshot  # pyright: ignore[reportPrivateUsage]
+
+    def primary_snapshot(tools: list[Tool]) -> tuple[str, ...]:
+        if unavailable:
+            message = "synthetic observation failure"
+            raise ValueError(message)
+        return primary(tools)
+
+    def result_snapshot(tools: list[Tool]) -> tuple[str, ...]:
+        if unavailable:
+            message = "synthetic result failure"
+            raise ValueError(message)
+        return fallback(tools)
+
+    def tools() -> list[Tool]:
+        return surface
+
+    async def send() -> None:
+        nonlocal deliveries
+        deliveries += 1
+        delivered.set()
+
+    # The first bind is not an actual list handler; there is no earlier
+    # evaluated list whose fingerprint must conservatively be invalidated.
+    monkeypatch.setattr(ToolChangeNotifier, "_snapshot", staticmethod(primary_snapshot))
+    monkeypatch.setattr(ToolChangeNotifier, "_result_snapshot", staticmethod(result_snapshot))
+    changes.bind(send, tools)
+    async with anyio.create_task_group() as tasks:
+        _ = tasks.start_soon(changes.run)
+        unavailable = False
+        changes.observe()
+        with anyio.move_on_after(0.15):
+            await delivered.wait()
+        assert deliveries == 0
+        surface.append(Tool(name="two", inputSchema={"type": "object"}))
+        changes.observe()
+        with anyio.fail_after(1):
+            await delivered.wait()
+        assert deliveries == 1
+        tasks.cancel_scope.cancel()

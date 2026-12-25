@@ -23,7 +23,7 @@ codex mcp add jupyterLive -- jupyter-live-mcp serve
 
 ## 아키텍처
 
-컨트롤러는 `uv`가 관리하는 독립적인 도구 환경에서 동작하고 JupyterLab, 노트북 백엔드와 커널은 사용자가 명시적으로 선택한 Python을 사용합니다. 세션 선택 및 인증된 루프백 접근은 노트북 작업과 구분됩니다. 연결별 감독 작업은 내부 백엔드의 전송 장애를 감지하고 새 백엔드나 커널을 만들지 않은 채 기존 연결을 정리합니다. 실행 영수증은 일반 노트북 실행과 분리된 선택형 기능입니다. 관리 문서 프로필은 비공개 출처 검증과 소유권 경계를 마련하며, 공개 문서 재연결을 자동화하는 기능은 아직 제공하지 않습니다. `session_info`는 토큰 내용이 아닌 깨끗한 URL과 토큰 파일 경로를 반환합니다. 지원되는 경우 호스트가 브라우저를 열며 MCP 서버가 직접 여는 것은 아닙니다.
+컨트롤러는 `uv`가 관리하는 독립적인 도구 환경에서 동작하고 JupyterLab, 노트북 백엔드와 커널은 사용자가 명시적으로 선택한 Python을 사용합니다. 세션 선택 및 인증된 루프백 접근은 노트북 작업과 구분됩니다. 직접 연결과 인증된 각 릴레이 연결은 독립적인 MCP Server 인스턴스, 검증 캐시와 컨트롤러를 사용합니다. 연결별 감독 작업은 내부 백엔드의 전송 장애를 감지하고 새 백엔드나 커널을 만들지 않은 채 기존 연결을 정리합니다. 별도의 제한된 알림 작업은 실제 제공 도구가 바뀌면 그 연결의 MCP 호스트에만 알립니다. 실행 영수증은 일반 노트북 실행과 분리된 선택형 기능입니다. 관리 문서 프로필은 비공개 출처 검증과 소유권 경계를 마련하며, 공개 문서 재연결을 자동화하는 기능은 아직 제공하지 않습니다. `session_info`는 토큰 내용이 아닌 깨끗한 URL과 토큰 파일 경로를 반환합니다. 지원되는 경우 호스트가 브라우저를 열며 MCP 서버가 직접 여는 것은 아닙니다.
 
 ```mermaid
 flowchart TB
@@ -33,8 +33,8 @@ flowchart TB
         Browser["JupyterLab browser<br/>Host credential workflow"]
     end
     subgraph ToolEnv["uv-managed tool environment"]
-        Relay["Optional authenticated relay / daemon<br/>Private endpoint / capability<br/>One controller per connection"]
-        Controller["Jupyter Live MCP controller<br/>Environment, session, notebook routing"]
+        Relay["Optional authenticated relay / daemon<br/>Private endpoint / capability<br/>Preloaded imports"]
+        Controller["MCP Server / Controller per connection<br/>Own tool cache / bounded notifier<br/>Environment, session, notebook routing"]
         Supervisor["Backend loss supervisor<br/>Fence, drain, retire"]
         Receipts["Opt-in receipt state machine<br/>Known UID / UNKNOWN"]
         CLI["Local session / daemon CLI<br/>Explicit status and stop"]
@@ -55,9 +55,9 @@ flowchart TB
 
     User -->|"Select tasks / Python"| Codex
     User -->|"Explicit session / daemon admin"| CLI
-    Codex -->|"Direct MCP / stdio"| Controller
-    Codex -->|"Optional MCP / stdio"| Relay
-    Relay -->|"Independent lifecycle"| Controller
+    Codex <-->|"Direct MCP / stdio, invalidations"| Controller
+    Codex <-->|"Optional MCP / stdio"| Relay
+    Relay <-->|"Per-connection MCP / notifications"| Controller
     Codex -->|"Clean URL / token-file path"| Browser
 
     Controller <-->|"MCP / stdio"| Backend
@@ -65,7 +65,7 @@ flowchart TB
     Browser <-->|"Independent HTTP / WS"| Server
     Backend <-->|"Authenticated HTTP / WS"| Server
     Backend -->|"Transport loss"| Supervisor
-    Supervisor -->|"Fence / retire, no replacement"| Controller
+    Supervisor -->|"Fence / retire, notify; no replacement"| Controller
     Supervisor -->|"Known UID observation only"| Receipts
     Controller <-->|"Explicit tracked submit / read"| Receipts
     Receipts <-->|"Durable evidence"| Ledger
@@ -103,7 +103,7 @@ jupyter-live-mcp daemon-status
 jupyter-live-mcp stop-daemon
 ```
 
-릴레이와 데몬은 비공개 인증값 자체를 전송하지 않고 루프백에서 상호 인증한 뒤 프로젝트 및 MCP 데이터를 교환합니다. 동일한 도구 인터프리터·소스 버전·상속된 도구 환경(셸 내부 상태 변수 제외)에서만 데몬을 재사용합니다. 각 연결은 릴레이의 작업 디렉터리를 사용하며 데몬 프로세스 전체의 작업 디렉터리는 변경하지 않습니다. 도구 환경이나 코드 버전이 달라지면 직접 `serve`를 실행하거나 연결이 없는 데몬을 명시적으로 종료한 뒤 재연결해야 합니다. `stop-daemon`은 연결된 클라이언트가 있으면 종료를 거부하며, 데몬 자체는 15분간 연결이 없으면 자동 종료됩니다. 어느 경우에도 Jupyter 서버나 커널은 종료되지 않습니다. 재연결 시에는 기존과 같이 검증된 세션을 명시적으로 선택해야 합니다. 이 모드는 컨트롤러만 미리 로드하며, MCP 백엔드는 각 연결의 수명에 따릅니다. 미리 로드하는 기능 자체는 실행 중인 일반 요청을 영속적으로 보존하지 않습니다. 선택형 실행 영수증은 별도의 기능입니다. Windows에서는 기존 직접 `serve`를 사용합니다.
+릴레이와 데몬은 비공개 인증값 자체를 전송하지 않고 루프백에서 상호 인증한 뒤 프로젝트 및 MCP 데이터를 교환합니다. 동일한 도구 인터프리터·소스 버전·상속된 도구 환경(셸 내부 상태 변수 제외)에서만 데몬을 재사용합니다. 각 연결은 릴레이의 작업 디렉터리를 사용하며 데몬 프로세스 전체의 작업 디렉터리는 변경하지 않습니다. 도구 환경이나 코드 버전이 달라지면 직접 `serve`를 실행하거나 연결이 없는 데몬을 명시적으로 종료한 뒤 재연결해야 합니다. `stop-daemon`은 연결된 클라이언트가 있으면 종료를 거부하며, 데몬 자체는 15분간 연결이 없으면 자동 종료됩니다. 어느 경우에도 Jupyter 서버나 커널은 종료되지 않습니다. 재연결 시에는 기존과 같이 검증된 세션을 명시적으로 선택해야 합니다. 데몬은 도구 모듈을 미리 로드하며 SDK Server나 도구 검증 캐시를 공유하지 않습니다. 인증된 릴레이마다 독립적인 Server, 컨트롤러, 검증 캐시와 알림 작업을 생성하며 MCP 백엔드 수명도 각 연결에 따릅니다. 미리 로드하는 기능 자체는 실행 중인 일반 요청을 영속적으로 보존하지 않습니다. 선택형 실행 영수증은 별도의 기능입니다. Windows에서는 기존 직접 `serve`를 사용합니다.
 
 ## Python 환경
 
@@ -150,7 +150,7 @@ jupyter-live-mcp stop --state-dir /path/to/session
 
 ## 환경·세션·영수증 관리 도구
 
-도구 목록은 연결 상태에 따라 달라집니다. 환경 선택 전, 연결 해제 후 또는 백엔드 장애 시 관리·영수증 도구는 남고, 노트북 도구는 백엔드가 연결되어 있을 때만 제공됩니다. 사용할 수 없는 노트북 작업 호출은 거부합니다. 세션 선택이나 연결 장애 후에는 도구 목록을 다시 확인하세요. 이 버전은 자동 백엔드 정리 시 도구 목록 변경 알림을 아직 전송하지 않습니다. 새 연결에서는 기존 세션을 명시적으로 검증해 연결해야 하며, 연결 실패를 새 세션 생성으로 바꾸지 않습니다.
+환경 선택 전, 연결 해제 후 또는 백엔드 장애 시에도 관리·영수증 도구는 목록에 남습니다. 노트북 도구는 선택한 환경이 검증되고 백엔드 초기화가 완료되어 정상인 동안에만 제공됩니다. 확인된 전송 장애가 감지되면 기존 호출을 정리하는 중에도 새 목록에서 노트북 도구를 즉시 제외합니다. 기존 목록 캐시로 호출하더라도 사용할 수 없는 노트북 작업은 거부합니다. 명시적인 세션 작업 또는 자동 백엔드 정리로 실제 도구 목록의 변경이 확인되면 해당 초기화된 MCP 연결에만 표준 `notifications/tools/list_changed` 알림을 예약합니다. 평가된 도구 목록의 지문을 두 방식 모두 계산할 수 없으면 다음에 목록을 검증했을 때 정확히 무엇이 바뀌었는지 단정하지 않고 보수적인 갱신 알림을 한 번 예약합니다. 다른 연결에 전파하지 않으며, 알림 작업은 영수증 복구와 독립적으로 제한된 시간 동안 수행됩니다. 노트북 작업을 다시 실행하거나 새 백엔드를 시작하지 않습니다. 호스트 연결 종료, 전송 시간 초과 또는 클라이언트가 알림을 처리하지 않는 경우 전달이나 UI 갱신을 보장하지 않습니다. 필요하면 목록을 명시적으로 갱신합니다. 새 연결에서는 기존 세션을 명시적으로 검증해 연결해야 하며, 연결 실패를 새 세션 생성으로 바꾸지 않습니다.
 
 | 도구 | 입력 | 기능 |
 | --- | --- | --- |
