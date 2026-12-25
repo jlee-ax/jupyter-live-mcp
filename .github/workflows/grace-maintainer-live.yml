@@ -37,7 +37,7 @@ jobs:
           [[ "$GITHUB_REPOSITORY" == jlee-ax/jupyter-live-mcp ]]
           dir="$RUNNER_TEMP/grace-live-trusted"
           mkdir -m 700 -- "$dir"
-          for file in grace-approval-gate.cjs grace-merge-gate.cjs grace-candidate-gate.cjs grace-live-runner.cjs; do
+          for file in grace-approval-gate.cjs grace-merge-gate.cjs grace-candidate-gate.cjs grace-live-runner.cjs grace-reviewer-publisher.cjs; do
             curl --fail --silent --show-error --max-time 30 \
               --header "Authorization: Bearer $GH_TOKEN" \
               --header "Accept: application/vnd.github.raw+json" \
@@ -72,7 +72,7 @@ jobs:
           [[ "$GITHUB_REPOSITORY" == jlee-ax/jupyter-live-mcp ]]
           dir="$RUNNER_TEMP/grace-live-trusted"
           mkdir -m 700 -- "$dir"
-          for file in grace-approval-gate.cjs grace-merge-gate.cjs grace-candidate-gate.cjs grace-live-runner.cjs; do
+          for file in grace-approval-gate.cjs grace-merge-gate.cjs grace-candidate-gate.cjs grace-live-runner.cjs grace-reviewer-publisher.cjs; do
             curl --fail --silent --show-error --max-time 30 \
               --header "Authorization: Bearer $GH_TOKEN" \
               --header "Accept: application/vnd.github.raw+json" \

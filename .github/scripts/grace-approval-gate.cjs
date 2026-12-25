@@ -10,7 +10,7 @@ const ROOT = '/repos/' + REPO;
 const CI_ID = 466436409;
 const CI_PATH = '.github/workflows/ci.yml';
 // Audited CI definition. A deliberate CI change requires separate review.
-const CI_BLOB = 'ec0c7ab19aaa6b23fac512164ea6fd98426ae1ef';
+const CI_BLOB = 'c6b91e0f27002ecd84fe9e6fe5e28c886c5d67b7';
 const TTL_MS = 15 * 60 * 1000;
 const SHA = /^[a-f0-9]{40}$/;
 const JOBS = ['quality', 'integration'];
@@ -45,9 +45,10 @@ const VALIDATOR_STEPS = [
   'Run node --version && node --test .github/scripts/grace-approval-gate.test.cjs',
 ];
 const PROTECTED_BLOBS = Object.freeze({
-  ".github/workflows/ci.yml": "ec0c7ab19aaa6b23fac512164ea6fd98426ae1ef",
+  ".github/workflows/ci.yml": "c6b91e0f27002ecd84fe9e6fe5e28c886c5d67b7",
   "uv.lock": "a948450ec67747fe5f1b418670953f5a5b168562",
   "ci/integration-requirements.in": "d6458a2294ea63ffee432b0d23e1ae434b95a6fa",
+  "ci/test_integration_inventory.py": "8062645b354e9964ecdd5e062627e9554ebf28b5",
   "ci/integration-requirements.txt": "4ea4a1fe8fffdeeaf510a4d4f29c97078a87ab3f",
   "pyproject.toml": "c29f8856baba7aadcea1cfebebccfbfe511e7cff",
   ".github/workflows/grace-approval-validator-tests.yml": "29166fe7a5d962be2769d34ae7bbac4a31cb0732"
@@ -219,7 +220,7 @@ async function validate({ env, event, get, now = Date.now, verb = 'validate' }) 
   await readComment();
   const pr = await read(prPath);
   checkPR(pr, cmd);
-  let candidate, creationReceipt;
+  let candidate, creationReceipt, synthetic, reviewProof;
   if (merge) {
     mergeChecks.checkBotPR(pr);
     candidate = mergeChecks.parseCandidateBody(pr.body, cmd);
@@ -237,6 +238,7 @@ async function validate({ env, event, get, now = Date.now, verb = 'validate' }) 
     mergeChecks.checkBotAuthor(await read('/commits/' + cmd.head), cmd, candidate);
     await mergeChecks.verifyCandidateTreeProof(get, cmd, candidate, comparison.files);
     creationReceipt = await mergeChecks.readCreationReceipt(read, pr, cmd, candidate, event.comment);
+    synthetic = await mergeChecks.verifySynthetic(read, pr, cmd, candidate.tree);
     await mergeChecks.checkRules(read);
   }
   for (const sha of [cmd.base, cmd.head]) {
@@ -293,16 +295,19 @@ async function validate({ env, event, get, now = Date.now, verb = 'validate' }) 
     requireEvidence(lastReceipt.id === creationReceipt.id && lastReceipt.body === creationReceipt.body
       && lastReceipt.created_at === creationReceipt.created_at
       && lastReceipt.updated_at === creationReceipt.updated_at, 'CREATION_RECEIPT_CHANGED');
+    requireEvidence(await mergeChecks.verifySynthetic(read, lastPR, cmd, candidate.tree)===synthetic,'SYNTHETIC_MERGE_CHANGED');
+    reviewProof = await mergeChecks.readIndependentReview(read,lastPR,cmd,candidate,event.comment,checkedJobs,now);
   }
   requireEvidence(lastPR.id === pr.id && lastPR.head.ref === pr.head.ref, 'PR_CHANGED');
   await checkBranch(await read('/branches/main'), cmd.base, 'main');
   await readComment();
+  if(merge)mergeChecks.freshMergeReview(reviewProof,event.comment,now());
   return { result: NOT_MERGED, repo: REPO, pr: cmd.pr, head: cmd.head, base: cmd.base,
     method: cmd.method, ciRunId: run.id, ciRunAttempt: run.run_attempt,
     jobs: merge ? [...JOBS, ...VALIDATOR_JOBS] : JOBS, mergeEnabled: false,
     ...(merge ? { validatorRunId: validatorRun.id, validatorRunAttempt: validatorRun.run_attempt,
       candidateBranch: pr.head.ref, commentId: event.comment.id,
-      tree: candidate.tree, manifest: candidate.manifest, creationReceiptId: creationReceipt.id, validatorWorkflowId: validatorId } : {}) };
+      tree: candidate.tree, manifest: candidate.manifest, synthetic, reviewProof, creationReceiptId: creationReceipt.id, validatorWorkflowId: validatorId } : {}) };
 }
 
 function makeGithubGet(token, request = fetch) {
@@ -324,6 +329,8 @@ function makeGithubGet(token, request = fetch) {
       signal: AbortSignal.timeout(15000),
     });
     requireEvidence(response.ok, 'API_READ_FAILED');
+    if (new URL('https://api.github.com'+path).searchParams.get('per_page')==='100')
+      requireEvidence(response.headers?.get('link')===null,'API_COMPLETE_LIST_PAGINATED');
     return response.json();
   };
 }
@@ -341,5 +348,6 @@ async function main() {
 }
 
 module.exports = { validate, parseCommand, makeGithubGet, GateError, requireEvidence, NOT_MERGED,
+  checkPR, checkBranch, checkCIRun, checkCIJobs, validatorIdentity,
   constants: { ROOT, REPO_ID, OWNER_ID, CI_ID, CI_PATH, CI_BLOB, JOBS, STEPS, TTL_MS, VALIDATOR_ID, VALIDATOR_PATH, VALIDATOR_BLOB, VALIDATOR_JOBS, VALIDATOR_STEPS, PROTECTED_BLOBS, VALIDATOR_FILENAME } };
 if (require.main === module) main();
