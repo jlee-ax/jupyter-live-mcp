@@ -18,17 +18,29 @@ const APP_SLUG = 'grace-reviewer';
 const INSTALLATION_ID = 197035607;
 const BOT_ID = 373222178;
 const BOT_LOGIN = APP_SLUG + '[bot]';
-// Owner-verified registration; the App JWT's installation list has no repository set.
-const REGISTRATION = Object.freeze({ visibility:'private', app_id:APP_ID, app_slug:APP_SLUG,
-  owner_id:OWNER_ID, installation_id:INSTALLATION_ID, repository_selection:'selected', webhook_active:false,
-  repository_ids:Object.freeze([RID,1428589405,1452998752]) });
+// Explicit versioned owner-governed registration policy. The recorded UI
+// observation is historical intent, not a current machine-verifiable claim.
+const PERMISSIONS = Object.freeze({ contents:'read', pull_requests:'write', metadata:'read' });
+const MEMBERSHIP_PERMISSIONS = Object.freeze({metadata:'read'});
+const POLICY_REPOSITORIES = Object.freeze([
+  Object.freeze({id:RID,full_name:REPO}),
+  Object.freeze({id:1428589405,full_name:'jlee-ax/codex-memory-agent'}),
+  Object.freeze({id:1452998752,full_name:'jlee-ax/AI-Olympiad'})
+]);
+const REGISTRATION_POLICY = Object.freeze({schema:1,epoch:1,observed_at:'2026-12-25T13:48:00Z',
+  app_id:APP_ID,app_slug:APP_SLUG,owner_id:OWNER_ID,owner_login:OWNER,
+  installation_id:INSTALLATION_ID,bot_id:BOT_ID,visibility:'private',webhook_active:false,
+  oauth_on_install:false,device_flow_enabled:false,repository_selection:'selected',
+  repository_permissions:PERMISSIONS,repositories:POLICY_REPOSITORIES});
+const MEMBERSHIP_REPOSITORIES = '/installation/repositories?per_page=100';
+const MEMBERSHIP_AMBIGUOUS=Symbol('ambiguous-membership-mint');
+const TOKEN_MAX_AGE=65*60*1000;
 const APP_INSTALLATIONS = '/app/installations?per_page=100&page=1';
 const PUBLIC_CONTROL = '/apps/github-actions';
 const PUBLIC_LOOKUP = '/apps/'+APP_SLUG;
 const REVIEW_WORKFLOW_ID = 467087077;
 const REVIEW_WORKFLOW_PATH = '.github/workflows/grace-reviewer-live.yml';
 const PROOF_TTL = 2 * 60 * 1000;
-const PERMISSIONS = Object.freeze({ contents: 'read', pull_requests: 'write', metadata: 'read' });
 const MODE = { APPROVE: 'APPROVED', REQUEST_CHANGES: 'CHANGES_REQUESTED' };
 const TTL = 15 * 60 * 1000;
 const REVIEW_TTL = 24 * 60 * 60 * 1000;
@@ -36,12 +48,13 @@ const SHA = /^[a-f0-9]{40}$/;
 const DIGEST = /^[a-f0-9]{64}$/;
 const NONCE = /^[a-f0-9]{32}$/;
 const PACKET_KEYS = ['schema','repo','pr','head','base','tree','reviewer','mode','verdict',
-  'reviewed_at','evidence_sha256','findings','body','workflow_runs','nonce','registration'];
+  'reviewed_at','evidence_sha256','findings','body','workflow_runs','nonce','registration_policy_sha256'];
 const COMMAND = /^\/grace-reviewer publish digest=([a-f0-9]{64}) packet=([A-Za-z0-9_-]{1,20000})$/;
 const RESUME = /^\/grace-reviewer resume digest=([a-f0-9]{64}) packet=([A-Za-z0-9_-]{1,4000})$/;
-const RESUME_KEYS=['schema','repo','pr','original_comment','original_digest','prior_run','nonce','registration'];
+const RESUME_KEYS=['schema','repo','pr','original_comment','original_digest','prior_run','nonce','registration_policy_sha256'];
+const LEGACY_RESUME_KEYS=RESUME_KEYS.map(k=>k==='registration_policy_sha256'?'registration':k);
 const SAFE_TEXT = text => typeof text === 'string' && !/[\x00-\x08\x0b-\x1f\x7f]/.test(text) &&
-  !/-----BEGIN [A-Z ]*PRIVATE KEY-----|\bgh[pousr]_[A-Za-z0-9]{24,}|\bgithub_pat_[A-Za-z0-9_]{24,}/.test(text);
+  !/-----BEGIN [A-Z ]*PRIVATE KEY-----|\bgh[pousr]_[A-Za-z0-9]{24,}|\bgithub_pat_[A-Za-z0-9_]{24,}|\bghs_[0-9]{1,20}_[A-Za-z0-9_.-]{20,}/.test(text);
 class ReviewError extends Error {
   constructor(code,diagnostic){super(code);if(diagnostic)this.diagnostic=diagnostic;}
 }
@@ -60,19 +73,25 @@ function canonical(obj) {
 }
 const encode = obj => JSON.stringify(canonical(obj));
 const hash = bytes => crypto.createHash('sha256').update(bytes).digest('hex');
+const REGISTRATION_POLICY_SHA256=hash(Buffer.from(encode(REGISTRATION_POLICY),'utf8'));
+function requirePolicyReference(p){
+  requireReview(hex(p?.registration_policy_sha256,DIGEST)&&
+    p.registration_policy_sha256===REGISTRATION_POLICY_SHA256,'REGISTRATION_POLICY_CONFLICT');
+}
+function sameMembershipPermissions(p){return exact(p,['metadata'])&&p.metadata==='read';}
+function opaqueToken(t){return typeof t==='string'&&t.length>0&&t.length<=4096&&/^[!-~]+$/.test(t);}
 function samePermissions(p) {
   return exact(p, Object.keys(PERMISSIONS)) && Object.keys(PERMISSIONS).every(k => p[k] === PERMISSIONS[k]);
 }
 function validatePacket(p, commandTimestamp, now) {
-  requireReview(exact(p, PACKET_KEYS) && p.schema === 2 && p.repo === REPO && id(p.pr) &&
+  requireReview(exact(p, PACKET_KEYS) && p.schema === 3 && p.repo === REPO && id(p.pr) &&
     hex(p.head,SHA) && hex(p.base,SHA) && p.head !== p.base && hex(p.tree,SHA) &&
     p.reviewer === 'gpt-6.2-astra-ultra' && ['routine','setup'].includes(p.mode) &&
     Object.hasOwn(MODE,p.verdict) && hex(p.evidence_sha256,DIGEST) && hex(p.nonce,NONCE),
   'PACKET_FIELDS_OR_IDENTITY');
-  // The immutable, authenticated owner comment attests the separately checked
-  // registration. An omitted API field is not inferred to be private.
-  requireReview(exact(p.registration,Object.keys(REGISTRATION)) &&
-    encode(p.registration)===encode(REGISTRATION),'OWNER_REGISTRATION_ATTESTATION');
+  // The owner dispatch references the immutable reviewed registration policy;
+  // it does not assert that a fresh security-settings UI was inspected.
+  requirePolicyReference(p);
   const stamp = Date.parse(p.reviewed_at);
   requireReview(typeof p.reviewed_at === 'string' && Number.isFinite(stamp) &&
     new Date(stamp).toISOString() === p.reviewed_at &&
@@ -104,14 +123,21 @@ function parse(body,createdAt,now){
   const d=decodeCommand(body,COMMAND);validatePacket(d.object,githubStamp(createdAt),now);
   return {...d.object,digest:d.digest};
 }
-function parseResume(body){
+// Legacy/cross-policy canonical resume packets remain evidence of previous
+// authorization attempts. They must never be executed under a new policy.
+function parseHistoricalResume(body){
   const d=decodeCommand(body,RESUME),p=d.object;
-  requireReview(exact(p,RESUME_KEYS)&&p.schema===1&&p.repo===REPO&&id(p.pr)&&
-    id(p.original_comment)&&hex(p.original_digest,DIGEST)&&id(p.prior_run)&&hex(p.nonce,NONCE),
-  'RESUME_FIELDS_OR_IDENTITY');
-  requireReview(exact(p.registration,Object.keys(REGISTRATION))&&encode(p.registration)===encode(REGISTRATION),
-    'OWNER_REGISTRATION_ATTESTATION');
+  requireReview(((p?.schema===2&&exact(p,RESUME_KEYS)&&hex(p.registration_policy_sha256,DIGEST))||
+    (p?.schema===1&&exact(p,LEGACY_RESUME_KEYS)&&p.registration&&typeof p.registration==='object'&&!Array.isArray(p.registration)))&&
+    p.repo===REPO&&id(p.pr)&&id(p.original_comment)&&hex(p.original_digest,DIGEST)&&id(p.prior_run)&&hex(p.nonce,NONCE),
+    'RESUME_FIELDS_OR_IDENTITY');
   return {...p,digest:d.digest};
+}
+function parseResume(body){
+  const p=parseHistoricalResume(body);
+  requireReview(p.schema===2,'RESUME_FIELDS_OR_IDENTITY');
+  requirePolicyReference(p);
+  return p;
 }
 function owner(u) { return u?.id === OWNER_ID && u.login === OWNER; }
 function githubStamp(s){
@@ -370,7 +396,7 @@ async function verifyDispatchHistory(read,event,p,context) {
     if(c.id===event.comment.id||!owner(c.user)||typeof c.body!=='string')continue;
     if(context.recovery&&c.id===context.original.id)continue;
     if(c.body.startsWith('/grace-reviewer resume ')){
-      let prior;try{prior=parseResume(c.body);}catch{if(context.recovery)throw new ReviewError('RESUME_HISTORY_UNCERTAIN');continue;}
+      let prior;try{prior=parseHistoricalResume(c.body);}catch{if(context.recovery)throw new ReviewError('RESUME_HISTORY_UNCERTAIN');continue;}
       requireReview(prior.original_digest!==p.digest&&(!context.recovery||
         (prior.original_comment!==context.original.id&&prior.nonce!==context.recovery.nonce)),
         'EARLIER_RESUME_DO_NOT_REPEAT');
@@ -489,9 +515,59 @@ function diagnostic(method,path,status,headers){
   const throttle=(status===403||status===429)&&(remaining===0||retryAfter!==null);
   return {route,status,rateLimited:throttle,rateLimit:limit,remaining,reset,retryAfter};
 }
+// Inspect keys in a JSON document already validated by JSON.parse. Decoding
+// key strings catches escape-equivalent duplicates; never regex across JSON
+// strings. Limit nested depth and body bytes separately; an uninspectable mint
+// is uncertain, not authorization to invent a token.
+function inspectMembershipKeys(text){
+  let i=0,duplicate=false,duplicateToken=false;
+  const ws=()=>{while(i<text.length&&/[ \t\r\n]/.test(text[i]))i++;};
+  function string(){
+    const start=i++;
+    while(i<text.length){const ch=text[i++];if(ch==='\\'){i++;continue;}
+      if(ch==='"')return JSON.parse(text.slice(start,i));}
+    throw new ReviewError('MEMBERSHIP_JSON_UNINSPECTABLE');
+  }
+  function value(depth){
+    requireReview(depth<=64,'MEMBERSHIP_JSON_UNINSPECTABLE');ws();
+    const ch=text[i];
+    if(ch==='{'){
+      i++;ws();const keys=new Set();
+      if(text[i]==='}'){i++;return;}
+      for(;;){
+        requireReview(text[i]==='"','MEMBERSHIP_JSON_UNINSPECTABLE');
+        const key=string();
+        if(keys.has(key)){duplicate=true;if(depth===0&&key==='token')duplicateToken=true;}
+        keys.add(key);ws();requireReview(text[i++]===':','MEMBERSHIP_JSON_UNINSPECTABLE');
+        value(depth+1);ws();if(text[i]==='}'){i++;return;}
+        requireReview(text[i++]===',','MEMBERSHIP_JSON_UNINSPECTABLE');ws();
+      }
+    }
+    if(ch==='['){
+      i++;ws();if(text[i]===']'){i++;return;}
+      for(;;){value(depth+1);ws();if(text[i]===']'){i++;return;}
+        requireReview(text[i++]===',','MEMBERSHIP_JSON_UNINSPECTABLE');}
+    }
+    if(ch==='"'){string();return;}
+    const start=i;while(i<text.length&&!/[\t\r\n ,}\]]/.test(text[i]))i++;
+    requireReview(i>start,'MEMBERSHIP_JSON_UNINSPECTABLE');
+  }
+  value(0);ws();requireReview(i===text.length,'MEMBERSHIP_JSON_UNINSPECTABLE');
+  return {duplicate,duplicateToken};
+}
 function makeRequest(http=fetch,phaseProvider=()=>'UNSPECIFIED') {
   const deadline=Date.now()+4*60*1000;
-  return async(method,path,token,data)=>{
+  // Tokens observed from the metadata mint remain classified for this
+  // process, including after revocation: no fall-through to a generic route.
+  const membershipTokens=new Set(),retiredMembershipTokens=new Set();
+  let membershipMintPending=false;
+  return async(method,path,token,data,role)=>{
+    const memberRoute=(method==='GET'&&path===MEMBERSHIP_REPOSITORIES)||
+      (method==='DELETE'&&path==='/installation/token');
+    const credentialDigest=opaqueToken(token)?hash(Buffer.from(token,'utf8')):null;
+    const membership=membershipTokens.has(credentialDigest)||retiredMembershipTokens.has(credentialDigest)||role==='membership';
+    if(role!==undefined||membership)requireReview(role==='membership'&&memberRoute&&
+      membershipTokens.has(credentialDigest)&&!retiredMembershipTokens.has(credentialDigest),'MEMBERSHIP_TOKEN_ROUTE_DENIED');
     const anonymous=method==='GET'&&(path===PUBLIC_CONTROL||path===PUBLIC_LOOKUP);
     const allowedGet=method==='GET' && (
       path==='/app' || path===APP_INSTALLATIONS || path==='/app/installations/'+INSTALLATION_ID ||
@@ -503,12 +579,15 @@ function makeRequest(http=fetch,phaseProvider=()=>'UNSPECIFIED') {
     const allowedDelete=method==='DELETE'&&path==='/installation/token';
     requireReview(anonymous||allowedGet||allowedPost||allowedDelete,'REVIEWER_ROUTE_DENIED');
     if(anonymous)requireReview(token===undefined,'PUBLIC_PROBE_CREDENTIAL_DENIED');
-    else requireReview(typeof token==='string'&&token.length>0&&!/[\r\n]/.test(token),'API_CREDENTIAL_MISSING');
+    else requireReview(opaqueToken(token),'API_CREDENTIAL_MISSING');
+    let metadataMint=false;
     if(allowedPost){
       if(path.includes('/access_tokens')){
-        requireReview(exact(data,['repository_ids','permissions'])&&Array.isArray(data.repository_ids)&&
-          data.repository_ids.length===1&&data.repository_ids[0]===RID&&samePermissions(data.permissions),
-        'TOKEN_MINT_SCOPE_INVALID');
+        metadataMint=exact(data,['permissions'])&&sameMembershipPermissions(data.permissions);
+        const jupyterMint=exact(data,['repository_ids','permissions'])&&Array.isArray(data.repository_ids)&&
+          data.repository_ids.length===1&&data.repository_ids[0]===RID&&samePermissions(data.permissions);
+        requireReview(metadataMint||jupyterMint,'TOKEN_MINT_SCOPE_INVALID');
+        requireReview(!membershipMintPending&&membershipTokens.size===0,'MEMBERSHIP_TOKEN_NOT_REVOKED');
       }else{
         requireReview(exact(data,['event','body','commit_id'])&&Object.hasOwn(MODE,data.event)&&
           hex(data.commit_id,SHA)&&typeof data.body==='string','REVIEW_POST_BODY_INVALID');
@@ -518,6 +597,9 @@ function makeRequest(http=fetch,phaseProvider=()=>'UNSPECIFIED') {
     const phase=phaseProvider();
     const details=(status,headers)=>({phase,...diagnostic(method,path,status,headers)});
     let response;
+    // A lost/malformed metadata mint response may have created a token. Do
+    // not permit another mint in this transport instance while it is unknown.
+    if(metadataMint)membershipMintPending=true;
     try {
       response=await http('https://api.github.com'+path,{method,redirect:'error',
         headers:{...(anonymous?{}:{Authorization:'Bearer '+token}),Accept:'application/vnd.github+json',
@@ -543,14 +625,42 @@ function makeRequest(http=fetch,phaseProvider=()=>'UNSPECIFIED') {
     // contradictory (even empty) Link header; never follow arbitrary pages.
     if(allowedGet&&/[?&]per_page=100(?:&|$)/.test(path))
       requireReview(response.headers.get('link')===null,'REVIEWER_LIST_INCOMPLETE_'+routeClass(method,path));
-    if(allowedDelete||path===PUBLIC_LOOKUP)return null;
+    if(allowedDelete){
+      if(membershipTokens.has(credentialDigest)){membershipTokens.delete(credentialDigest);retiredMembershipTokens.add(credentialDigest);}
+      return null;
+    }
+    if(path===PUBLIC_LOOKUP)return null;
     // Bound parser; avoid exposing API bodies or attacker-supplied diagnostics.
     try{
       const reader=response.body.getReader(), chunks=[];let size=0;
       for(;;){const {done,value}=await reader.read();if(done)break;size+=value.length;
         if(size>4*1024*1024){await reader.cancel();throw new ReviewError('API_RESPONSE_LIMIT');}
         chunks.push(Buffer.from(value));}
-      return JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      const bytes=Buffer.concat(chunks);
+      const membershipJson=metadataMint||(role==='membership'&&method==='GET');
+      const text=membershipJson?new TextDecoder('utf-8',{fatal:true}).decode(bytes):bytes.toString('utf8');
+      const value=JSON.parse(text);
+      let ambiguousMint=false;
+      if(membershipJson){
+        const ambiguity=inspectMembershipKeys(text);
+        if(ambiguity.duplicate){
+          if(!metadataMint)throw new ReviewError('MEMBERSHIP_LIST_JSON_AMBIGUOUS');
+          // An unambiguous known top-level token can and must be revoked
+          // despite a contradictory nested authority field. Never guess if
+          // the token key itself is duplicated or unsafe.
+          requireReview(!ambiguity.duplicateToken&&opaqueToken(value?.token),'MEMBERSHIP_MINT_JSON_AMBIGUOUS');
+          ambiguousMint=true;
+        }
+      }
+      const issuedDigest=opaqueToken(value?.token)?hash(Buffer.from(value.token,'utf8')):null;
+      if(metadataMint&&issuedDigest){
+        membershipMintPending=false;retiredMembershipTokens.delete(issuedDigest);membershipTokens.add(issuedDigest);
+      }else if(allowedPost&&path.endsWith('/access_tokens')&&retiredMembershipTokens.has(issuedDigest)){
+        // A returned review credential equal to the former metadata token
+        // is not a distinct write credential. Allow only its exact revocation.
+        retiredMembershipTokens.delete(issuedDigest);membershipTokens.add(issuedDigest);
+      }
+      return ambiguousMint?{token:value.token,[MEMBERSHIP_AMBIGUOUS]:true}:value;
     }catch(e){if(e instanceof ReviewError)throw e;throw new ReviewError('API_JSON_INVALID');}
   };
 }
@@ -595,12 +705,16 @@ function verifyPublicProof(raw,env,event,p,now){
   requireReview(proofString(proof)===raw&&encode(proof)===encode(expected)&&Number.isFinite(observed)&&
     observed<=now&&now-observed<=PROOF_TTL,'PUBLIC_PROOF_STALE_OR_CONFLICT');
 }
+function scopeStamp(value){
+  if(!Object.hasOwn(value,'updated_at'))return null;
+  const t=githubStamp(value.updated_at);
+  requireReview(Number.isFinite(t),'APP_SCOPE_TIMESTAMP_INVALID');
+  return t;
+}
 async function verifyAppScope(request,jwt,p,config){
-  requireReview(exact(p.registration,Object.keys(REGISTRATION))&&encode(p.registration)===encode(REGISTRATION),
-    'OWNER_REGISTRATION_ATTESTATION');
-  // GitHub REST API version 2022-11-28's integration schema does not expose
-  // public visibility. Independently attested owner registration is required
-  // even when an explicit false appears; contradicting/malformed values fail.
+  requirePolicyReference(p);
+  // Omitted visibility and owner-only UI flags are not proven private/off by
+  // this API. Keep the independent public corroboration and visible conflicts.
   const identity=await request('GET','/app',jwt);
   requireReview(identity?.id===APP_ID&&identity.slug===APP_SLUG&&owner(identity.owner)&&
     identity.owner.type==='User','APP_IDENTITY_SCOPE');
@@ -610,8 +724,65 @@ async function verifyAppScope(request,jwt,p,config){
   const installations=await request('GET',APP_INSTALLATIONS,jwt);
   requireReview(Array.isArray(installations)&&installations.length===1&&
     installationMatches(installations[0],config),'APP_INSTALLATION_LIST_SCOPE');
-  requireReview(installationMatches(await request('GET','/app/installations/'+config.installationId,jwt),config),
-    'APP_INSTALLATION_SCOPE');
+  const detail=await request('GET','/app/installations/'+config.installationId,jwt);
+  requireReview(installationMatches(detail,config),'APP_INSTALLATION_SCOPE');
+  const listStamp=scopeStamp(installations[0]),detailStamp=scopeStamp(detail);
+  requireReview(listStamp===null||detailStamp===null||listStamp===detailStamp,'APP_SCOPE_SNAPSHOT_CONFLICT');
+  // Exact required identity/permission/event/selected/active fields were all
+  // validated above; optional present timestamps/flags are drift signals,
+  // not a claim they cover every owner-settings change.
+  return {publicPresent:Object.hasOwn(identity,'public'),countPresent:Object.hasOwn(identity,'installations_count'),
+    appStamp:scopeStamp(identity),listStamp,detailStamp};
+}
+function verifySameScope(initial,current){
+  requireReview(encode(initial)===encode(current),'APP_SCOPE_CHANGED_DURING_REVIEW');
+}
+function exactMembership(repos){
+  return Array.isArray(repos)&&repos.length===POLICY_REPOSITORIES.length&&
+    new Set(repos.map(r=>r?.id)).size===POLICY_REPOSITORIES.length&&
+    POLICY_REPOSITORIES.every(expected=>repos.some(r=>r?.id===expected.id&&r.full_name===expected.full_name&&
+      r.name===expected.full_name.slice(OWNER.length+1)&&owner(r.owner)&&r.owner.type==='User'));
+}
+// The token/list response may describe access as 'all' of the installed
+// repositories. Only JWT installation list/detail may establish 'selected';
+// this optional label never substitutes for exact complete membership IDs.
+function descriptiveSelection(value){
+  return value&&typeof value==='object'&&(!Object.hasOwn(value,'repository_selection')||
+    ['all','selected'].includes(value.repository_selection));
+}
+function membershipClient(request,token){
+  // The membership credential is only passed to these closed operations.
+  return {list:()=>request('GET',MEMBERSHIP_REPOSITORIES,token,undefined,'membership'),
+    revoke:()=>request('DELETE','/installation/token',token,undefined,'membership')};
+}
+async function proveMembership({request,jwt,path,now,reportPhase}){
+  let minted;
+  reportPhase('MEMBERSHIP_TOKEN_MINT_ATTEMPT');
+  try{minted=await request('POST',path+'/access_tokens',jwt,{permissions:MEMBERSHIP_PERMISSIONS});}
+  catch(e){throw wrap('MEMBERSHIP_MINT_UNCERTAIN_DO_NOT_REPEAT',e);}
+  const token=minted?.token;
+  requireReview(opaqueToken(token),'MEMBERSHIP_TOKEN_UNAVAILABLE');
+  const client=membershipClient(request,token);
+  try{
+    reportPhase('MEMBERSHIP_TOKEN_SCOPE');
+    const at=now(),expires=githubStamp(minted.expires_at);
+    if(minted[MEMBERSHIP_AMBIGUOUS]||!Number.isFinite(expires)||expires>at+TOKEN_MAX_AGE)
+      reportPhase('MEMBERSHIP_TOKEN_EXPIRY_UNPROVEN');
+    requireReview(!minted[MEMBERSHIP_AMBIGUOUS],'MEMBERSHIP_MINT_JSON_AMBIGUOUS');
+    requireReview(token!==jwt&&sameMembershipPermissions(minted.permissions)&&Number.isFinite(expires)&&expires>at&&
+      expires<=at+TOKEN_MAX_AGE&&(!Object.hasOwn(minted,'repositories')||exactMembership(minted.repositories))&&
+      descriptiveSelection(minted),
+      'MEMBERSHIP_TOKEN_SCOPE_OR_EXPIRY');
+    const result=await client.list();
+    requireReview(result?.total_count===POLICY_REPOSITORIES.length&&descriptiveSelection(result)&&exactMembership(result.repositories),
+      'MEMBERSHIP_REPOSITORY_SCOPE');
+  }finally{
+    reportPhase('MEMBERSHIP_TOKEN_REVOCATION_ATTEMPT');
+    try{await client.revoke();}catch(e){throw wrap('MEMBERSHIP_REVOCATION_UNCONFIRMED_DO_NOT_REPEAT',e);}
+    reportPhase('MEMBERSHIP_TOKEN_REVOKED');
+  }
+  // Only the digest is retained for a distinct-credential check; never log it.
+  return hash(Buffer.from(token,'utf8'));
 }
 async function publish({env,event,get,request,keyProvider,now=Date.now,sign=jwtForKey,visibilityProof,reportPhase=()=>{}}) {
   reportPhase('NO_KEY_PREFLIGHT');
@@ -622,7 +793,7 @@ async function publish({env,event,get,request,keyProvider,now=Date.now,sign=jwtF
     requireReview(sameReview(await get(ROOT+'/pulls/'+p.pr+'/reviews/'+existing.id),p,config),
       'EXISTING_REVIEW_READBACK_CONFLICT');
     await preflight({env,event,get,now,config});
-    return {result:'ALREADY_PUBLISHED',reviewId:existing.id,head:p.head,pr:p.pr,digest:p.digest};
+    throw new ReviewError('EXISTING_REVIEW_READBACK_ONLY_DO_NOT_REPEAT');
   }
   // Final no-key checked immutable packet, prior history and fresh tuple.
   await preflight({env,event,get,now,config});
@@ -642,7 +813,7 @@ async function publish({env,event,get,request,keyProvider,now=Date.now,sign=jwtF
   // Only now touch the environment-held App key; never output it or JWT.
   reportPhase('APP_SCOPE_PRE_MINT');
   const jwt=sign(keyProvider(),keyNow);
-  await verifyAppScope(request,jwt,p,config);
+  const initialScope=await verifyAppScope(request,jwt,p,config);
   await verifyCurrentRun(suffix=>get(ROOT+suffix),env,event,p,now());
   // Network calls may outlive any authorization/proof validity window.
   // Recheck the exact same immutable context at the mutation boundary.
@@ -650,26 +821,39 @@ async function publish({env,event,get,request,keyProvider,now=Date.now,sign=jwtF
   requireFreshContext(env,event,context,mintNow);
   verifyPublicProof(proof,env,event,p,mintNow);
   const path='/app/installations/'+config.installationId;
+  // No repository filter here: it would hide an unexpected selected member.
+  // The metadata-only token MUST be known revoked before any review token.
+  const membershipDigest=await proveMembership({request,jwt,path,now,reportPhase});
+  await preflight({env,event,get,now,config});
+  verifySameScope(initialScope,await verifyAppScope(request,jwt,p,config));
+  await verifyCurrentRun(suffix=>get(ROOT+suffix),env,event,p,now());
+  const scopedMintNow=now();
+  requireFreshContext(env,event,context,scopedMintNow);
+  verifyPublicProof(proof,env,event,p,scopedMintNow);
   let minted;
   reportPhase('TOKEN_MINT_ATTEMPT');
   try{minted=await request('POST',path+'/access_tokens',jwt,{repository_ids:[RID],permissions:PERMISSIONS});}
   catch(e){throw wrap('TOKEN_MINT_UNCERTAIN_DO_NOT_REPEAT',e);}
   const token=minted?.token;
-  requireReview(typeof token==='string'&&token.length>0,'TOKEN_UNAVAILABLE');
+  requireReview(opaqueToken(token),'TOKEN_UNAVAILABLE');
+  const collision=hash(Buffer.from(token,'utf8'))===membershipDigest;
   let result=null;
   try{
+    requireReview(!collision&&token!==jwt,'APP_TOKEN_IDENTITY_CONFLICT');
     reportPhase('TOKEN_SCOPE_AND_PREFLIGHT');
-    const expiry=githubStamp(minted.expires_at);
-    requireReview(samePermissions(minted.permissions)&&Number.isFinite(expiry)&&expiry>now()&&
-      expiry<=now()+65*60*1000,'APP_TOKEN_SCOPE_OR_EXPIRY');
+    const expiry=githubStamp(minted.expires_at),at=now();
+    if(!Number.isFinite(expiry)||expiry>at+TOKEN_MAX_AGE)reportPhase('APP_TOKEN_EXPIRY_UNPROVEN');
+    requireReview(samePermissions(minted.permissions)&&Number.isFinite(expiry)&&expiry>at&&
+      expiry<=at+TOKEN_MAX_AGE,'APP_TOKEN_SCOPE_OR_EXPIRY');
     const repos=await request('GET','/installation/repositories?per_page=100',token);
     requireReview(repos?.total_count===1&&Array.isArray(repos.repositories)&&repos.repositories.length===1&&
       repos.repositories[0].id===RID&&repos.repositories[0].full_name===REPO,'APP_TOKEN_REPOSITORY_SCOPE');
     // Separate read-only preflight after mint; not dependent on App permissions.
     await preflight({env,event,get,now,config});
     existing=await verifiedHistory(get,p,config);
-    if(existing)result={result:'ALREADY_PUBLISHED',reviewId:existing.id,head:p.head,pr:p.pr,digest:p.digest};
+    if(existing)throw new ReviewError('EXISTING_REVIEW_READBACK_ONLY_DO_NOT_REPEAT');
     else{
+      verifySameScope(initialScope,await verifyAppScope(request,jwt,p,config));
       await verifyCurrentRun(suffix=>get(ROOT+suffix),env,event,p,now());
       // Staleness of any authorization or proof after mint is a no-POST
       // failure; the known token is still revoked by the existing finally.
@@ -688,18 +872,33 @@ async function publish({env,event,get,request,keyProvider,now=Date.now,sign=jwtF
   }finally{
     // Secret-bearing token always revoked before final read-only reconciliation.
     reportPhase('TOKEN_REVOCATION_ATTEMPT');
-    try{await request('DELETE','/installation/token',token);}
+    try{if(collision)await membershipClient(request,token).revoke();
+      else await request('DELETE','/installation/token',token);}
     catch(e){throw wrap('TOKEN_REVOCATION_UNCONFIRMED_DO_NOT_REPEAT',e);}
     reportPhase('TOKEN_REVOKED');
   }
   // One immutable, official readback. New head/base/changed CI means not
   // applicable; the already-posted review must never be replayed or amended.
   reportPhase('REVIEW_FINAL_READBACK');
+  verifySameScope(initialScope,await verifyAppScope(request,jwt,p,config));
   requireReview(sameReview(await get(ROOT+'/pulls/'+p.pr+'/reviews/'+result.reviewId),p,config),
     'REVIEW_READBACK_CONFLICT_DO_NOT_REPEAT');
   const confirmed=await preflight({env,event,get,now,config,confirmedReviewId:result.reviewId});
   requireReview(confirmed.digest===p.digest,'REVIEW_CONTEXT_CHANGED');
   return result;
+}
+// Coordinator-only decision over independently verified prior workflow
+// evidence, NOT a cross-run GitHub token ledger. Missing/ambiguous terminal
+// evidence holds the lane. Known revocation/no attempt must be backed by
+// actual evidence outside this helper; no user/packet assertion is trusted.
+function credentialLaneHold(evidence,now){
+  if(!Number.isFinite(now)||!evidence||typeof evidence!=='object')return {hold:true,until:null};
+  const terminal=githubStamp(evidence.terminal_at);
+  if(!Number.isFinite(terminal)||terminal>now)return {hold:true,until:null};
+  if(['confirmed_revoked','proven_never_attempted'].includes(evidence.state))return {hold:false,until:null};
+  if(!['unknown_mint','unconfirmed_revocation'].includes(evidence.state))return {hold:true,until:null};
+  const until=terminal+TOKEN_MAX_AGE;
+  return {hold:now<until,until:new Date(until).toISOString()};
 }
 async function main(){
   let phase='NO_KEY_PREFLIGHT';
@@ -736,6 +935,6 @@ async function main(){
     console.error(safe);process.exitCode=1;
   }
 }
-module.exports={preflight,publish,parse,parseResume,encode,hash,body,makeRequest,configFromEnv,jwtForKey,ReviewError,publicProof,proofString,verifyPublicProof,verifyPublicScope,
-  constants:{REPO,ROOT,RID,OWNER_ID,APP_ID,APP_SLUG,INSTALLATION_ID,BOT_ID,BOT_LOGIN,REGISTRATION,APP_INSTALLATIONS,PUBLIC_CONTROL,PUBLIC_LOOKUP,REVIEW_WORKFLOW_ID,REVIEW_WORKFLOW_PATH,PROOF_TTL,PERMISSIONS,MODE,TTL,REVIEW_TTL}};
+module.exports={preflight,publish,parse,parseResume,parseHistoricalResume,encode,hash,body,makeRequest,configFromEnv,jwtForKey,ReviewError,publicProof,proofString,verifyPublicProof,verifyPublicScope,credentialLaneHold,
+  constants:{REPO,ROOT,RID,OWNER_ID,APP_ID,APP_SLUG,INSTALLATION_ID,BOT_ID,BOT_LOGIN,REGISTRATION_POLICY,REGISTRATION_POLICY_SHA256,POLICY_REPOSITORIES,MEMBERSHIP_PERMISSIONS,MEMBERSHIP_REPOSITORIES,APP_INSTALLATIONS,PUBLIC_CONTROL,PUBLIC_LOOKUP,REVIEW_WORKFLOW_ID,REVIEW_WORKFLOW_PATH,PROOF_TTL,PERMISSIONS,MODE,TTL,REVIEW_TTL}};
 if(require.main===module)main();

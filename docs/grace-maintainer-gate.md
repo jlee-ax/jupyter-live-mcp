@@ -62,8 +62,13 @@ test reports.
 Ordinary protected Maintainer merge now intrinsically requires the genuine
 independent Reviewer App's unique current-head APPROVED review, not merely
 the external coordinator's assertion. It binds exact actor, canonical immutable
-owner review command, packet decision digest/nonce/evidence, base/head/tree,
-current CI run and attempt/job evidence, signed candidate and synthetic tree.
+owner review command, current protected registration-policy digest, packet
+decision digest/nonce/evidence, base/head/tree, current CI run and attempt/job
+evidence, signed candidate and synthetic tree. Earlier or cross-policy review
+packets still constrain replay history but cannot authorize a fresh merge. The
+trusted publisher verifies actual installation membership before the distinct
+Jupyter-only review token; the owner-governed registration baseline is not a
+fresh UI assertion. See the [Reviewer policy](grace-reviewer-publisher.md).
 The exact successful trusted publisher run and both required jobs must establish
 causal publication before the separate owner merge command. A safe preflight-only
 resume is supported only when its original dispatch demonstrably never started

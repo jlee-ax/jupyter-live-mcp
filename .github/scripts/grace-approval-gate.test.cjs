@@ -465,10 +465,10 @@ function liveFixture() {
   f.validatorJobs.jobs.forEach(j=>j.completed_at='2026-12-23T23:58:11Z');
   f.synthetic={sha:'3'.repeat(40),tree:{sha:CANDIDATE_TREE},parents:[{sha:B},{sha:H}]};
   f.pr.merge_commit_sha=f.synthetic.sha;
-  f.reviewPacket={schema:2,repo:'jlee-ax/jupyter-live-mcp',pr:7,head:H,base:B,tree:CANDIDATE_TREE,
+  f.reviewPacket={schema:3,repo:'jlee-ax/jupyter-live-mcp',pr:7,head:H,base:B,tree:CANDIDATE_TREE,
     reviewer:'gpt-6.2-astra-ultra',mode:'routine',verdict:'APPROVE',reviewed_at:reviewTime,
     evidence_sha256:'1'.repeat(64),findings:[],body:'Independent exact candidate and hosted tests verified.',
-    workflow_runs:{ci:100,validator:101},nonce:'2'.repeat(32),registration:structuredClone(P.constants.REGISTRATION)};
+    workflow_runs:{ci:100,validator:101},nonce:'2'.repeat(32),registration_policy_sha256:P.constants.REGISTRATION_POLICY_SHA256};
   f.reviewComment={id:56,user:f.comment.user,author_association:'OWNER',issue_url:f.comment.issue_url,
     created_at:dispatchTime,updated_at:dispatchTime};
   f.review={id:650,commit_id:H,state:'APPROVED',user:{id:P.constants.BOT_ID,login:P.constants.BOT_LOGIN,type:'Bot'},
@@ -753,8 +753,8 @@ function addSafeResume(f){
   const P=require('./grace-reviewer-publisher.cjs'),get=f.get;
   const original=f.reviewComment;
   const digest=f.reviewComment.body.split(' ')[2].slice(7);
-  const resumePacket={schema:1,repo:'jlee-ax/jupyter-live-mcp',pr:7,original_comment:56,original_digest:digest,
-    prior_run:710,nonce:'4'.repeat(32),registration:structuredClone(P.constants.REGISTRATION)};
+  const resumePacket={schema:2,repo:'jlee-ax/jupyter-live-mcp',pr:7,original_comment:56,original_digest:digest,
+    prior_run:710,nonce:'4'.repeat(32),registration_policy_sha256:P.constants.REGISTRATION_POLICY_SHA256};
   const raw=Buffer.from(P.encode(resumePacket));const resume={...original,id:57,
     body:'/grace-reviewer resume digest='+P.hash(raw)+' packet='+raw.toString('base64url'),
     created_at:'2026-12-23T23:58:34Z',updated_at:'2026-12-23T23:58:34Z'};
@@ -787,3 +787,19 @@ require("./grace-candidate-gate.test.cjs");
 require("./grace-live-runner.test.cjs");
 require("./grace-readme-policy.test.cjs");
 require("./grace-reviewer-publisher.test.cjs");
+
+test('merge gate rejects a current-head official review referencing a different registration policy',async()=>{
+  const f=liveFixture();f.reviewPacket.registration_policy_sha256='0'.repeat(64);f.refreshReview();
+  await assert.rejects(runMerge(f),{message:'INDEPENDENT_REVIEW_PACKET_INVALID'});
+});
+test('merge gate rejects an otherwise proven resume referencing a different current policy',async()=>{
+  const f=liveFixture(),{resume,packet}=addSafeResume(f),P=require('./grace-reviewer-publisher.cjs');
+  packet.registration_policy_sha256='0'.repeat(64);const raw=Buffer.from(P.encode(packet));
+  resume.body='/grace-reviewer resume digest='+P.hash(raw)+' packet='+raw.toString('base64url');
+  await assert.rejects(runMerge(f),{message:'INDEPENDENT_RESUME_POLICY_INVALID'});
+});
+test('merge gate rejects a real exact APPROVED review when post-revoke publication detects scope drift and fails',async()=>{
+  const f=liveFixture();f.publisherRun.conclusion='failure';f.publisherJobs.jobs[1].conclusion='failure';
+  assert.equal(f.review.state,'APPROVED');
+  await assert.rejects(runMerge(f),{message:'INDEPENDENT_PUBLISHER_RUN_NOT_PROVEN'});
+});
