@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import secrets
 import subprocess
@@ -11,7 +12,7 @@ import tempfile
 from contextlib import asynccontextmanager
 from http import HTTPStatus
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Literal, cast
 
 import anyio
 import httpx2
@@ -19,6 +20,16 @@ from anyio.abc import SocketAttribute
 from anyio.to_thread import run_sync
 from platformdirs import user_state_path
 
+from jupyter_live_mcp.document_profile import (
+    DOCUMENT_PROFILE,
+    DOCUMENT_ROUTE,
+    DocumentOwner,
+    document_profile_supported,
+    document_server_config,
+    install_document_sources,
+    new_document_owner,
+    revoke_document_owner,
+)
 from jupyter_live_mcp.environments import inspect_environment
 from jupyter_live_mcp.http_client import create_client
 from jupyter_live_mcp.kernel_identity import (
@@ -47,6 +58,11 @@ if TYPE_CHECKING:
     from jupyter_live_mcp.environment_models import EnvironmentInfo
 
 
+_LOG = logging.getLogger(__name__)
+_DOCUMENT_READY_TIMEOUT = 5.0
+_DOCUMENT_READY_LIMIT = 512
+
+
 class SessionManager:
     """Mutable owner of one process; disconnecting deliberately preserves it."""
 
@@ -61,6 +77,8 @@ class SessionManager:
         self._lease: SessionLease | None = None
         self._attached: bool = False
         self._receipt_control_profile: Literal["local-pinned-v1"] | None = None
+        self._document_profile: Literal["local-document-v1"] | None = None
+        self._document_owner: DocumentOwner | None = None
 
     @property
     def info(self) -> SessionInfo | None:
@@ -71,6 +89,11 @@ class SessionManager:
     def token(self) -> str:
         """Return the credential for internal MCP transport only."""
         return self._token
+
+    @property
+    def document_owner(self) -> str:
+        """Return only this selected lease's private adapter capability."""
+        return self._document_owner.capability if self._document_owner is not None else ""
 
     async def start(self, project: Path, environment: EnvironmentInfo) -> SessionInfo:
         """Start on explicit selection, or reuse the same owned live session."""
@@ -101,21 +124,14 @@ class SessionManager:
                     if await run_sync(receipt_control_supported, environment.python)
                     else None
                 )
-                self._prepare(project, environment)
-                for _attempt in range(3):
-                    async with await anyio.create_tcp_listener(
-                        local_host="127.0.0.1",
-                        local_port=0,
-                    ) as reservation:
-                        port = reservation.extra(SocketAttribute.local_port)  # noqa: S610
-                    self._launch(environment, port)
-                    url = f"http://127.0.0.1:{port}"
-                    if await self._ready(url):
-                        break
-                    await self._terminate()
-                else:
-                    reason = "Jupyter exited during startup after three attempts."
-                    raise SessionRuntimeError(reason)
+                self._document_profile = (
+                    DOCUMENT_PROFILE
+                    if self._receipt_control_profile
+                    and await self._document_supported(environment.python)
+                    else None
+                )
+                legacy_config = self._prepare(project, environment)
+                url = await self._start_server(environment, legacy_config)
                 async with create_client(url, self._token) as client:
                     response = await client.post("/api/kernels", json={"name": "jupyter-live"})
                     _ = response.raise_for_status()
@@ -137,6 +153,7 @@ class SessionManager:
                     state_dir=str(self._state),
                     registry_version=REGISTRY_VERSION,
                     receipt_control_profile=self._receipt_control_profile,
+                    document_profile=self._document_profile,
                 )
                 write_session(self._state, self._info)
                 success = True
@@ -146,6 +163,52 @@ class SessionManager:
                     with anyio.CancelScope(shield=True):
                         await self._terminate()
                         self._clear()
+
+    @staticmethod
+    async def _document_supported(python: str) -> bool:
+        try:
+            return await run_sync(document_profile_supported, python)
+        except (OSError, ValueError, SessionRuntimeError):
+            return False
+
+    async def _document_ready(self, url: str) -> bool:
+        if self._document_profile != DOCUMENT_PROFILE:
+            return True
+        try:
+            with anyio.fail_after(_DOCUMENT_READY_TIMEOUT):
+                async with create_client(url, self._token) as client:
+                    # Probe only the fixed private route's exact denial. No
+                    # owner header, selected kernel, binding or mutation.
+                    response = await client.post(DOCUMENT_ROUTE, json={})
+            return (
+                response.status_code == HTTPStatus.CONFLICT
+                and response.headers.get("content-type", "").partition(";")[0] == "application/json"
+                and len(response.content) <= _DOCUMENT_READY_LIMIT
+                and cast("object", response.json())
+                == {"message": "Document continuity is unverified", "reason": None}
+            )
+        except (httpx2.HTTPError, ValueError, TimeoutError):
+            return False
+
+    async def _start_server(self, environment: EnvironmentInfo, legacy_config: str) -> str:
+        """Only retry failed startup before creating any selected kernel."""
+        for _attempt in range(3):
+            async with await anyio.create_tcp_listener(
+                local_host="127.0.0.1", local_port=0
+            ) as reservation:
+                port = reservation.extra(SocketAttribute.local_port)  # noqa: S610
+            self._launch(environment, port)
+            url = f"http://127.0.0.1:{port}"
+            if await self._ready(url) and await self._document_ready(url):
+                return url
+            await self._terminate()
+            if self._document_profile == DOCUMENT_PROFILE:
+                # The optional extension did not prove readiness. Fall back
+                # before any kernel was requested, under the original lease.
+                self._disable_document_profile()
+                self._write_config(legacy_config)
+        reason = "Jupyter exited during startup after three attempts."
+        raise SessionRuntimeError(reason)
 
     def preserved(self) -> list[SessionInfo]:
         """List readable saved records; this is not a health check."""
@@ -224,11 +287,27 @@ class SessionManager:
                 self._token = token
                 self._lease = lease
                 self._attached = True
+                self._document_profile = info.document_profile
+                if self._document_profile == DOCUMENT_PROFILE:
+                    # Invalidate any previous controller immediately under
+                    # the new exclusive lease, even if the profile changed.
+                    if not await self._document_supported(info.python):
+                        self._disable_document_profile()
+                    else:
+                        try:
+                            self._document_owner = new_document_owner(state)
+                        except (OSError, ValueError, SessionRuntimeError):
+                            # The verified ordinary attachment is independent
+                            # from this optional live document capability.
+                            self._disable_document_profile()
                 keep = True
                 return info
             finally:
                 if not keep:
-                    lease.close()
+                    if self._lease is lease:
+                        self._release()
+                    else:
+                        lease.close()
 
     async def _selected_saved(
         self, state: Path, project: Path, environment: EnvironmentInfo
@@ -301,18 +380,56 @@ class SessionManager:
         async with self._lock:
             self._release()
 
-    def _release(self) -> None:
-        if self._lease is not None:
-            self._lease.close()
-        self._lease = None
-        self._token = ""
-        self._info = None
-        self._state = None
-        self._process = None
-        self._attached = False
-        self._receipt_control_profile = None
+    def _disable_document_profile(self) -> None:
+        self.revoke_document_capability()
+        self._document_profile = None
 
-    def _prepare(self, project: Path, environment: EnvironmentInfo) -> None:
+    def revoke_document_capability(self, *, rotate: bool = False) -> None:
+        """Invalidate optional authority without stranding ordinary lifecycle."""
+        if self._state is None or self._document_owner is None:
+            return
+        original = self._document_owner
+        if rotate:
+            try:
+                replacement = new_document_owner(self._state, prior=original)
+            except (OSError, ValueError, SessionRuntimeError):
+                # Never replace an unrelated path. Disable C1 if the exact
+                # prior owner could not be rotated.
+                self._document_profile = None
+            else:
+                self._document_owner = replacement
+                original.close()
+                return
+        try:
+            revoke_document_owner(self._state, original)
+        except (OSError, SessionRuntimeError):
+            if original.descriptor is not None:
+                # Unexpected descriptor-close failure is not a proven fence.
+                raise
+            _LOG.warning("Document owner path changed; original capability released, C1 disabled.")
+            self._document_profile = None
+        finally:
+            if original.descriptor is None:
+                self._document_owner = None
+
+    def _release(self) -> None:
+        # The exact record lock closes even if its path was replaced. Do not
+        # strand the selected lease because an optional adapter file changed.
+        try:
+            self.revoke_document_capability()
+        finally:
+            if self._lease is not None:
+                self._lease.close()
+            self._lease = None
+            self._token = ""
+            self._document_profile = None
+            self._info = None
+            self._state = None
+            self._process = None
+            self._attached = False
+            self._receipt_control_profile = None
+
+    def _prepare(self, project: Path, environment: EnvironmentInfo) -> str:
         state = self._state
         if state is None:
             reason = "Session state has not been allocated."
@@ -357,7 +474,24 @@ class SessionManager:
             "c.KernelSpecManager.allowed_kernelspecs = {'jupyter-live'}\n"
             "c.MappingKernelManager.default_kernel_name = 'jupyter-live'\n"
         )
-        _ = (state / "config" / "jupyter_config.py").write_text(config, encoding="utf-8")
+        legacy_config = config
+        if self._document_profile == DOCUMENT_PROFILE:
+            try:
+                self._document_owner = new_document_owner(state)
+                install_document_sources(state)
+                extension = document_server_config(state)
+            except (OSError, ValueError, SessionRuntimeError):
+                self._disable_document_profile()
+            else:
+                config += extension
+        self._write_config(config)
+        return legacy_config
+
+    def _write_config(self, config: str) -> None:
+        if self._state is None:
+            message = "Session state has not been allocated."
+            raise SessionRuntimeError(message)
+        _ = (self._state / "config" / "jupyter_config.py").write_text(config, encoding="utf-8")
 
     def _launch(self, environment: EnvironmentInfo, port: int) -> None:
         state = self._state
@@ -436,16 +570,22 @@ class SessionManager:
         """Stop the explicitly selected owned or adopted runtime."""
         async with self._lock:
             with anyio.CancelScope(shield=True):
-                if self._attached and self._state is not None:
-                    await stop_saved_session(
-                        self._state,
-                        controlled=True,
-                        expected_info=self._info,
-                        expected_token=self._token,
-                    )
-                else:
-                    await self._terminate()
-                self._clear()
+                try:
+                    self.revoke_document_capability()
+                finally:
+                    # Optional C1 cleanup must not prevent an explicit
+                    # legitimate runtime stop. Kernel/lease cleanup remains
+                    # contingent on the existing verified stop operation.
+                    if self._attached and self._state is not None:
+                        await stop_saved_session(
+                            self._state,
+                            controlled=True,
+                            expected_info=self._info,
+                            expected_token=self._token,
+                        )
+                    else:
+                        await self._terminate()
+                    self._clear()
 
 
 def _private_opener(path: str, flags: int) -> int:

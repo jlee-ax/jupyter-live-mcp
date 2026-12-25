@@ -1,0 +1,815 @@
+# Copyright (c) 2026 jlee-ax
+"""Private existing-room read adapter in the pinned managed Jupyter interpreter.
+
+The controller loads these exact shipped bytes, not a package installed into
+the selected environment. Only the inspected optional runtime boundary below
+depends on Jupyter/RTC. No recovery call loads from ContentsManager or opens
+a document/kernel WebSocket.
+"""
+
+from __future__ import annotations
+
+# Exact pinned DocumentRoom private fields are the audited existing-room route;
+# no get_room/start_room, document mutation or general private API access.
+# ruff: noqa: SLF001
+# pyright: reportPrivateUsage=false
+import atexit
+import hashlib
+import json
+import math
+import os
+import secrets
+import sqlite3
+import stat
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
+from pathlib import Path
+from typing import TYPE_CHECKING, ClassVar, Protocol, cast
+
+from mcp.types import ImageContent, TextContent
+from typing_extensions import override
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Generator, Iterable, Mapping
+    from typing import BinaryIO
+
+    from pydantic import JsonValue
+
+    from jupyter_live_mcp._document_runtime_types import (
+        APIHandler,
+        ArbitraryFileIdManager,
+        Array,
+        AsyncLargeFileManager,
+        AsyncMappingKernelManager,
+        Cell,
+        DocumentRoom,
+        ExtensionManager,
+        HTTPError,
+        Map,
+        Text,
+        YDocExtension,
+        authenticated,
+        authorized,
+        format_TSV,
+        url_path_join,
+    )
+    from jupyter_live_mcp.document_provenance import (
+        PhysicalID,
+        RoomProof,
+        SourceAuthority,
+        SourceMappingUnavailableError,
+        SourceTicket,
+        lease_lock_held,
+        matching_identity,
+        owner_lock_held,
+        owner_record,
+        valid_file_id,
+    )
+
+else:
+    from jupyter_live_document_provenance_v1 import (
+        SourceAuthority,
+        SourceMappingUnavailableError,
+        lease_lock_held,
+        matching_identity,
+        owner_lock_held,
+        owner_record,
+        valid_file_id,
+    )
+    from jupyter_mcp_server.models import Cell
+    from jupyter_mcp_server.utils import format_TSV
+    from jupyter_server.auth import authorized
+    from jupyter_server.base.handlers import APIHandler
+    from jupyter_server.services.contents.largefilemanager import AsyncLargeFileManager
+    from jupyter_server.services.kernels.kernelmanager import AsyncMappingKernelManager
+    from jupyter_server.utils import url_path_join
+    from jupyter_server_fileid.manager import ArbitraryFileIdManager
+    from jupyter_server_ydoc.app import YDocExtension
+    from jupyter_server_ydoc.rooms import DocumentRoom
+    from pycrdt import Array, Map, Text
+    from tornado.web import HTTPError, authenticated
+
+_CURRENT: ContextVar[SourceTicket | None] = ContextVar("live_doc_source", default=None)
+_RAW_READ: ContextVar[bool] = ContextVar("live_doc_raw_read", default=False)
+_state_directory: Path | None = None
+_PROFILE = "local-document-v1"
+_ROUTE = "/_jupyter-live/document-v1"
+_OWNER_HEADER = "X-Jupyter-Live-Document-Owner"
+_EVENT_SCHEMA = "https://schema.jupyter.org/jupyter_collaboration/session/v1"
+_MAX_BINDINGS = 32
+_MAX_CELLS = 1024
+_MAX_NODES = 32768
+_MAX_CHARS = 900_000
+_MAX_RESPONSE = 4 * 1024 * 1024
+_MAX_OWNER = 128
+_MAX_REQUEST = 16 * 1024
+_MAX_MAPPED_PATH = 4096
+_REGISTRY_VERSION = 2
+
+
+class _UnavailableError(RuntimeError):
+    """Fixed safe boundary for uncertain document evidence."""
+
+
+def configure(state: str) -> None:
+    """Set only the trusted private state directory selected by the launcher."""
+    global _state_directory  # noqa: PLW0603
+    path = Path(state)
+    details = path.lstat()
+    if (
+        _state_directory is not None
+        or not path.is_absolute()
+        or path.resolve(strict=True) != path
+        or not stat.S_ISDIR(details.st_mode)
+        or details.st_uid != os.getuid()
+        or stat.S_IMODE(details.st_mode) & 0o077
+    ):
+        raise _UnavailableError
+    _state_directory = path
+
+
+class DocumentContentsManager(AsyncLargeFileManager):
+    """Observe actual stock reads; preserve stock upload/repair/save behavior."""
+
+    authority: ClassVar[SourceAuthority | None] = None
+
+    @override
+    async def get(
+        self,
+        path: str,
+        content: bool = True,
+        type: str | None = None,
+        format: str | None = None,
+        require_hash: bool = False,
+    ) -> dict[str, object]:
+        """Revoke before a potential full notebook source read, never after."""
+        relative = path.strip("/")
+        authority = self.authority
+        if authority is None:
+            return await super().get(path, content, type, format, require_hash)
+        if not content or not (type == "notebook" or relative.endswith(".ipynb")):
+            raw = content and type != "directory"
+            if raw:
+                _ = authority.raw_read(relative)
+            raw_token = _RAW_READ.set(raw)
+            # Metadata/hash paths cannot be mistaken for a source open even
+            # inside a parent task's full content read.
+            metadata_token = _CURRENT.set(None) if not content else None
+            try:
+                return await super().get(path, content, type, format, require_hash)
+            finally:
+                if metadata_token is not None:
+                    _CURRENT.reset(metadata_token)
+                _RAW_READ.reset(raw_token)
+        ticket = authority.begin(relative, _CURRENT.get())
+        token = _CURRENT.set(ticket)
+        # A rejected/cap-exhausted full read still revokes by its actual open.
+        raw_token = _RAW_READ.set(True)
+        try:
+            model = await super().get(path, content, type, format, require_hash)
+            if ticket is not None:
+                authority.completed(
+                    ticket,
+                    notebook=model.get("type") == "notebook" and model.get("content") is not None,
+                )
+        except BaseException:
+            if ticket is not None:
+                ticket.revoke()
+            raise
+        else:
+            return model
+        finally:
+            _CURRENT.reset(token)
+            _RAW_READ.reset(raw_token)
+
+    @override
+    @contextmanager
+    def open(self, os_path: str, *args: object, **kwargs: object) -> Generator[BinaryIO]:
+        """Capture the descriptor actually used by stock notebook content reads."""
+        with super().open(os_path, *args, **kwargs) as file:
+            ticket, authority = _CURRENT.get(), self.authority
+            if ticket is None or authority is None:
+                if authority is not None and _RAW_READ.get():
+                    authority.raw_opened(file.fileno())
+                yield file
+                return
+            authority.opened(ticket, Path(os_path), file.fileno())
+            try:
+                yield file
+            finally:
+                authority.closed(ticket, file.fileno())
+
+
+class _Events(Protocol):
+    def add_modifier(
+        self, *, schema_id: str, modifier: Callable[..., dict[str, object]]
+    ) -> None: ...
+    def add_listener(self, *, schema_id: str, listener: Callable[..., object]) -> None: ...
+
+
+class _App(Protocol):
+    root_dir: str
+    contents_manager: object
+    extension_manager: ExtensionManager
+    kernel_manager: object
+    event_logger: _Events
+    web_app: _WebApp
+
+
+class _WebApp(Protocol):
+    settings: dict[str, object]
+
+    def add_handlers(self, host_pattern: str, host_handlers: list[tuple[str, object]]) -> None: ...
+
+
+@dataclass(frozen=True, slots=True)
+class _Owner:
+    digest: str
+    kernel_id: str
+    generation: str
+
+
+@dataclass(frozen=True, slots=True)
+class _Binding:
+    owner: _Owner
+    file_id: str
+    room: DocumentRoom
+    proof: RoomProof
+    identity: PhysicalID
+
+
+def _private_file(name: str, limit: int) -> bytes:
+    if _state_directory is None:
+        raise _UnavailableError
+    path = _state_directory / name
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        before = os.fstat(fd)
+        if (
+            not stat.S_ISREG(before.st_mode)
+            or before.st_uid != os.getuid()
+            or before.st_nlink != 1
+            or stat.S_IMODE(before.st_mode) & 0o077
+            or not 0 < before.st_size <= limit
+        ):
+            raise _UnavailableError
+        with os.fdopen(os.dup(fd), "rb") as stream:
+            data = stream.read(limit + 1)
+        after, current = os.fstat(fd), path.lstat()
+        fields = ("st_dev", "st_ino", "st_size", "st_mtime_ns", "st_ctime_ns")
+        if len(data) != before.st_size or any(
+            getattr(before, field) != getattr(after, field)
+            or getattr(after, field) != getattr(current, field)
+            for field in fields
+        ):
+            raise _UnavailableError
+        if name == "document-owner" and not owner_lock_held(fd, data):
+            raise _UnavailableError
+        return data
+    finally:
+        os.close(fd)
+
+
+def _private_lease(pid: int) -> None:
+    """Verify an exact live owner holds the actual private selected lease.
+
+    Called only in the separate selected Jupyter server process. Never open
+    this file in the controller process, never read SQLite contents or take
+    another lock; the actual empty lock file is legitimate.
+    """
+    if _state_directory is None:
+        raise _UnavailableError
+    path = _state_directory / "controller-lock.sqlite"
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        before = os.fstat(fd)
+        if (
+            not stat.S_ISREG(before.st_mode)
+            or before.st_uid != os.getuid()
+            or before.st_nlink != 1
+            or stat.S_IMODE(before.st_mode) & 0o077
+            or not lease_lock_held(fd, pid)
+        ):
+            raise _UnavailableError
+        after, current = os.fstat(fd), path.lstat()
+        fields = ("st_dev", "st_ino", "st_mode", "st_uid", "st_nlink")
+        if not lease_lock_held(fd, pid) or any(
+            getattr(before, field) != getattr(after, field)
+            or getattr(after, field) != getattr(current, field)
+            for field in fields
+        ):
+            raise _UnavailableError
+    finally:
+        os.close(fd)
+
+
+def _object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        if key in result:
+            raise _UnavailableError
+        result[key] = value
+    return result
+
+
+def _string(value: object, limit: int = 4096) -> str:
+    if not isinstance(value, str) or not value or len(value) > limit or "\x00" in value:
+        raise _UnavailableError
+    return value
+
+
+def _int(value: object, limit: int = 2**64 - 1) -> int:
+    if not isinstance(value, int) or isinstance(value, bool) or not 0 <= value <= limit:
+        raise _UnavailableError
+    return value
+
+
+def _bool(value: object) -> bool:
+    if not isinstance(value, bool):
+        raise _UnavailableError
+    return value
+
+
+_MAX_DEPTH = 25
+
+
+class _Budget:
+    """Bound raw field copies before converting whole cell/array objects."""
+
+    def __init__(self) -> None:
+        self.nodes: int = _MAX_NODES
+        self.chars: int = _MAX_CHARS
+
+    def text(self, value: str) -> str:
+        self.chars -= len(value)
+        if self.chars < 0:
+            raise _UnavailableError
+        return value
+
+    def copy(self, value: object, depth: int = 0) -> JsonValue:
+        self.nodes -= 1
+        if self.nodes < 0 or depth > _MAX_DEPTH:
+            raise _UnavailableError
+        if value is None or isinstance(value, (Text, str, bool, int, float)):
+            return self._scalar(value=value)
+        if isinstance(value, Map):
+            return self._mapping(len(value), value.keys(), value.get, depth)
+        if isinstance(value, dict):
+            dictionary = cast("dict[object, object]", value)
+            return self._mapping(len(dictionary), dictionary.keys(), dictionary.get, depth)
+        if isinstance(value, Array):
+            return self._sequence(len(value), value.__getitem__, depth)
+        if isinstance(value, (list, tuple)):
+            sequence = cast("list[object] | tuple[object, ...]", value)
+            return self._sequence(len(sequence), sequence.__getitem__, depth)
+        raise _UnavailableError
+
+    def _scalar(self, *, value: object) -> JsonValue:
+        if isinstance(value, Text):
+            if len(value) > self.chars:
+                raise _UnavailableError
+            return self.text(str(value))
+        if isinstance(value, str):
+            return self.text(value)
+        if value is None or isinstance(value, (bool, int)):
+            return value
+        if isinstance(value, float):
+            if not math.isfinite(value):
+                raise _UnavailableError
+            return value
+        raise _UnavailableError
+
+    def _mapping(
+        self,
+        size: int,
+        keys: Iterable[object],
+        lookup: Callable[[str], object],
+        depth: int,
+    ) -> dict[str, JsonValue]:
+        if size > self.nodes:
+            raise _UnavailableError
+        result: dict[str, JsonValue] = {}
+        for key in keys:
+            if not isinstance(key, str):
+                raise _UnavailableError
+            _ = self.text(key)
+            result[key] = self.copy(lookup(key), depth + 1)
+        return result
+
+    def _sequence(self, size: int, lookup: Callable[[int], object], depth: int) -> list[JsonValue]:
+        if size > self.nodes:
+            raise _UnavailableError
+        return [self.copy(lookup(index), depth + 1) for index in range(size)]
+
+
+def _cell(room: DocumentRoom, index: int, *, include_outputs: bool, budget: _Budget) -> Cell:
+    raw = room._document.ycells[index]
+    if not isinstance(raw, Map):
+        raise _UnavailableError
+    kind = raw.get("cell_type")
+    if not isinstance(kind, str) or kind not in {"code", "markdown", "raw"}:
+        raise _UnavailableError
+    source = budget.copy(raw.get("source"))
+    if isinstance(source, list):
+        if not all(isinstance(item, str) for item in source):
+            raise _UnavailableError
+    elif not isinstance(source, str):
+        raise _UnavailableError
+    count = raw.get("execution_count")
+    if isinstance(count, float) and math.isfinite(count) and count.is_integer():
+        count = int(count)
+    if count is not None:
+        count = _int(count)
+    outputs = budget.copy(raw.get("outputs")) if kind == "code" and include_outputs else []
+    if not isinstance(outputs, list):
+        raise _UnavailableError
+    return Cell(cell_type=kind, source=source, execution_count=count, outputs=outputs)
+
+
+def _heading(index: int, cell: Cell) -> str:
+    count = cell.execution_count or "N/A"
+    return f"=====Cell {index} | type: {cell.cell_type} | execution count: {count}====="
+
+
+def _notebook(
+    room: DocumentRoom, name: str, response_format: str, start: int, limit: int
+) -> list[TextContent | ImageContent]:
+    cells = room._document.ycells
+    total = len(cells)
+    if start >= total:
+        return [
+            TextContent(
+                type="text",
+                text=f"Start index {start} is out of range. Notebook has {total} cells.",
+            )
+        ]
+    end = total if limit == 0 else min(start + limit, total)
+    if end - start > _MAX_CELLS or response_format not in {"brief", "detailed"}:
+        raise _UnavailableError
+    budget = _Budget()
+    if response_format == "brief":
+        rows: list[list[str]] = []
+        for index in range(start, end):
+            cell = _cell(room, index, include_outputs=False, budget=budget)
+            count = cell.execution_count or "N/A"
+            rows.append([str(index), cell.cell_type, str(count), cell.get_overview()])
+        body = format_TSV(["Index", "Type", "Count", "First Line"], rows)
+    else:
+        lines: list[str] = []
+        for index in range(start, end):
+            cell = _cell(room, index, include_outputs=False, budget=budget)
+            lines.extend((_heading(index, cell) + "\n", cell.get_source("readable"), "\n\n"))
+        body = "\n".join(lines)
+    return [TextContent(type="text", text=f"Notebook {name} has {total} cells.\n\n{body}")]
+
+
+def _read_cell(
+    room: DocumentRoom, index: int, *, include_outputs: bool
+) -> list[TextContent | ImageContent]:
+    total = len(room._document.ycells)
+    if index >= total:
+        return [
+            TextContent(
+                type="text", text=f"Cell index {index} is out of range. Notebook has {total} cells."
+            )
+        ]
+    cell = _cell(room, index, include_outputs=include_outputs, budget=_Budget())
+    result: list[TextContent | ImageContent] = [
+        TextContent(type="text", text=_heading(index, cell)),
+        TextContent(type="text", text=cell.get_source("readable")),
+    ]
+    if cell.cell_type == "code" and include_outputs:
+        result.extend(
+            TextContent(type="text", text=output) if isinstance(output, str) else output
+            for output in cell.get_outputs("readable")
+        )
+    return result
+
+
+class _Adapter:
+    def __init__(self, app: _App) -> None:
+        self.app: _App = app
+        self.root: Path = Path(app.root_dir)
+        self.authority: SourceAuthority = SourceAuthority(
+            self.root, self._lookup, self._ready, self._affected
+        )
+        self.owner_digest: str | None = None
+        self.bindings: dict[str, _Binding] = {}
+
+    def _manager(self) -> ArbitraryFileIdManager:
+        if not self.authority.mapping_available:
+            raise _UnavailableError
+        manager = self.app.web_app.settings.get("file_id_manager")
+        if type(manager) is not ArbitraryFileIdManager:
+            self.authority.mapping_unavailable()
+            raise _UnavailableError
+        return manager
+
+    def _mapped_id(self, manager: ArbitraryFileIdManager, path: str) -> str | None:
+        if not self.authority.mapping_available:
+            raise _UnavailableError
+        try:
+            value = cast("object", manager.get_id(path))
+        except (RuntimeError, OSError, ValueError, TypeError, AttributeError, sqlite3.Error):
+            self.authority.mapping_unavailable()
+            raise _UnavailableError from None
+        if value is None:
+            return None
+        # SQLite TEXT affinity does not guarantee a string: the real pinned
+        # file-ID DB may return a corrupt BLOB or other value.
+        if not isinstance(value, str) or not valid_file_id(value):
+            self.authority.mapping_unavailable()
+            raise _UnavailableError
+        return value
+
+    def _mapped_path(self, manager: ArbitraryFileIdManager, file_id: str) -> str | None:
+        if not self.authority.mapping_available:
+            raise _UnavailableError
+        try:
+            value = cast("object", manager.get_path(file_id))
+        except (RuntimeError, OSError, ValueError, TypeError, AttributeError, sqlite3.Error):
+            self.authority.mapping_unavailable()
+            raise _UnavailableError from None
+        if value is None:
+            return None
+        if (
+            not isinstance(value, str)
+            or not value
+            or len(value) > _MAX_MAPPED_PATH
+            or "\x00" in value
+        ):
+            self.authority.mapping_unavailable()
+            raise _UnavailableError
+        return value
+
+    def _lookup(self, room_id: str) -> object | None:
+        point = self.app.extension_manager.extension_points.get("jupyter_server_ydoc")
+        if point is None or type(point.app) is not YDocExtension:
+            return None
+        return point.app.ywebsocket_server.rooms.get(room_id)
+
+    @staticmethod
+    def _ready(room: object) -> bool:
+        return type(room) is DocumentRoom and room.ready
+
+    def _affected(self, path: str, proofs: Mapping[str, RoomProof]) -> set[str]:
+        try:
+            manager = self._manager()
+            affected: set[str] = set()
+            for room_id, proof in proofs.items():
+                room = self._lookup(room_id)
+                if type(room) is not DocumentRoom or room is not proof.room:
+                    affected.add(room_id)
+                    continue
+                if room._file._file_id_manager is not manager:
+                    raise SourceMappingUnavailableError
+                if room._document.path == path:
+                    affected.add(room_id)
+            # Pinned ArbitraryFileIdManager uses a UNIQUE SQL path. One
+            # reverse lookup identifies the current mapped room even before
+            # its cached document path reflects a rename. No per-room SQL,
+            # different connection, timeout change or retry on stock GET.
+            file_id = self._mapped_id(manager, path)
+            if file_id is not None:
+                affected.add("json:notebook:" + file_id)
+        except (RuntimeError, OSError, ValueError, AttributeError, sqlite3.Error):
+            raise SourceMappingUnavailableError from None
+        return affected
+
+    def _room(
+        self, file_id: str, path: str, identity: PhysicalID, *, revoke_on_loss: bool = False
+    ) -> tuple[DocumentRoom, RoomProof]:
+        room_id = "json:notebook:" + file_id
+        manager = self._manager()
+        if (
+            not valid_file_id(file_id)
+            or self._mapped_id(manager, path) != file_id
+            or self._mapped_path(manager, file_id) != path
+        ):
+            if revoke_on_loss:
+                self.authority.invalidate(room_id)
+            raise _UnavailableError
+        if not matching_identity(self.root, path, identity):
+            # Wrong identity supplied by a new bind is not evidence that an
+            # already valid room changed. A bound read's prior identity is.
+            if revoke_on_loss:
+                self.authority.invalidate(room_id)
+            raise _UnavailableError
+        room = self._lookup(room_id)
+        if type(room) is DocumentRoom and room._file._file_id_manager is not manager:
+            self.authority.mapping_unavailable()
+            raise _UnavailableError
+        if (
+            type(room) is not DocumentRoom
+            or not room.ready
+            or room.room_id != room_id
+            or room.file_type != "notebook"
+            or room.file_format != "json"
+            or room._file.file_id != file_id
+            or room._document.path != path
+            or room._file.number_of_subscriptions != 1
+            or room._update_lock.locked()
+        ):
+            raise _UnavailableError
+        proof = self.authority.proof(room_id, room, path, identity)
+        if proof is None:
+            raise _UnavailableError
+        return room, proof
+
+    def owner(self, capability: str) -> _Owner:
+        if not capability or len(capability) > _MAX_OWNER:
+            raise _UnavailableError
+        original = _private_file("document-owner", 128)
+        pid, secret = owner_record(original)
+        if not secrets.compare_digest(secret, capability):
+            raise _UnavailableError
+        _private_lease(pid)
+        digest = hashlib.sha256(original).hexdigest()
+        if digest != self.owner_digest:
+            self.bindings.clear()
+            self.owner_digest = digest
+        state = cast(
+            "dict[str, object]",
+            json.loads(_private_file("session.json", 32768), object_pairs_hook=_object),
+        )
+        if (
+            state.get("document_profile") != _PROFILE
+            or state.get("registry_version") != _REGISTRY_VERSION
+            or state.get("project") != str(self.root)
+            or state.get("state_dir") != str(_state_directory)
+        ):
+            raise _UnavailableError
+        kernel, generation = (
+            _string(state.get("kernel_id"), 64),
+            _string(state.get("kernel_generation"), 128),
+        )
+        manager = self.app.kernel_manager
+        if (
+            not valid_file_id(kernel)
+            or type(manager) is not AsyncMappingKernelManager
+            or kernel not in manager
+        ):
+            raise _UnavailableError
+        return _Owner(digest, kernel, generation)
+
+    def _purge_revoked(self) -> None:
+        # A cleaned/replaced room must not be held alive by a stale handle.
+        # The bounded room authority owns descriptor cleanup, not this map.
+        for handle, binding in tuple(self.bindings.items()):
+            if binding.proof.revoked:
+                _ = self.bindings.pop(handle, None)
+
+    def _bind(self, body: dict[str, object], owner: _Owner) -> dict[str, JsonValue]:
+        self._purge_revoked()
+        if set(body) != {"op", "path", "device", "inode", "kernel_id", "generation"} or (
+            len(self.bindings) >= _MAX_BINDINGS
+            or body.get("kernel_id") != owner.kernel_id
+            or body.get("generation") != owner.generation
+        ):
+            raise _UnavailableError
+        path = _string(body.get("path"))
+        identity = (_int(body.get("device")), _int(body.get("inode")))
+        # A wrong supplied path/physical identity is not shared mapper loss.
+        # Reject it before any optional lookup, and do not probe a fenced epoch.
+        if not self.authority.mapping_available or not matching_identity(self.root, path, identity):
+            raise _UnavailableError
+        file_id = self._mapped_id(self._manager(), path)
+        if file_id is None:
+            raise _UnavailableError
+        room, proof = self._room(file_id, path, identity)
+        name = secrets.token_urlsafe(24)
+        self.bindings[name] = _Binding(owner, file_id, room, proof, identity)
+        return {"handle": name, "file_id": file_id, "path": path}
+
+    def _selected(self, handle: str, owner: _Owner) -> tuple[DocumentRoom, str]:
+        selected = self.bindings.get(handle)
+        if selected is None or selected.owner != owner or not self.authority.mapping_available:
+            raise _UnavailableError
+        manager = self._manager()
+        path = self._mapped_path(manager, selected.file_id)
+        if path is None or self._mapped_id(manager, path) != selected.file_id:
+            selected.proof.revoke()
+            raise _UnavailableError
+        room, proof = self._room(selected.file_id, path, selected.identity, revoke_on_loss=True)
+        if room is not selected.room or proof is not selected.proof:
+            raise _UnavailableError
+        return room, path
+
+    def request(self, body: dict[str, object], owner: _Owner) -> dict[str, JsonValue]:
+        operation = body.get("op")
+        if operation == "bind":
+            return self._bind(body, owner)
+        handle = _string(body.get("handle"), 64)
+        if operation == "revoke" and set(body) == {"op", "handle"}:
+            _ = self.bindings.pop(handle, None)
+            return {"revoked": True}
+        if operation == "read_notebook" and set(body) == {
+            "op",
+            "handle",
+            "name",
+            "response_format",
+            "start_index",
+            "limit",
+        }:
+            name = _string(body.get("name"))
+            response_format = _string(body.get("response_format"), 16)
+            start, limit = _int(body.get("start_index")), _int(body.get("limit"))
+            if response_format not in {"brief", "detailed"}:
+                raise _UnavailableError
+            room, path = self._selected(handle, owner)
+            content = _notebook(room, name, response_format, start, limit)
+        elif operation == "read_cell" and set(body) == {
+            "op",
+            "handle",
+            "cell_index",
+            "include_outputs",
+        }:
+            cell_index = _int(body.get("cell_index"))
+            include_outputs = _bool(body.get("include_outputs"))
+            room, path = self._selected(handle, owner)
+            content = _read_cell(room, cell_index, include_outputs=include_outputs)
+        else:
+            raise _UnavailableError
+        again, current = self._selected(handle, owner)
+        if again is not room or current != path:
+            raise _UnavailableError
+        return {
+            "path": path,
+            "content": [cast("JsonValue", item.model_dump(mode="json")) for item in content],
+        }
+
+    def event(self, schema_id: str, data: dict[str, object]) -> dict[str, object]:
+        """Modify only internal synchronous evidence, not event payloads."""
+        if schema_id == _EVENT_SCHEMA:
+            self.authority.event(data)
+            self._purge_revoked()
+        return data
+
+    async def observe(self, schema_id: str, data: dict[str, object], logger: object) -> None:
+        """Keep pinned event delivery enabled; invalidation is synchronous."""
+        _ = schema_id, data, logger
+
+    def close(self) -> None:
+        self.bindings.clear()
+        self.authority.close()
+
+
+class _Handler(APIHandler):
+    auth_resource: ClassVar[str] = "contents"
+
+    @authenticated
+    @authorized
+    def post(self) -> None:
+        """Serve only the fixed authenticated owner-scoped adapter."""
+        state = self.settings.get("jupyter_live_document_adapter_v1")
+        if not isinstance(state, _Adapter):
+            raise HTTPError(409, "Document adapter unavailable")
+        try:
+            capability = self.request.headers.get(_OWNER_HEADER, "")
+            owner = state.owner(capability)
+            if len(self.request.body) > _MAX_REQUEST:
+                raise _UnavailableError
+            supplied = cast("object", json.loads(self.request.body, object_pairs_hook=_object))
+            if not isinstance(supplied, dict):
+                raise _UnavailableError
+            body = cast("dict[str, object]", supplied)
+            response = state.request(body, owner)
+            if state.owner(capability) != owner:
+                raise _UnavailableError
+            if len(json.dumps(response, ensure_ascii=False).encode()) > _MAX_RESPONSE:
+                raise _UnavailableError
+        except (
+            RuntimeError,
+            OSError,
+            ValueError,
+            TypeError,
+            AttributeError,
+            KeyError,
+            sqlite3.Error,
+        ):
+            raise HTTPError(409, "Document continuity is unverified") from None
+        self.finish(response)
+
+
+def _load_jupyter_server_extension(serverapp: _App) -> None:  # pyright: ignore[reportUnusedFunction]
+    if type(serverapp.contents_manager) is not DocumentContentsManager:
+        raise _UnavailableError
+    # Prove this actual server can verify both original live process locks
+    # before registering any optional route. Unsupported VFS/ABI leaves the
+    # readiness probe red and the controller falls back before kernel create.
+    initial_owner = _private_file("document-owner", _MAX_OWNER)
+    pid, _ = owner_record(initial_owner)
+    _private_lease(pid)
+    adapter = _Adapter(serverapp)
+    DocumentContentsManager.authority = adapter.authority
+    serverapp.web_app.settings["jupyter_live_document_adapter_v1"] = adapter
+    serverapp.event_logger.add_modifier(schema_id=_EVENT_SCHEMA, modifier=adapter.event)
+    serverapp.event_logger.add_listener(schema_id=_EVENT_SCHEMA, listener=adapter.observe)
+    base = _string(serverapp.web_app.settings.get("base_url"))
+    serverapp.web_app.add_handlers(".*$", [(url_path_join(base, _ROUTE), _Handler)])
+    _ = atexit.register(adapter.close)
+
+
+def _jupyter_server_extension_points() -> list[dict[str, str]]:  # pyright: ignore[reportUnusedFunction]
+    return [{"module": "jupyter_live_document_runtime_v1"}]
