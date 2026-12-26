@@ -466,7 +466,7 @@ function liveFixture() {
   f.synthetic={sha:'3'.repeat(40),tree:{sha:CANDIDATE_TREE},parents:[{sha:B},{sha:H}]};
   f.pr.merge_commit_sha=f.synthetic.sha;
   f.reviewPacket={schema:2,repo:'jlee-ax/jupyter-live-mcp',pr:7,head:H,base:B,tree:CANDIDATE_TREE,
-    reviewer:'gpt-6.2-astra-ultra',mode:'routine',verdict:'APPROVE',reviewed_at:reviewTime,
+    reviewer:'gpt-6.3-astra-ultra',mode:'routine',verdict:'APPROVE',reviewed_at:reviewTime,
     evidence_sha256:'1'.repeat(64),findings:[],body:'Independent exact candidate and hosted tests verified.',
     workflow_runs:{ci:100,validator:101},nonce:'2'.repeat(32),registration:structuredClone(P.constants.REGISTRATION)};
   f.reviewComment={id:56,user:f.comment.user,author_association:'OWNER',issue_url:f.comment.issue_url,
@@ -723,6 +723,8 @@ for(const [name,mutate,code] of [
   ['tampered owner packet',f=>f.reviewComment.body+='x','INDEPENDENT_REVIEW_PACKET_INVALID'],
   ['wrong owner packet actor',f=>f.reviewComment.user={id:1,login:'other'},'INDEPENDENT_REVIEW_OWNER_PACKET_MISSING'],
   ['edited owner packet',f=>f.reviewComment.updated_at=stamp,'INDEPENDENT_REVIEW_OWNER_PACKET_MISSING'],
+  ['previous reviewer model',f=>{f.reviewPacket.reviewer='gpt-6.2-astra-ultra';f.refreshReview();},'INDEPENDENT_REVIEW_PACKET_INVALID'],
+  ['mislabeled review',f=>{f.review.body=f.review.body.replace('GPT-6.3 Astra Ultra','GPT-6.2 Astra Ultra');},'INDEPENDENT_REVIEW_PACKET_TUPLE_MISMATCH'],
   ['wrong packet tree',f=>{f.reviewPacket.tree=X;f.refreshReview();},'INDEPENDENT_REVIEW_PACKET_TUPLE_MISMATCH'],
   ['wrong packet base',f=>{f.reviewPacket.base=X;f.refreshReview();},'INDEPENDENT_REVIEW_PACKET_TUPLE_MISMATCH'],
   ['wrong packet mode',f=>{f.reviewPacket.mode='setup';f.refreshReview();},'INDEPENDENT_REVIEW_PACKET_TUPLE_MISMATCH'],

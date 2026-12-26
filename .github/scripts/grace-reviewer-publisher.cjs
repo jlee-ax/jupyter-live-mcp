@@ -66,7 +66,7 @@ function samePermissions(p) {
 function validatePacket(p, commandTimestamp, now) {
   requireReview(exact(p, PACKET_KEYS) && p.schema === 2 && p.repo === REPO && id(p.pr) &&
     hex(p.head,SHA) && hex(p.base,SHA) && p.head !== p.base && hex(p.tree,SHA) &&
-    p.reviewer === 'gpt-6.2-astra-ultra' && ['routine','setup'].includes(p.mode) &&
+    p.reviewer === 'gpt-6.3-astra-ultra' && ['routine','setup'].includes(p.mode) &&
     Object.hasOwn(MODE,p.verdict) && hex(p.evidence_sha256,DIGEST) && hex(p.nonce,NONCE),
   'PACKET_FIELDS_OR_IDENTITY');
   // The immutable, authenticated owner comment attests the separately checked
@@ -433,7 +433,7 @@ async function preflightContext({env,event,get,now=Date.now,config=configFromEnv
 }
 async function preflight(options){return (await preflightContext(options)).p;}
 const body=p=>[
-  'Independent release-candidate review — GPT-6.2 Astra Ultra.',
+  'Independent release-candidate review — GPT-6.3 Astra Ultra.',
   'Head: '+p.head,'Base: '+p.base,'Tree: '+p.tree,
   'Independent evidence SHA-256: '+p.evidence_sha256,
   '',p.body,

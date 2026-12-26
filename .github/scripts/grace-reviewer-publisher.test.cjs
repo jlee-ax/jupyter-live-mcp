@@ -21,7 +21,7 @@ function command(p) {
   return '/grace-reviewer publish digest='+R.hash(bytes)+' packet='+bytes.toString('base64url');
 }
 function fixture(options={}){
-  const pkt={schema:2,repo:K.REPO,pr:PR,head:H,base:B,tree:T,reviewer:'gpt-6.2-astra-ultra',
+  const pkt={schema:2,repo:K.REPO,pr:PR,head:H,base:B,tree:T,reviewer:'gpt-6.3-astra-ultra',
     registration:structuredClone(K.REGISTRATION),
     mode:'setup',verdict:'APPROVE',reviewed_at:new Date(NOW-2000).toISOString(),
     evidence_sha256:'e'.repeat(64),findings:[],
@@ -163,6 +163,7 @@ test('reviewer: one official exact-head APPROVE, constrained token, revoked befo
   const f=fixture();const o=await R.publish(f.ctx);
   assert.equal(o.result,'PUBLISHED');assert.equal(o.head,H);assert.equal(o.reviewId,123);assert.equal(f.keyReads,1);
   assert.equal(f.posts.length,1);assert.equal(f.posts[0].event,'APPROVE');assert.equal(f.posts[0].commit_id,H);
+  assert.equal(f.posts[0].body.split('\n')[0],'Independent release-candidate review — GPT-6.3 Astra Ultra.');
   const i=f.calls.findIndex(c=>c[0]==='DELETE'),j=f.calls.findIndex(c=>c[0]==='READ'&&c[1]===REVIEW+'/123');
   assert.ok(i>=0&&j>i);assert.equal(f.calls.filter(c=>c[0]==='POST'&&c[1]===REVIEW).length,1);
 });
@@ -181,6 +182,14 @@ test('reviewer: same already confirmed decision is read-only and no mint or re-p
   assert.equal(o.result,'ALREADY_PUBLISHED');assert.equal(f.posts.length,1);assert.equal(f.keyReads,1);
   assert.ok(f.calls.every(x=>x[0]==='READ'));
 });
+for(const [label,change] of [['head',{nonce:'1'.repeat(32)}],['nonce',{head:'9'.repeat(40)}]]){
+  test('reviewer: previous model still reserves the same '+label,async()=>{
+    const f=fixture();
+    f.history.push({...f.comment,id:COMMENT-1,body:command({...f.pkt,...change,reviewer:'gpt-6.2-astra-ultra'})});
+    await check(f,'EARLIER_DISPATCH_DO_NOT_REPEAT');
+    assert.equal(f.keyReads,0);assert.equal(f.posts.length,0);
+  });
+}
 test('reviewer: separate authenticated original comment expected; same-head new dispatch is not a replay authorization',async()=>{
   const f=fixture();f.history.push({...structuredClone(f.comment),id:COMMENT-1});
   await check(f,'EARLIER_DISPATCH_DO_NOT_REPEAT');assert.equal(f.keyReads,0);assert.equal(f.posts.length,0);
@@ -221,6 +230,8 @@ for(const [name,mutate,code] of [
   });
 }
 for(const [name,pkt,code] of [
+  ['previous reviewer model',{reviewer:'gpt-6.2-astra-ultra'},'PACKET_FIELDS_OR_IDENTITY'],
+  ['wrong reasoning effort',{reviewer:'gpt-6.3-astra-max'},'PACKET_FIELDS_OR_IDENTITY'],
   ['wrong model',{reviewer:'developer'},'PACKET_FIELDS_OR_IDENTITY'],
   ['owner verdict claims approval with blocker',{findings:['This is a demonstrated blocker.']},'VERDICT_BLOCKER_CONFLICT'],
   ['request changes without blocker',{verdict:'REQUEST_CHANGES',workflow_runs:{ci:null,validator:null}},'VERDICT_BLOCKER_CONFLICT'],
@@ -569,6 +580,7 @@ for(const [label,mutate,code] of [
   ['original decision digest changed',f=>{f.resume.original_digest='0'.repeat(64);f.rewriteResume();},'RESUME_ORIGINAL_DECISION_CONFLICT'],
   ['original decision nonce reused',f=>{f.resume.nonce=f.originalDecision.nonce;f.rewriteResume();},'RESUME_AUTHORIZATION_CONFLICT'],
   ['original comment expired',f=>{f.original.created_at=new Date(NOW-K.REVIEW_TTL-1).toISOString();f.original.updated_at=f.original.created_at;},'COMMAND_EXPIRED'],
+  ['previous model decision',f=>{f.original.body=command({...f.pkt,reviewer:'gpt-6.2-astra-ultra'});},'PACKET_FIELDS_OR_IDENTITY'],
   ['original v1 decision',f=>{const p=structuredClone(f.pkt);p.schema=1;delete p.registration;f.original.body=command(p);},'PACKET_FIELDS_OR_IDENTITY'],
   ['resume attestation public',f=>{f.resume.registration.visibility='public';f.rewriteResume();},'OWNER_REGISTRATION_ATTESTATION'],
   ['resume attestation stale',f=>{f.comment.created_at=new Date(NOW-K.TTL-1).toISOString();f.comment.updated_at=f.comment.created_at;f.rewriteResume();},'COMMAND_EXPIRED'],
