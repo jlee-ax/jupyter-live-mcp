@@ -1,0 +1,638 @@
+# Copyright (c) 2026 jlee-ax
+"""Controller C1 evidence boundaries with real selected lease and synthetic peer."""
+
+from __future__ import annotations
+
+import os
+import time
+import uuid
+from pathlib import Path
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, cast
+
+import anyio
+import pytest
+from anyio.abc import SocketAttribute, SocketStream
+from mcp.types import CallToolResult, TextContent, Tool
+
+# diff-guard-ok: existing synthetic selected runtime and authenticated queue fixture.
+from test_execution_receipts import (  # pyright: ignore[reportImplicitRelativeImport]
+    TOKEN,
+    fake_generation,
+    peer,
+    selected,
+)
+
+from jupyter_live_mcp.backend import BackendConnection
+from jupyter_live_mcp.controller import Controller
+from jupyter_live_mcp.document_profile import DOCUMENT_PROFILE
+from jupyter_live_mcp.document_provenance import owner_lock_format
+from jupyter_live_mcp.document_recovery import (
+    DocumentRecovery,
+    ManagerChange,
+    _bounded_document_json,  # pyright: ignore[reportPrivateUsage]
+    _DocumentRefusedError,  # pyright: ignore[reportPrivateUsage]
+    _fixed_loopback,  # pyright: ignore[reportPrivateUsage]
+    _read_content,  # pyright: ignore[reportPrivateUsage]
+    _Selection,  # pyright: ignore[reportPrivateUsage]
+)
+from jupyter_live_mcp.kernel_identity import KernelBusyError
+from jupyter_live_mcp.runtime import SessionManager
+from jupyter_live_mcp.runtime_models import SessionInfo, SessionRuntimeError
+from jupyter_live_mcp.session_registry import write_session
+
+if TYPE_CHECKING:
+    from pydantic import JsonValue
+
+pytestmark = pytest.mark.skipif(owner_lock_format() is None, reason="Known POSIX owner record lock")
+PATH = "analysis.ipynb"
+ALIAS = "analysis"
+HANDLE = "A" * 32
+
+
+@pytest.fixture
+def anyio_backend() -> str:
+    return "asyncio"
+
+
+def _supported(_python: str) -> bool:
+    return True
+
+
+@pytest.fixture(autouse=True)
+def _synthetic_typed_child(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These unit fixtures supply the typed child result explicitly."""
+
+    def fixture_ready(backend: BackendConnection) -> bool:
+        return backend.epoch > 0 and not backend.transport_lost
+
+    monkeypatch.setattr(BackendConnection, "document_observer_ready", property(fixture_ready))
+
+
+def _retire(backend: BackendConnection) -> None:
+    backend._lost_epoch = backend.epoch  # pyright: ignore[reportPrivateUsage]
+    backend._closing = True  # pyright: ignore[reportPrivateUsage]
+    backend._closed.set()  # pyright: ignore[reportPrivateUsage]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "fault", ["none", "epoch", "owner", "registry", "replacement", "pre_epoch"]
+)
+# diff-guard-ok: exact selected lease/FD and synthetic metadata/transport boundary.
+async def test_document_read_rejects_late_result_and_preflight_epoch_mismatch(  # noqa: PLR0915, C901
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str
+) -> None:
+    monkeypatch.setattr("jupyter_live_mcp.runtime.kernel_generation", fake_generation)
+    monkeypatch.setattr("jupyter_live_mcp.runtime.document_profile_supported", _supported)
+    root = tmp_path / "state"
+    with peer() as fixture:
+        original, env = selected(root, fixture)
+        info = original.model_copy(update={"document_profile": DOCUMENT_PROFILE})
+        write_session(Path(info.state_dir), info)
+        path = root / PATH
+        _ = await anyio.Path(path).write_text("original fixture", encoding="utf-8")
+        runtime = SessionManager(root)
+        assert await runtime.attach(Path(info.state_dir), root, env) == info
+        async with anyio.create_task_group() as tasks:
+            backend = BackendConnection(tasks)
+            backend._epoch = 1  # pyright: ignore[reportPrivateUsage]
+            backend.tools = [Tool(name="read_cell", inputSchema={"type": "object"})]
+            doc = DocumentRecovery(runtime, backend)
+            calls: list[str] = []
+            transferred_owner: list[str] = []
+
+            async def toy_selection(name: str) -> _Selection:
+                return _Selection(
+                    name=name, exists=True, path=PATH, current=ALIAS, kernel_id=info.kernel_id
+                )
+
+            async def toy_adapter(body: dict[str, JsonValue]) -> object:
+                op = body["op"]
+                assert isinstance(op, str)
+                calls.append(op)
+                if op == "bind":
+                    return {"handle": HANDLE, "file_id": str(uuid.uuid4()), "path": PATH}
+                assert op == "read_cell"
+                if fault == "epoch":
+                    backend._epoch = 2  # pyright: ignore[reportPrivateUsage]
+                    backend._lost_epoch = 2  # pyright: ignore[reportPrivateUsage]
+                elif fault == "owner":
+                    runtime.revoke_document_capability(rotate=True)
+                    transferred_owner.append(runtime.document_owner)
+                elif fault == "registry":
+                    write_session(
+                        Path(info.state_dir),
+                        info.model_copy(update={"kernel_generation": "another"}),
+                    )
+                elif fault == "replacement":
+                    _ = await anyio.Path(path).rename(root / "original-held")
+                    _ = await anyio.Path(path).write_text("replacement", encoding="utf-8")
+                return {"path": PATH, "content": [{"type": "text", "text": "actual fixture value"}]}
+
+            monkeypatch.setattr(doc, "_selection", toy_selection)
+            monkeypatch.setattr(doc, "_request", toy_adapter)
+            try:
+                prepared = await doc.prepare(ALIAS, PATH)
+                assert prepared is not None
+                fd = prepared.descriptor
+                assert fd is not None
+                await doc.selected(prepared, tool_error=False)
+                assert doc.available
+                _retire(backend)
+                if fault == "pre_epoch":
+                    backend._epoch = 2  # pyright: ignore[reportPrivateUsage]
+                    backend._lost_epoch = 2  # pyright: ignore[reportPrivateUsage]
+                if fault == "none":
+                    result = await doc.read("read_cell", {"cell_index": 0})
+                    assert result.structuredContent is None
+                    assert result.content[0].type == "text"
+                else:
+                    with pytest.raises(SessionRuntimeError, match=r"changed|provenance"):
+                        _ = await doc.read("read_cell", {"cell_index": 0})
+                assert calls == (["bind"] if fault == "pre_epoch" else ["bind", "read_cell"])
+                if fault == "owner":
+                    assert transferred_owner == [runtime.document_owner]
+                # No new backend, submitted work, repair or new selection.
+                doc.clear()
+                assert prepared.descriptor is None
+            finally:
+                doc.clear()
+                await runtime.detach()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("definite", [False, True])
+async def test_unknown_or_conflict_binding_response_fences_exact_owner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, definite: bool
+) -> None:
+    monkeypatch.setattr("jupyter_live_mcp.runtime.kernel_generation", fake_generation)
+    monkeypatch.setattr("jupyter_live_mcp.runtime.document_profile_supported", _supported)
+    root = tmp_path / "state"
+    with peer() as fixture:
+        original, env = selected(root, fixture)
+        info = original.model_copy(update={"document_profile": DOCUMENT_PROFILE})
+        write_session(Path(info.state_dir), info)
+        _ = await anyio.Path(root / PATH).write_text("fixture", encoding="utf-8")
+        runtime = SessionManager(root)
+        assert await runtime.attach(Path(info.state_dir), root, env) == info
+        async with anyio.create_task_group() as tasks:
+            backend = BackendConnection(tasks)
+            backend._epoch = 1  # pyright: ignore[reportPrivateUsage]
+            doc = DocumentRecovery(runtime, backend)
+            old_owner = runtime.document_owner
+
+            async def toy_selection(name: str) -> _Selection:
+                return _Selection(
+                    name=name, exists=True, path=PATH, current=ALIAS, kernel_id=info.kernel_id
+                )
+
+            async def toy_adapter(body: dict[str, JsonValue]) -> object:
+                assert body["op"] == "bind"
+                if definite:
+                    message = "Fixture response may follow hidden allocation"
+                    raise _DocumentRefusedError(message)
+                message = "Lost metadata response after possible allocation"
+                raise TimeoutError(message)
+
+            monkeypatch.setattr(doc, "_selection", toy_selection)
+            monkeypatch.setattr(doc, "_request", toy_adapter)
+            try:
+                prepared = await doc.prepare(ALIAS, PATH)
+                assert prepared is not None
+                fd = prepared.descriptor
+                assert fd is not None
+                await doc.selected(prepared, tool_error=False)
+                assert not doc.available
+                assert runtime.document_owner != old_owner
+                assert runtime.document_owner
+                assert prepared.descriptor is None
+                # The closed integer may already be reused by the newly
+                # rotated owner file. It must not still retain the notebook.
+                try:
+                    remaining = os.fstat(fd)
+                except OSError:
+                    pass
+                else:
+                    actual = (root / PATH).stat()
+                    assert (remaining.st_dev, remaining.st_ino) != (actual.st_dev, actual.st_ino)
+                with pytest.raises(SessionRuntimeError, match="No verified"):
+                    _ = await doc.read("read_cell", {"cell_index": 0})
+            finally:
+                doc.clear()
+                await runtime.detach()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("loss", [False, True])
+async def test_manager_mutation_withholds_stale_alias_even_when_original_generation_survives(  # noqa: PLR0915, C901
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, loss: bool
+) -> None:
+    monkeypatch.setattr("jupyter_live_mcp.runtime.kernel_generation", fake_generation)
+    monkeypatch.setattr("jupyter_live_mcp.runtime.document_profile_supported", _supported)
+    clone = "clone.ipynb"
+    root = tmp_path / "state"
+    with peer() as fixture:
+        original, env = selected(root, fixture)
+        info = original.model_copy(update={"document_profile": DOCUMENT_PROFILE})
+        write_session(Path(info.state_dir), info)
+        for path in (PATH, clone):
+            _ = await anyio.Path(root / path).write_text("fixture", encoding="utf-8")
+        runtime = SessionManager(root)
+        assert await runtime.attach(Path(info.state_dir), root, env) == info
+        async with anyio.create_task_group() as tasks:
+            backend = BackendConnection(tasks)
+            backend._epoch = 1  # pyright: ignore[reportPrivateUsage]
+            backend.tools = [
+                Tool(name=name, inputSchema={"type": "object"})
+                for name in ("read_cell", "use_notebook", "execute_cell")
+            ]
+            monkeypatch.setattr(
+                BackendConnection, "ready", BackendConnection.document_observer_ready
+            )
+            controller = Controller(backend, runtime)
+            controller._selection_confirmed = True  # pyright: ignore[reportPrivateUsage]
+            doc = controller._documents  # pyright: ignore[reportPrivateUsage]
+            kernels = {ALIAS: info.kernel_id, "clone": info.kernel_id}
+            current = ALIAS
+            handles = iter(["B" * 32, "A" * 32])
+            calls: list[dict[str, JsonValue]] = []
+
+            async def toy_selection(name: str) -> _Selection:
+                return _Selection(
+                    name=name,
+                    exists=True,
+                    path=PATH if name == ALIAS else clone,
+                    current=current,
+                    kernel_id=kernels[name],
+                )
+
+            async def toy_adapter(body: dict[str, JsonValue]) -> object:
+                calls.append(body)
+                if body["op"] == "bind":
+                    return {
+                        "handle": next(handles),
+                        "file_id": str(uuid.uuid4()),
+                        "path": body["path"],
+                    }
+                if body["op"] == "revoke":
+                    return {"revoked": True}
+                assert body["handle"] == "B" * 32
+                return {"path": clone, "content": [{"type": "text", "text": "clone"}]}
+
+            ordinary_calls: list[str] = []
+            tickets: list[ManagerChange] = []
+            suspend = doc.suspend_manager
+
+            def capture(name: str, args: dict[str, JsonValue]) -> ManagerChange | None:
+                change = suspend(name, args)
+                if change is not None and name == "execute_cell":
+                    tickets.append(change)
+                return change
+
+            monkeypatch.setattr(doc, "suspend_manager", capture)
+
+            async def toy_backend(name: str, args: dict[str, JsonValue]) -> CallToolResult:
+                nonlocal current
+                ordinary_calls.append(name)
+                if name == "use_notebook":
+                    current = str(args["notebook_name"])
+                    assert args["kernel_id"] == info.kernel_id
+                    return CallToolResult(
+                        content=[TextContent(type="text", text="fixture selected")]
+                    )
+                assert name == "execute_cell"
+                assert ALIAS not in doc._bound  # pyright: ignore[reportPrivateUsage]
+                # Actual pinned manager may replace this alias while the
+                # independently selected native generation still survives.
+                kernels[ALIAS] = str(uuid.uuid4())
+                current = ALIAS
+                await runtime.ensure_generation()
+                if loss:
+                    _retire(backend)
+                    message = "Fixture ordinary effect is unverified after transport loss."
+                    raise RuntimeError(message)
+                return CallToolResult(content=[TextContent(type="text", text="fixture executed")])
+
+            monkeypatch.setattr(backend, "call", toy_backend)
+            monkeypatch.setattr(doc, "_selection", toy_selection)
+            monkeypatch.setattr(doc, "_request", toy_adapter)
+            try:
+                for alias, path in (("clone", clone), (ALIAS, PATH)):
+                    answer = await controller.call(
+                        "use_notebook", {"notebook_name": alias, "notebook_path": path}
+                    )
+                    assert not answer.isError
+                assert doc.available
+                assert len(doc._bound) == 2  # pyright: ignore[reportPrivateUsage]
+                for operation in ("execute_cell", "insert_execute_code_cell"):
+                    with pytest.raises(SessionRuntimeError, match="Select the requested"):
+                        _ = await controller.call(
+                            operation, {"notebook_name": "clone", "cell_index": 0}
+                        )
+                if loss:
+                    with pytest.raises(RuntimeError, match="unverified"):
+                        _ = await controller.call(
+                            "execute_cell", {"notebook_name": ALIAS, "cell_index": 0}
+                        )
+                else:
+                    answer = await controller.call(
+                        "execute_cell", {"notebook_name": ALIAS, "cell_index": 0}
+                    )
+                    assert not answer.isError
+                    _retire(backend)
+                assert ALIAS not in doc._bound  # pyright: ignore[reportPrivateUsage]
+                before = len(calls)
+                with pytest.raises(SessionRuntimeError, match="No verified"):
+                    _ = await controller.call(
+                        "read_cell", {"notebook_name": ALIAS, "cell_index": 0}
+                    )
+                assert len(calls) == before
+                result = await controller.call(
+                    "read_cell", {"notebook_name": "clone", "cell_index": 0}
+                )
+                assert result.content[0].type == "text"
+                assert len([x for x in calls if x["op"] == "bind"]) == 2
+                assert ordinary_calls == ["use_notebook", "use_notebook", "execute_cell"]
+                assert len(tickets) == 1
+                assert tickets[0].operation == "execute_cell"
+                prior_count = len(calls)
+                await doc.settle_manager(tickets[0], tool_error=False)
+                assert len(calls) == prior_count
+                assert ALIAS not in doc._bound  # pyright: ignore[reportPrivateUsage]
+                # Clearing the exact epoch consumes pending authority and
+                # releases withheld descriptors; stale completion cannot revive.
+                pending = suspend("execute_code", {})
+                assert pending is not None
+                doc.clear(rotate=True)
+                assert all(x.prepared.descriptor is None for x in pending.bindings.values())
+                await doc.settle_manager(pending, tool_error=False)
+                assert not doc.available
+                assert len(calls) == prior_count
+            finally:
+                doc.clear()
+                await runtime.detach()
+
+
+@pytest.mark.anyio
+async def test_failed_epoch_must_retire_and_busy_refusal_preserves_exact_candidate(  # noqa: PLR0915
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("jupyter_live_mcp.runtime.kernel_generation", fake_generation)
+    monkeypatch.setattr("jupyter_live_mcp.runtime.document_profile_supported", _supported)
+    root = tmp_path / "state"
+    with peer() as fixture:
+        original, env = selected(root, fixture)
+        info = original.model_copy(update={"document_profile": DOCUMENT_PROFILE})
+        write_session(Path(info.state_dir), info)
+        _ = await anyio.Path(root / PATH).write_text("fixture", encoding="utf-8")
+        runtime = SessionManager(root)
+        assert await runtime.attach(Path(info.state_dir), root, env) == info
+        async with anyio.create_task_group() as tasks:
+            backend = BackendConnection(tasks)
+            backend._epoch = 1  # pyright: ignore[reportPrivateUsage]
+            backend.tools = [Tool(name="read_cell", inputSchema={"type": "object"})]
+            doc = DocumentRecovery(runtime, backend)
+            calls: list[str] = []
+            busy = False
+            original_generation = runtime.ensure_generation
+
+            async def generation() -> None:
+                if busy:
+                    msg = "Kernel is busy"
+                    raise KernelBusyError(msg)
+                await original_generation()
+
+            async def selection(name: str) -> _Selection:
+                return _Selection(
+                    name=name, exists=True, path=PATH, current=ALIAS, kernel_id=info.kernel_id
+                )
+
+            async def request(body: dict[str, JsonValue]) -> object:
+                name = str(body["op"])
+                calls.append(name)
+                if name == "bind":
+                    return {"handle": HANDLE, "file_id": str(uuid.uuid4()), "path": PATH}
+                return {"path": PATH, "content": [{"type": "text", "text": "actual"}]}
+
+            monkeypatch.setattr(doc, "_selection", selection)
+            monkeypatch.setattr(doc, "_request", request)
+            monkeypatch.setattr(runtime, "ensure_generation", generation)
+            try:
+                prepared = await doc.prepare(ALIAS, PATH)
+                assert prepared is not None
+                await doc.selected(prepared, tool_error=False)
+                backend._lost_epoch = 1  # pyright: ignore[reportPrivateUsage]
+                assert doc.available
+                assert not doc.recovery_tools()
+                with pytest.raises(SessionRuntimeError, match="not fully retired"):
+                    _ = await doc.read("read_cell", {"cell_index": 0})
+                assert doc.available
+                assert calls == ["bind"]
+                _retire(backend)
+                assert len(doc.recovery_tools()) == 1
+                busy = True
+                with pytest.raises(KernelBusyError):
+                    _ = await doc.read("read_cell", {"cell_index": 0})
+                assert doc.available
+                assert calls == ["bind"]
+                busy = False
+                answer = await doc.read("read_cell", {"cell_index": 0})
+                assert answer.content[0].type == "text"
+                assert calls == ["bind", "read_cell"]
+            finally:
+                doc.clear()
+                await runtime.detach()
+
+
+def test_strict_private_document_response_shape_and_fixed_loopback() -> None:
+    assert _fixed_loopback("http://127.0.0.1:12345")
+    for value in [
+        "http://127.0.0.1:12345/elsewhere",
+        "http://127.0.0.1:12345?x",
+        "https://127.0.0.1:12345",
+        "http://localhost:12345",
+        "http://fake@127.0.0.1:12345",
+        "http://127.0.0.1:12345#x",
+    ]:
+        assert not _fixed_loopback(value)
+    for malformed in [b'{"x":1,"x":2}', b'{"x":{"y":1,"y":2}}', b'{"x":NaN}', b'{"x":"\xff"}']:
+        with pytest.raises(ValueError, match=r"Duplicate|Nonfinite|decode"):
+            _ = _bounded_document_json(malformed)
+    assert (
+        _read_content(
+            {
+                "path": PATH,
+                "content": [{"type": "text", "text": "fixture", "meta": None, "annotations": None}],
+            }
+        ).path
+        == PATH
+    )
+    for content in [
+        {"type": "text", "text": "ok", "extra": 1},
+        {"type": "text", "text": 1},
+        {"type": "image", "data": "not base64", "mimeType": "image/png"},
+    ]:
+        with pytest.raises(ValueError, match=r"Unexpected|Invalid|Malformed"):
+            _ = _read_content({"path": PATH, "content": [content]})
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["ok", "slow", "redirect", "duplicate", "oversize", "wrong_type"])
+async def test_actual_private_http_absolute_elapsed_and_no_follow_or_retry(  # noqa: PLR0915
+    monkeypatch: pytest.MonkeyPatch, mode: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Real loopback HTTP fixture, no Jupyter, no actual account or credentials."""
+    # Only the controlled trickle uses a deliberately compressed timeout.
+    # Normal success uses the production bound, including cold client setup.
+    monkeypatch.setattr(
+        "jupyter_live_mcp.document_recovery._DOCUMENT_DEADLINE", 0.2 if mode == "slow" else 2.0
+    )
+    monkeypatch.setattr("jupyter_live_mcp.document_recovery._MAX_REPLY", 128)
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:1")
+    monkeypatch.setenv("ALL_PROXY", "http://127.0.0.1:1")
+    calls: list[bytes] = []
+    async with await anyio.create_tcp_listener(local_host="127.0.0.1", local_port=0) as listener:
+        host, port = listener.extra(SocketAttribute.local_address)  # noqa: S610
+        assert host == "127.0.0.1"
+        info = SessionInfo(
+            project="/fixture",
+            python="/fixture/python",
+            prefix="/fixture",
+            url=f"http://127.0.0.1:{port}",
+            token_file="/fixture/token",  # noqa: S106 -- inert fixture path
+            kernel_id="fixture",
+            kernel_name="fixture",
+            state_dir="/fixture/state",
+            document_profile=DOCUMENT_PROFILE,
+        )
+        runtime = cast(
+            "SessionManager",
+            cast("object", SimpleNamespace(info=info, document_owner="fixture-owner", token=TOKEN)),
+        )
+
+        async def serve(stream: SocketStream) -> None:
+            async with stream:
+                received = b""
+                try:
+                    while b"\r\n\r\n" not in received:
+                        received += await stream.receive()
+                    headers, body = received.split(b"\r\n\r\n", 1)
+                    calls.append(headers.split(b"\r\n", 1)[0])
+                    length_line = next(
+                        line
+                        for line in headers.split(b"\r\n")
+                        if line.lower().startswith(b"content-length:")
+                    )
+                    length = int(length_line.split(b":", 1)[1])
+                    assert 0 < length < 1024
+                    # Read the complete request before closing the socket, so
+                    # a normal response cannot race unread POST bytes and RST.
+                    while len(body) < length:
+                        body += await stream.receive()
+                    assert len(body) == length
+                    if mode == "slow":
+                        header = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                        header += b"Transfer-Encoding: chunked\r\n\r\n"
+                        await stream.send(header)
+                        for _ in range(8):
+                            await stream.send(b"1\r\nx\r\n")
+                            await anyio.sleep(0.08)
+                        await stream.send(b"0\r\n\r\n")
+                        return
+                    if mode == "redirect":
+                        header = b"HTTP/1.1 302 Found\r\nLocation: /unexpected\r\n"
+                        header += b"Content-Length: 0\r\n\r\n"
+                        await stream.send(header)
+                        return
+                    payload = {
+                        "ok": b'{"revoked":true}',
+                        "duplicate": b'{"revoked":false,"revoked":true}',
+                        "oversize": b"x" * 129,
+                        "wrong_type": b'{"revoked":true}',
+                    }[mode]
+                    content_type = "text/html" if mode == "wrong_type" else "application/json"
+                    headers = (
+                        f"HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\n"
+                        f"Content-Length: {len(payload)}\r\n\r\n"
+                    ).encode()
+                    await stream.send(headers + payload)
+                except (anyio.BrokenResourceError, anyio.ClosedResourceError, anyio.EndOfStream):
+                    return
+
+        async with anyio.create_task_group() as tasks:
+            _ = tasks.start_soon(listener.serve, serve)
+            doc = DocumentRecovery(runtime, BackendConnection(tasks))
+            start = time.perf_counter()
+            if mode == "ok":
+                assert await doc._request({"op": "revoke", "handle": HANDLE}) == {"revoked": True}  # pyright: ignore[reportPrivateUsage]
+            else:
+                with pytest.raises(SessionRuntimeError, match=r"Document|Unexpected"):
+                    _ = await doc._request({"op": "revoke", "handle": HANDLE})  # pyright: ignore[reportPrivateUsage]
+            elapsed = time.perf_counter() - start
+            assert elapsed < (1.5 if mode == "slow" else 3.0)
+            if mode == "slow":
+                assert elapsed >= 0.1
+            assert calls == [b"POST /_jupyter-live/document-v1 HTTP/1.1"]
+            with capsys.disabled():
+                print(  # noqa: T201
+                    f"C1B_LOCAL_HTTP mode={mode}",
+                    f"elapsed_ms={elapsed * 1000:.2f}",
+                    f"requests={len(calls)}",
+                )
+            tasks.cancel_scope.cancel()
+
+
+@pytest.mark.anyio
+async def test_ambiguous_selection_never_recovers_or_targets_wrong_document(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("jupyter_live_mcp.runtime.kernel_generation", fake_generation)
+    monkeypatch.setattr("jupyter_live_mcp.runtime.document_profile_supported", _supported)
+    root = tmp_path / "state"
+    with peer() as fixture:
+        original, env = selected(root, fixture)
+        info = original.model_copy(update={"document_profile": DOCUMENT_PROFILE})
+        write_session(Path(info.state_dir), info)
+        for name in (PATH, "empty.ipynb"):
+            _ = await anyio.Path(root / name).write_text("fixture", encoding="utf-8")
+        runtime = SessionManager(root)
+        assert await runtime.attach(Path(info.state_dir), root, env) == info
+        async with anyio.create_task_group() as tasks:
+            backend = BackendConnection(tasks)
+            backend._epoch = 1  # pyright: ignore[reportPrivateUsage]
+            doc = DocumentRecovery(runtime, backend)
+            current = "default"
+
+            async def selection(name: str) -> _Selection:
+                assert name == "default"
+                return _Selection(
+                    name=name, exists=True, path=PATH, current=current, kernel_id=info.kernel_id
+                )
+
+            async def adapter(body: dict[str, JsonValue]) -> object:
+                assert body["op"] == "bind"
+                return {"path": PATH, "file_id": str(uuid.uuid4()), "handle": HANDLE}
+
+            monkeypatch.setattr(doc, "_selection", selection)
+            monkeypatch.setattr(doc, "_request", adapter)
+            try:
+                await doc.selected(await doc.prepare("default", PATH), tool_error=False)
+                assert doc.available
+                change = doc.suspend_manager("use_notebook", {"notebook_name": ""})
+                for alias in ("", "null", "  null ", "[]", "  {}"):
+                    assert await doc.prepare(alias, "empty.ipynb") is None
+                current = ""
+                await doc.settle_manager(change, tool_error=False)
+                assert doc.available
+                assert doc._current is None  # pyright: ignore[reportPrivateUsage]
+                execution = doc.suspend_manager("execute_cell", {"cell_index": 0})
+                assert execution is not None
+                assert set(execution.bindings) == {"default"}
+                _retire(backend)
+                assert not doc.available
+                with pytest.raises(SessionRuntimeError, match="No verified"):
+                    _ = await doc.read("read_cell", {"cell_index": 0})
+            finally:
+                doc.clear()
+                await runtime.detach()

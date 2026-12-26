@@ -12,6 +12,8 @@ from anyio.to_thread import run_sync
 from mcp.types import CallToolResult, TextContent, Tool, ToolAnnotations
 from pydantic import BaseModel, JsonValue, ValidationError
 
+from jupyter_live_mcp.document_profile import DOCUMENT_PROFILE
+from jupyter_live_mcp.document_recovery import DocumentRecovery
 from jupyter_live_mcp.environments import (
     connection_working_dir,
     create_environment,
@@ -20,6 +22,7 @@ from jupyter_live_mcp.environments import (
     install_dependencies,
 )
 from jupyter_live_mcp.execution_ledger import ExecutionLedger
+from jupyter_live_mcp.kernel_identity import KernelBusyError
 from jupyter_live_mcp.notebooks import create_notebook
 from jupyter_live_mcp.runtime_models import SessionRuntimeError
 from jupyter_live_mcp.session_registry import SessionLease
@@ -223,6 +226,7 @@ class Controller:
         self.backend: BackendConnection = backend
         self.runtime: SessionManager = runtime
         self._tracked: TrackedExecutions = TrackedExecutions(runtime)
+        self._documents: DocumentRecovery = DocumentRecovery(runtime, backend)
         self._lock: anyio.Lock = anyio.Lock()
         self._working_dir: Path = connection_working_dir.get() or Path.cwd()
         self._receipt_recovery: str | None = None
@@ -249,6 +253,9 @@ class Controller:
                 self._receipt_recovery_epoch = epoch
                 self._receipt_recovery = "retiring"
                 await self.backend.stop()
+                # A failed epoch is not eligible for document reads until
+                # every admitted backend waiter and child have retired.
+                self.tool_changes.observe()
                 info = self.runtime.info
                 if info is None:
                     self._receipt_recovery = None
@@ -313,27 +320,35 @@ class Controller:
         tools = management_tools(self._working_dir)
         if self._notebook_ready():
             tools.extend(tool for tool in self.backend.tools if tool.name in NOTEBOOK_TOOLS)
+        elif (
+            self._selection_confirmed
+            and self.runtime.info is not None
+            and self.backend.transport_lost
+        ):
+            tools.extend(self._documents.recovery_tools())
         return tools
 
     async def call(self, name: str, args: dict[str, JsonValue]) -> CallToolResult:
-        """Serialize shared operations; order explicit inventory changes before their result."""
+        """Serialize shared operations and settle any inventory-changing result."""
         explicit = name in {"start_session", "attach_session", "detach_session", "stop_session"}
+        settle = explicit
         watermark = 0
         try:
             async with self._lock:
+                degraded_read = (
+                    name in {"read_notebook", "read_cell"} and self.backend.transport_lost
+                )
+                before = self.tool_changes.watermark
                 try:
                     return await self._dispatch(name, args)
                 finally:
-                    # Ordinary notebook calls never pay for a fresh inventory.
-                    # Explicit lifecycle can change discovery even on failure.
-                    if explicit:
+                    if explicit or degraded_read:
                         self.tool_changes.observe()
                         watermark = self.tool_changes.watermark
+                        settle = explicit or watermark > before
         finally:
-            if explicit:
-                # The controller lock has been released. Settle the exact
-                # already-recorded invalidation (and any earlier work) before
-                # returning this explicit operation's result or error.
+            if settle:
+                # No owner-lock hold while the exact recorded watermark drains.
                 await self.tool_changes.drain_through(watermark)
 
     def _path(self, value: str, *, expand_user: bool = False) -> Path:
@@ -372,6 +387,13 @@ class Controller:
                         "backend_transport": "lost",
                         "receipt_recovery": recovery or "pending",
                         "notebook_rebind": "not_automatic",
+                        "document_read_continuity": (
+                            "bound_pending_verification"
+                            if self._documents.recovery_tools()
+                            else "retiring"
+                            if self._documents.available
+                            else "unavailable"
+                        ),
                     }
                 return response
             case "stop_session":
@@ -381,8 +403,11 @@ class Controller:
                 # backend or release the cooperative owner before cleanup.
                 with anyio.CancelScope(shield=True):
                     self._selection_confirmed = False
-                    await self.backend.stop()
-                    await self.runtime.stop()
+                    try:
+                        self._documents.clear()
+                    finally:
+                        await self.backend.stop()
+                        await self.runtime.stop()
                 return result({"status": "stopped"})
             case _:
                 operation = (
@@ -463,8 +488,11 @@ class Controller:
             return result(await run_sync(self.runtime.preserved))
         with anyio.CancelScope(shield=True):
             self._selection_confirmed = False
-            await self.backend.stop()
-            await self.runtime.detach()
+            try:
+                self._documents.clear()
+            finally:
+                await self.backend.stop()
+                await self.runtime.detach()
         return result({"status": "detached"})
 
     async def _environment(self, name: str, args: dict[str, JsonValue]) -> CallToolResult:
@@ -527,7 +555,7 @@ class Controller:
             # server, kernel or credential when verification/connection fails.
             await self.runtime.ensure_generation()
             try:
-                await self.backend.start(info, self.runtime.token)
+                await self._start_backend(info)
                 await self.runtime.ensure_generation()
                 self._selection_confirmed = True
             finally:
@@ -540,7 +568,7 @@ class Controller:
         success = False
         try:
             generation = await self.runtime.generation(starting=True)
-            await self.backend.start(info, self.runtime.token)
+            await self._start_backend(info)
             await self._verify_kernel()
             if await self.runtime.generation(starting=True) != generation:
                 message = "Kernel generation changed during environment verification."
@@ -570,7 +598,7 @@ class Controller:
         )
         success = False
         try:
-            await self.backend.start(info, self.runtime.token)
+            await self._start_backend(info)
             await self.runtime.ensure_generation()
             self._selection_confirmed = True
             success = True
@@ -582,6 +610,13 @@ class Controller:
                     await self.backend.stop()
                     await self.runtime.detach()
         return result(info)
+
+    async def _start_backend(self, info: SessionInfo) -> None:
+        self.backend.select_document_observer(
+            info,
+            enabled=bool(self.runtime.document_owner and info.document_profile == DOCUMENT_PROFILE),
+        )
+        await self.backend.start(info, self.runtime.token)
 
     async def _verify_kernel(self) -> None:
         info = self.runtime.info
@@ -608,35 +643,92 @@ print('JUPYTER_LIVE_KERNEL_VERIFIED')
             message = "Kernel identity verification failed."
             raise RuntimeError(message)
 
+    async def _ensure_notebook_generation(self, name: str) -> None:
+        if name in READ_ONLY_NOTEBOOK_TOOLS:
+            return
+        try:
+            await self.runtime.ensure_generation()
+        except KernelBusyError:
+            raise
+        except SessionRuntimeError:
+            if self._documents.available:
+                self._documents.clear(rotate=True)
+            raise
+
+    @staticmethod
+    def _bind_kernel(forwarded: dict[str, JsonValue], expected: str) -> None:
+        requested = forwarded.get("kernel_id")
+        if requested is not None and requested != expected:
+            message = "The requested kernel differs from the selected environment's kernel."
+            raise RuntimeError(message)
+        forwarded["kernel_id"] = expected
+
     async def _notebook(self, name: str, args: dict[str, JsonValue]) -> CallToolResult:
         info = self.runtime.info
         if info is None or name not in NOTEBOOK_TOOLS:
             message = "Select an environment and call start_session before notebook operations."
             raise RuntimeError(message)
         if self.backend.transport_lost:
+            if name in {"read_notebook", "read_cell"}:
+                return await self._documents.read(name, args)
             message = "Notebook backend transport is unavailable; no operation was replayed."
             raise RuntimeError(message)
         if name == "use_notebook":
             self._require_activation()
-        if name not in READ_ONLY_NOTEBOOK_TOOLS:
-            await self.runtime.ensure_generation()
+        await self._ensure_notebook_generation(name)
         forwarded = args.copy()
         if name in {"use_notebook", "execute_code"}:
-            requested_kernel = forwarded.get("kernel_id")
-            if requested_kernel is not None and requested_kernel != info.kernel_id:
-                message = "The requested kernel differs from the selected environment's kernel."
-                raise RuntimeError(message)
-            forwarded["kernel_id"] = info.kernel_id
+            self._bind_kernel(forwarded, info.kernel_id)
         if name == "use_notebook":
             self._require_activation()
-            request = NotebookInput.model_validate(forwarded)
+            return await self._use_notebook(forwarded)
+        if name == "restart_notebook":
+            self._documents.clear(rotate=True)
+            response = await self.backend.call(name, forwarded)
+            if not response.isError:
+                await self._after_restart()
+            return response
+        if name in {"unuse_notebook", "execute_cell", "insert_execute_code_cell", "execute_code"}:
+            return await self._forward_manager(name, forwarded)
+        return await self.backend.call(name, forwarded)
+
+    async def _forward_manager(self, name: str, forwarded: dict[str, JsonValue]) -> CallToolResult:
+        change = self._documents.suspend_manager(name, forwarded)
+        response = None
+        try:
+            response = await self.backend.call(name, forwarded)
+            return response
+        finally:
+            await self._documents.settle_manager(
+                change, tool_error=response is None or bool(response.isError)
+            )
+
+    async def _use_notebook(self, forwarded: dict[str, JsonValue]) -> CallToolResult:
+        request = NotebookInput.model_validate(forwarded)
+        change = self._documents.suspend_manager("use_notebook", forwarded)
+        prepared = None
+        response = None
+        try:
             if request.mode == "create":
                 await create_notebook(self.runtime, request.notebook_path, self._require_activation)
                 forwarded["mode"] = "connect"
-        response = await self.backend.call(name, forwarded)
-        if name == "restart_notebook" and not response.isError:
-            await self._after_restart()
-        return response
+            prepared = await self._documents.prepare(request.notebook_name, request.notebook_path)
+            response = await self.backend.call("use_notebook", forwarded)
+            await self._documents.settle_manager(change, tool_error=bool(response.isError))
+            change = None
+            await self._documents.selected(prepared, tool_error=bool(response.isError))
+            prepared = None
+            return response
+        finally:
+            if prepared is not None:
+                prepared.close()
+            if change is not None:
+                await self._documents.settle_manager(change, tool_error=True)
+
+    async def close_documents(self) -> None:
+        """Release private candidate descriptors before runtime owner teardown."""
+        async with self._lock:
+            self._documents.clear()
 
     async def _after_restart(self) -> None:
         """Record a new generation only after an explicit restart is verified."""

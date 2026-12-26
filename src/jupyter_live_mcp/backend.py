@@ -3,7 +3,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
+import stat
 from datetime import timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Final
@@ -15,6 +17,12 @@ from mcp.client.stdio import stdio_client
 from mcp.shared.exceptions import McpError
 from mcp.shared.message import SessionMessage
 from mcp.types import CONNECTION_CLOSED
+
+from jupyter_live_mcp.document_profile import (
+    DOCUMENT_CHILD_TOOL,
+    document_child_args,
+    source_digest,
+)
 
 if TYPE_CHECKING:
     from anyio.abc import TaskGroup, TaskStatus
@@ -93,6 +101,24 @@ class BackendConnection:
         self._pending_waiters: dict[anyio.CancelScope, int] = {}
         self._drained: anyio.Event = anyio.Event()
         self._drained.set()
+        self._document_observer: bool = False
+
+    @property
+    def epoch(self) -> int:
+        """Return the exact nested transport epoch."""
+        return self._epoch
+
+    def retired_failed_epoch(self, epoch: int) -> bool:
+        """Accept private fallback only after the exact failed child is drained and closed."""
+        return (
+            self.failed_epoch(epoch)
+            and self._closing
+            and not self._active
+            and not self._pending_waiters
+            and self._drained.is_set()
+            and self._closed.is_set()
+            and self._session is None
+        )
 
     @property
     def transport_lost(self) -> bool:
@@ -153,6 +179,35 @@ class BackendConnection:
             finally:
                 self._signal_loss(epoch)
 
+    def select_document_observer(self, info: SessionInfo, *, enabled: bool) -> None:
+        """Choose the optional exact bundled observer before first child startup."""
+        if self._session is not None:
+            return
+        self._document_observer = False
+        if enabled:
+            try:
+                source = Path(info.state_dir) / "document_backend_observer.py"
+                fd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                with os.fdopen(fd, "rb") as stream:
+                    details = os.fstat(stream.fileno())
+                    if stat.S_ISREG(details.st_mode) and 0 < details.st_size <= 64 * 1024:
+                        raw = stream.read(64 * 1024 + 1)
+                        self._document_observer = len(raw) == details.st_size and hashlib.sha256(
+                            raw
+                        ).hexdigest() == source_digest("document_backend_observer.py")
+            except (OSError, RuntimeError, ValueError):
+                # No child has started. Ordinary transport remains available.
+                self._document_observer = False
+
+    @property
+    def document_observer_ready(self) -> bool:
+        """Use only the actual selected child's typed private observer."""
+        return (
+            self._document_observer
+            and self.ready
+            and any(tool.name == DOCUMENT_CHILD_TOOL for tool in self.tools)
+        )
+
     async def start(self, info: SessionInfo, token: str) -> None:
         """Start the backend with the selected interpreter and private credentials."""
         if self._session is not None:
@@ -172,7 +227,11 @@ class BackendConnection:
         env = _backend_environment(info, token)
         params = StdioServerParameters(
             command=info.python,
-            args=["-I", "-m", "jupyter_mcp_server", "start", "--transport", "stdio"],
+            args=(
+                document_child_args(Path(info.state_dir))
+                if self._document_observer
+                else ["-I", "-m", "jupyter_mcp_server", "start", "--transport", "stdio"]
+            ),
             env=env,
             cwd=info.project,
         )

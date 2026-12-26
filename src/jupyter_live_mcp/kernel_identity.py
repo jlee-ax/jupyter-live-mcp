@@ -359,6 +359,10 @@ async def _kernel_model(info: SessionInfo, token: str) -> KernelInfo:
     return kernel
 
 
+class KernelBusyError(SessionRuntimeError):
+    """An observed busy selected kernel cannot yet establish idle generation."""
+
+
 async def kernel_generation(info: SessionInfo, token: str, *, starting: bool = False) -> str:
     """Verify the exact authenticated kernel model and a fresh native shell reply.
 
@@ -368,6 +372,8 @@ async def kernel_generation(info: SessionInfo, token: str, *, starting: bool = F
     kernel = await _kernel_model(info, token)
     if not starting and kernel.execution_state != "idle":
         message = "Kernel is busy or not ready; wait before verifying its generation."
+        if kernel.execution_state == "busy":
+            raise KernelBusyError(message)
         raise SessionRuntimeError(message)
     return await run_sync(native_generation_probe, info, token)
 
