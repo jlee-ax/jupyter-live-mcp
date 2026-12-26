@@ -1,0 +1,912 @@
+# Copyright (c) 2026 jlee-ax
+"""Actual ordinary MCP document reads through a failed child and live frontend."""
+
+from __future__ import annotations
+
+import base64
+import json
+import os
+import signal
+import sqlite3
+import struct
+import subprocess
+import sys
+import time
+import uuid
+import zlib
+from contextlib import closing
+from datetime import timedelta
+from pathlib import Path
+from typing import TYPE_CHECKING, Final, cast
+
+import anyio
+import pytest
+from anyio.to_thread import run_sync
+from mcp import ClientSession
+from mcp.client.stdio import stdio_client
+from pydantic import TypeAdapter
+
+# diff-guard-ok: existing exact controller-child identification in the hosted fixture.
+from test_automatic_lifecycle import (  # pyright: ignore[reportImplicitRelativeImport]
+    HostNotificationRecorder,
+    _backend_child,  # pyright: ignore[reportPrivateUsage]
+    _direct_controller_params,  # pyright: ignore[reportPrivateUsage]
+    _has_backend_child,  # pyright: ignore[reportPrivateUsage]
+    _verified_direct_controller,  # pyright: ignore[reportPrivateUsage]
+)
+
+# diff-guard-ok: existing real integration process/runtime fixture.
+from test_continuity_integration import (  # pyright: ignore[reportImplicitRelativeImport]
+    child_alive,
+    child_processes,
+    params_for,
+    stop_controller_daemon_if_idle,
+    text,
+    wait_idle,
+)
+from test_execution_receipts import record  # pyright: ignore[reportImplicitRelativeImport]
+
+from jupyter_live_mcp.daemon_control import daemon_home, read_endpoint
+from jupyter_live_mcp.document_profile import DOCUMENT_PROFILE
+from jupyter_live_mcp.environments import inspect_environment
+from jupyter_live_mcp.execution_ledger import ExecutionLedger
+from jupyter_live_mcp.http_client import create_client
+from jupyter_live_mcp.runtime_models import KernelInfo, SessionInfo
+from jupyter_live_mcp.saved_sessions import stop_saved_session
+
+if TYPE_CHECKING:
+    from anyio.abc import Process
+    from mcp.types import CallToolResult
+    from pydantic import JsonValue
+
+# All optional packages and Chrome are in the actual hosted selected analysis
+# environment; the product/controller dev environment gains no new dependency.
+_FRONTEND: Final = r'''# Copyright (c) 2026 jlee-ax
+# Executed only in the locked selected integration interpreter.
+import asyncio, contextlib, importlib.metadata, json, os, pathlib, shutil, subprocess, sys
+from urllib.parse import urlencode
+import requests, websockets
+from jupyter_nbmodel_client import NbModelClient
+
+
+async def wait_for(predicate, timeout=40):
+    async with asyncio.timeout(timeout):
+        while True:
+            value = await predicate()
+            if value:
+                return value
+            await asyncio.sleep(0.05)
+
+
+class CDP:
+    def __init__(self, ws):
+        self.ws, self.serial = ws, 0
+
+    async def call(self, method, params=None):
+        self.serial += 1
+        current = self.serial
+        await self.ws.send(json.dumps({"id": current, "method": method, "params": params or {}}))
+        async with asyncio.timeout(10):
+            while True:
+                value = json.loads(await self.ws.recv())
+                if value.get("id") == current:
+                    assert "error" not in value, method
+                    return value["result"]
+
+    async def evaluate(self, expression):
+        result = await self.call(
+            "Runtime.evaluate", {"expression": expression, "returnByValue": True}
+        )
+        assert "exceptionDetails" not in result
+        return result["result"].get("value")
+
+    async def edit(self, source):
+        rect = await self.evaluate("""(() => {
+            const selector='.jp-NotebookPanel .jp-CodeCell .cm-content';
+            const editor=document.querySelector(selector);
+            if (!editor) return null;
+            const r=editor.getBoundingClientRect();
+            return {x:r.left+Math.min(10,r.width/2),y:r.top+Math.min(10,r.height/2)};
+        })()""")
+        assert rect
+        await self.call(
+            "Input.dispatchMouseEvent",
+            {"type": "mousePressed", "button": "left", "clickCount": 1, **rect},
+        )
+        await self.call(
+            "Input.dispatchMouseEvent",
+            {"type": "mouseReleased", "button": "left", "clickCount": 1, **rect},
+        )
+        assert await self.evaluate("document.activeElement.classList.contains('cm-content')")
+        # The actual browser keyboard edits the foreground CodeMirror cell;
+        # no synthetic mutation of Jupyter's server or model internals.
+        key = {"key": "a", "code": "KeyA", "modifiers": 2, "windowsVirtualKeyCode": 65}
+        await self.call("Input.dispatchKeyEvent", {"type": "rawKeyDown", **key})
+        await self.call("Input.dispatchKeyEvent", {"type": "keyUp", **key})
+        await self.call("Input.insertText", {"text": source})
+        await wait_for(
+            lambda: self.evaluate(
+                "document.querySelector('.jp-NotebookPanel .jp-CodeCell .cm-content')"
+                ".innerText === " + json.dumps(source)
+            )
+        )
+
+
+async def main(c):
+    root = pathlib.Path(c["markers"])
+    browser = shutil.which("google-chrome") or shutil.which("chromium")
+    assert browser, "Hosted Chrome executable missing"
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k.upper() not in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY")
+    }
+    env["NO_PROXY"] = "127.0.0.1,localhost"
+    web = requests.Session()
+    web.trust_env = False
+    auth = {"Authorization": "token " + c["token"]}
+    # Separate profile, local fixture only; Chrome's sandbox is not disabled.
+    process = subprocess.Popen(
+        [
+            browser,
+            "--headless=new",
+            "--disable-gpu",
+            "--disable-dev-shm-usage",
+            "--disable-background-networking",
+            "--no-first-run",
+            "--remote-debugging-port=0",
+            "--remote-debugging-address=127.0.0.1",
+            f"--user-data-dir={root / 'chrome'}",
+            "about:blank",
+        ],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        env=env,
+    )
+    try:
+
+        async def port_ready():
+            assert process.poll() is None, "Chrome exited before opening the fixture"
+            path = root / "chrome" / "DevToolsActivePort"
+            return int(path.read_text().splitlines()[0]) if path.exists() else None
+
+        port = await wait_for(port_ready, 20)
+        pages = web.get(f"http://127.0.0.1:{port}/json/list", timeout=5).json()
+        page = next(p for p in pages if p["type"] == "page")
+        async with websockets.connect(
+            page["webSocketDebuggerUrl"], proxy=None, max_size=4 * 1024 * 1024
+        ) as ws:
+            cdp = CDP(ws)
+            version = await cdp.call("Browser.getVersion")
+            await cdp.call(
+                "Page.navigate",
+                {"url": c["url"] + "/lab/tree/analysis.ipynb?" + urlencode({"token": c["token"]})},
+            )
+            await wait_for(
+                lambda: cdp.evaluate("""(() => {
+              const selector='.jp-NotebookPanel .jp-CodeCell .cm-content';
+              const cells=document.querySelectorAll(selector);
+              return cells.length>=2 && cells[0].innerText.includes('c1-real-output'); })()"""),
+                45,
+            )
+            # An actual second RTC client shares the graphical document; a
+            # separate clone with the same cell ID establishes distinct scope.
+            async with contextlib.AsyncExitStack() as stack:
+                peers = []
+                ids = []
+                for name in ("analysis.ipynb", "clone.ipynb"):
+                    if name == "clone.ipynb":
+                        response = web.get(
+                            c["url"] + "/api/contents/" + name, headers=auth, timeout=5
+                        )
+                        response.raise_for_status()
+                    response = web.put(
+                        c["url"] + "/api/collaboration/session/" + name,
+                        json={"format": "json", "type": "notebook"},
+                        headers=auth,
+                        timeout=5,
+                    )
+                    response.raise_for_status()
+                    info = response.json()
+                    ids.append(info["fileId"])
+                    uri = (
+                        c["url"].replace("http://", "ws://")
+                        + "/api/collaboration/room/json:notebook:"
+                        + info["fileId"]
+                        + "?"
+                        + urlencode({"sessionId": info["sessionId"]})
+                    )
+                    peer = await stack.enter_async_context(
+                        NbModelClient(uri, additional_headers=auth, close_timeout=2)
+                    )
+                    assert peer.synced
+                    peers.append(peer)
+                assert len(set(ids)) == 2
+                assert "c1-real-output" in str(peers[0].get_cell_source(0))
+                assert "c1-clone-only" in str(peers[1].get_cell_source(0))
+                (root / "ready").write_text(
+                    json.dumps(
+                        {
+                            "chrome": version["product"],
+                            "jupyterlab": importlib.metadata.version("jupyterlab"),
+                            "rtc": importlib.metadata.version("jupyter-server-ydoc"),
+                            "distinct_file_ids": True,
+                        }
+                    )
+                )
+
+                async def marker(name):
+                    return (root / name).exists()
+
+                await wait_for(lambda: marker("edit"), 180)
+
+                async def churn():
+                    tick = 0
+                    while not (root / "finish_edits").exists():
+                        peers[0].set_cell_source(1, f"# concurrent frontend edit {tick}")
+                        tick += 1
+                        await asyncio.sleep(0.10)
+
+                keep_dirty = asyncio.create_task(churn())
+                try:
+                    await cdp.edit('print("c1-live-unsaved")')
+
+                    async def seen():
+                        return "c1-live-unsaved" in str(peers[0].get_cell_source(0))
+
+                    await wait_for(seen, 10)
+                    (root / "edited").write_text("real graphical edit synced")
+                    await wait_for(lambda: marker("finish_edits"), 60)
+                finally:
+                    keep_dirty.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await keep_dirty
+                (root / "edits_finished").write_text("done")
+                async def next_stage():
+                    return await marker("post_busy") or await marker("done")
+                await wait_for(next_stage, 90)
+                if await marker("post_busy"):
+                    await cdp.edit('print("c1-post-busy-rtc")')
+                    async def late_seen():
+                        return "c1-post-busy-rtc" in str(peers[0].get_cell_source(0))
+                    await wait_for(late_seen,20)
+                    (root / "post_busy_synced").write_text("late real browser edit synced")
+                await wait_for(lambda: marker("done"), 90)
+    finally:
+        web.close()
+        if process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=5)
+
+
+asyncio.run(main(json.loads(sys.stdin.readline())))
+'''
+
+
+@pytest.fixture
+def anyio_backend() -> str:
+    return "asyncio"
+
+
+def test_frontend_worker_source_compiles() -> None:
+    _ = compile(_FRONTEND, "<hosted-document-frontend>", "exec")
+
+
+def _tiny_png() -> str:
+    """One original RGB pixel with valid PNG chunk framing and checksums."""
+
+    def chunk(kind: bytes, payload: bytes) -> bytes:
+        framed = kind + payload
+        return struct.pack(">I", len(payload)) + framed + struct.pack(">I", zlib.crc32(framed))
+
+    raw = b"\x89PNG\r\n\x1a\n"
+    raw += chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0))
+    raw += chunk(b"IDAT", zlib.compress(b"\x00\x12\x34\x56"))
+    raw += chunk(b"IEND", b"")
+    return base64.b64encode(raw).decode("ascii")
+
+
+def test_fixture_png_is_decodable_and_has_exact_chunk_crc() -> None:
+    raw = base64.b64decode(_tiny_png(), validate=True)
+    assert raw[:8] == b"\x89PNG\r\n\x1a\n"
+    position = 8
+    chunks: dict[bytes, bytes] = {}
+    while position < len(raw):
+        length = int.from_bytes(raw[position : position + 4], "big")
+        kind = raw[position + 4 : position + 8]
+        payload = raw[position + 8 : position + 8 + length]
+        expected = int.from_bytes(raw[position + 8 + length : position + 12 + length], "big")
+        assert zlib.crc32(kind + payload) == expected
+        chunks[kind] = payload
+        position += 12 + length
+    assert position == len(raw)
+    assert list(chunks) == [b"IHDR", b"IDAT", b"IEND"]
+    assert chunks[b"IHDR"] == struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0)
+    assert zlib.decompress(chunks[b"IDAT"]) == b"\x00\x12\x34\x56"
+
+
+def _make_notebook(path: Path, source: str) -> None:
+    def cell(code: str, name: str) -> dict[str, JsonValue]:
+        return {
+            "cell_type": "code",
+            "id": name,
+            "metadata": {},
+            "source": code,
+            "execution_count": None,
+            "outputs": [],
+        }
+
+    notebook: dict[str, JsonValue] = {
+        "cells": [
+            cell(source, "same-cloned-id"),
+            cell("# idle auxiliary", "extra-id"),
+            {
+                "cell_type": "markdown",
+                "id": "markdown-id",
+                "metadata": {},
+                "source": "# Fixture markdown\nsecond line",
+            },
+            {"cell_type": "raw", "id": "raw-id", "metadata": {}, "source": "raw fixture"},
+            cell("", "blank-id"),
+        ],
+        "metadata": {
+            "kernelspec": {
+                "display_name": "jupyter-live",
+                "language": "python",
+                "name": "jupyter-live",
+            }
+        },
+        "nbformat": 4,
+        "nbformat_minor": 5,
+    }
+    _ = path.write_text(json.dumps(notebook), encoding="utf-8")
+
+
+async def _await_marker(process: Process, path: Path, deadline: float = 80) -> None:
+    with anyio.fail_after(deadline):
+        while not await anyio.Path(path).exists():
+            assert process.returncode is None, (
+                "Hosted real browser/RTC worker exited before marker."
+            )
+            await anyio.sleep(0.05)
+
+
+async def _open_frontend(info: SessionInfo, token: str, markers: Path) -> Process:
+    # diff-guard-ok: fixed test worker, exact selected interpreter, secret only via stdin.
+    process = await anyio.open_process(
+        [info.python, "-I", "-c", _FRONTEND],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
+        stderr=None,
+        start_new_session=True,
+    )
+    assert process.stdin is not None
+    await process.stdin.send(
+        json.dumps({"url": info.url, "token": token, "markers": str(markers)}).encode() + b"\n"
+    )
+    await process.stdin.aclose()
+    return process
+
+
+def _source(path: Path) -> str:
+    document = cast("dict[str, object]", json.loads(path.read_text(encoding="utf-8")))
+    cells = cast("list[dict[str, object]]", document["cells"])
+    return str(cells[0]["source"])
+
+
+def _saved_edit_visible(path: Path) -> bool:
+    # The server may have truncated the file for its in-place autosave.
+    # Only the bounded post-edit poll can wait for a nonempty snapshot.
+    try:
+        source = _source(path)
+    except json.JSONDecodeError as error:
+        if error.doc:
+            raise
+        return False
+    return "c1-live-unsaved" in source
+
+
+def test_save_poll_requires_the_complete_edit(tmp_path: Path) -> None:
+    path = tmp_path / "autosave.ipynb"
+    _ = path.write_text('{"cells":[{"source":"old"}]}', encoding="utf-8")
+    assert not _saved_edit_visible(path)
+    with path.open("w", encoding="utf-8") as writer:
+        assert not _saved_edit_visible(path)
+        with pytest.raises(json.JSONDecodeError):
+            _ = _source(path)
+        _ = writer.write('{"cells":[{"source":"c1-live-unsaved"}]}')
+    assert _saved_edit_visible(path)
+    _ = path.write_text("invalid", encoding="utf-8")
+    with pytest.raises(json.JSONDecodeError):
+        _ = _saved_edit_visible(path)
+
+
+@pytest.mark.anyio
+@pytest.mark.integration
+@pytest.mark.parametrize("persistent", [False, True])
+# diff-guard-ok: complete actual frontend and normal MCP lifecycle causal proof.
+async def test_real_ordinary_reads_survive_backend_loss_with_live_document_identity(  # noqa: PLR0915, C901, PLR0912
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    *,
+    persistent: bool,
+) -> None:
+    python = os.environ.get("JUPYTER_LIVE_TEST_PYTHON")
+    if python is None:
+        pytest.skip("Select the locked Jupyter analysis environment.")
+    assert sys.platform == "linux"
+    env = await run_sync(inspect_environment, Path(python))
+    assert env.ready
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    project, markers = tmp_path / "project", tmp_path / "markers"
+    for directory in (project, markers, tmp_path / "home"):
+        await anyio.Path(directory).mkdir()
+    original, clone = project / "analysis.ipynb", project / "clone.ipynb"
+    cell_effect = project / "c1-effect"
+    image_data = _tiny_png()
+    source = "\n".join(
+        (
+            # Brief notebook reads expose the first source line only.
+            'print("c1-real-output")',
+            f'with open({str(cell_effect)!r}, "a") as stream: stream.write("once\\n")',
+            "from IPython.display import Image, display",
+            "import base64",
+            f"display(Image(data=base64.b64decode({image_data!r})))",
+        )
+    )
+    await run_sync(_make_notebook, original, source)
+    await run_sync(_make_notebook, clone, 'print("c1-clone-only")')
+    controller_marker = project / "controller-pid"
+    wait_marker, release = project / "tracked-waiting", project / "tracked-release"
+    effect = project / "tracked-effect"
+    notices = HostNotificationRecorder()
+    params = (
+        params_for(project, persistent=True)
+        if persistent
+        else _direct_controller_params(project, controller_marker)
+    )
+    info: SessionInfo | None = None
+    frontend: Process | None = None
+    try:
+        async with (
+            stdio_client(params) as (reader, writer),
+            ClientSession(
+                reader,
+                writer,
+                read_timeout_seconds=timedelta(seconds=120),
+                message_handler=notices.handle,
+            ) as session,
+        ):
+            _ = await session.initialize()
+            base_names = {tool.name for tool in (await session.list_tools()).tools}
+            assert len(base_names) == 16
+            started = await session.call_tool(
+                "start_session", {"project": str(project), "python_path": env.python}
+            )
+            assert not started.isError, text(started)
+            info = SessionInfo.model_validate_json(text(started))
+            assert info.document_profile == DOCUMENT_PROFILE
+            assert info.kernel_generation
+            token = await anyio.Path(info.token_file).read_text(encoding="utf-8")
+            await notices.wait_count(1)
+            if persistent:
+                parent, _ = read_endpoint(daemon_home())
+                parent_pid = parent.pid
+            else:
+                parent_pid = await run_sync(_verified_direct_controller, controller_marker, project)
+            child = await run_sync(_backend_child, parent_pid)
+            direct_before = set(await run_sync(child_processes, parent_pid))
+            assert child in direct_before
+            async with create_client(info.url, token) as http:
+                # Normal explicit UI session selection of the already existing
+                # exact kernel, before the recovery scenario starts.
+                ui = await http.post(
+                    "/api/sessions",
+                    json={
+                        "path": original.name,
+                        "name": original.name,
+                        "type": "notebook",
+                        "kernel": {"id": info.kernel_id},
+                    },
+                )
+                _ = ui.raise_for_status()
+                frontend = await _open_frontend(info, token, markers)
+                await _await_marker(frontend, markers / "ready")
+                browser = await anyio.Path(markers / "ready").read_text(encoding="utf-8")
+                assert "Chrome/" in browser
+                assert '"distinct_file_ids": true' in browser
+                # The pinned execute_cell tool targets the active alias only.
+                for alias, path in [("clone", clone.name), ("analysis", original.name)]:
+                    opened = await session.call_tool(
+                        "use_notebook", {"notebook_name": alias, "notebook_path": path}
+                    )
+                    assert not opened.isError
+                    assert f"Successfully activate notebook '{alias}'" in text(opened)
+                executed = await session.call_tool("execute_cell", {"cell_index": 0})
+                assert not executed.isError, text(executed)
+                assert "c1-real-output" in text(executed)
+                assert await anyio.Path(cell_effect).read_text(encoding="utf-8") == "once\n"
+                await wait_idle(info, token)
+                before = await session.call_tool(
+                    "read_cell", {"notebook_name": "analysis", "cell_index": 0}
+                )
+                assert not before.isError
+                assert "c1-real-output" in text(before)
+                assert before.structuredContent is None
+                brief = await session.call_tool("read_notebook", {"notebook_name": "analysis"})
+                assert not brief.isError
+                assert "c1-real-output" in text(brief)
+                parity_requests: list[tuple[str, dict[str, JsonValue]]] = [
+                    (
+                        "read_notebook",
+                        {
+                            "notebook_name": "analysis",
+                            "response_format": "detailed",
+                            "start_index": 0,
+                            "limit": 0,
+                        },
+                    ),
+                    ("read_notebook", {"notebook_name": "analysis", "start_index": 1, "limit": 2}),
+                    ("read_notebook", {"notebook_name": "analysis", "start_index": 99, "limit": 0}),
+                    (
+                        "read_cell",
+                        {"notebook_name": "analysis", "cell_index": 0, "include_outputs": False},
+                    ),
+                    (
+                        "read_cell",
+                        {"notebook_name": "analysis", "cell_index": 0, "include_outputs": True},
+                    ),
+                    (
+                        "read_cell",
+                        {"notebook_name": "analysis", "cell_index": 2, "include_outputs": False},
+                    ),
+                    (
+                        "read_cell",
+                        {"notebook_name": "analysis", "cell_index": 3, "include_outputs": False},
+                    ),
+                    (
+                        "read_cell",
+                        {"notebook_name": "analysis", "cell_index": 4, "include_outputs": False},
+                    ),
+                    ("read_cell", {"notebook_name": "analysis", "cell_index": 99}),
+                ]
+                parity_results: list[CallToolResult] = []
+                for tool, args in parity_requests:
+                    healthy = await session.call_tool(tool, args)
+                    assert not healthy.isError
+                    parity_results.append(healthy)
+                # Explicit same-alias use is allowed on the healthy route;
+                # verify the actual implicit pointer rather than infer from text.
+                _ = await session.call_tool(
+                    "use_notebook", {"notebook_name": "clone", "notebook_path": clone.name}
+                )
+                implicit_before = await session.call_tool("read_cell", {"cell_index": 0})
+                assert not implicit_before.isError
+                assert "c1-clone-only" in text(implicit_before)
+                operation = str(uuid.uuid4())
+                code = "\n".join(
+                    (
+                        "from pathlib import Path",
+                        "import os, time",
+                        f"with open({str(effect)!r}, 'a', encoding='utf-8') as f:",
+                        "    f.write('tracked-effect\\n'); f.flush(); os.fsync(f.fileno())",
+                        f"Path({str(wait_marker)!r}).touch()",
+                        f"while not Path({str(release)!r}).exists(): time.sleep(0.05)",
+                        "print('c1-original-tracked-output', flush=True)",
+                    )
+                )
+                submitted = record(
+                    await session.call_tool(
+                        "submit_tracked_code", {"operation_id": operation, "code": code}
+                    )
+                )
+                assert submitted.state == "SUBMITTED"
+                assert submitted.uid is not None
+                with anyio.fail_after(20):
+                    while not await anyio.Path(wait_marker).exists():  # noqa: ASYNC110
+                        await anyio.sleep(0.05)
+                original_kernels = await http.get("/api/kernels")
+                _ = original_kernels.raise_for_status()
+                assert [
+                    x.id
+                    for x in TypeAdapter(list[KernelInfo]).validate_json(original_kernels.content)
+                ] == [info.kernel_id]
+                original_sessions = await http.get("/api/sessions")
+                _ = original_sessions.raise_for_status()
+                # Match the exact real child, kill it, never call repair/attach/use.
+                os.kill(child, signal.SIGKILL)
+                with anyio.fail_after(15):
+                    while True:
+                        status = await session.call_tool("session_info", {})
+                        assert not status.isError
+                        if (status.structuredContent or {}).get(
+                            "document_read_continuity"
+                        ) == "bound_pending_verification":
+                            break
+                        await anyio.sleep(0.05)
+                assert not child_alive(child)
+                dead_kernel = await http.get(f"/api/kernels/{info.kernel_id}")
+                _ = dead_kernel.raise_for_status()
+                connection_baseline = cast("dict[str, object]", dead_kernel.json())["connections"]
+                assert isinstance(connection_baseline, int)
+                names = {tool.name for tool in (await session.list_tools()).tools}
+                assert names == base_names | {"read_cell", "read_notebook"}
+                assert notices.count >= 2
+                # While the original known UID is busy, ordinary document
+                # reads refuse without consuming/replaying that execution.
+                busy = await session.call_tool(
+                    "read_cell", {"notebook_name": "clone", "cell_index": 0}
+                )
+                assert busy.isError
+                assert "busy" in text(busy).lower()
+                _ = await anyio.Path(release).write_text("go", encoding="utf-8")
+                await wait_idle(info, token)
+                with anyio.fail_after(20):
+                    while True:
+                        recovered = await run_sync(
+                            ExecutionLedger(Path(info.state_dir)).read, operation
+                        )
+                        if recovered.state == "OBSERVED":
+                            break
+                        assert recovered.state in {"SUBMITTED", "RECONCILING"}
+                        await anyio.sleep(0.05)
+                receipt = record(
+                    await session.call_tool(
+                        "read_execution_receipt",
+                        {"state_dir": info.state_dir, "operation_id": operation},
+                    )
+                )
+                assert receipt == recovered
+                assert receipt.uid == submitted.uid
+                assert receipt.receipt is not None
+                assert receipt.receipt.status == "ok"
+                assert "c1-original-tracked-output" in json.dumps(receipt.receipt.outputs)
+                assert await anyio.Path(effect).read_text(encoding="utf-8") == "tracked-effect\n"
+                implicit_after = await session.call_tool("read_cell", {"cell_index": 0})
+                assert not implicit_after.isError
+                assert implicit_after.content == implicit_before.content
+                for (tool, args), healthy in zip(parity_requests, parity_results, strict=True):
+                    degraded = await session.call_tool(tool, args)
+                    assert not degraded.isError
+                    assert degraded.content == healthy.content
+                    assert degraded.structuredContent == healthy.structuredContent
+                unknown = await session.call_tool(
+                    "read_cell", {"notebook_name": "not-selected", "cell_index": 0}
+                )
+                assert unknown.isError
+                assert {
+                    "execute_cell",
+                    "use_notebook",
+                    "_jupyter_live_document_selection_v1",
+                }.isdisjoint(names)
+                same = await session.call_tool("read_notebook", {"notebook_name": "analysis"})
+                assert not same.isError
+                assert same.content == brief.content
+                assert same.structuredContent == brief.structuredContent
+                _ = await anyio.Path(markers / "edit").write_text("go", encoding="utf-8")
+                await _await_marker(frontend, markers / "edited", 20)
+                assert "c1-live-unsaved" not in await run_sync(_source, original)
+                started_read = time.perf_counter()
+                live = await session.call_tool(
+                    "read_cell", {"notebook_name": "analysis", "cell_index": 0}
+                )
+                observed = text(live)
+                assert not live.isError
+                assert "c1-live-unsaved" in observed
+                assert "c1-real-output" in observed
+                assert live.structuredContent is None
+                # Repeated dirty frontend updates keep the actual disk source old.
+                assert "c1-live-unsaved" not in await run_sync(_source, original)
+                latency = (time.perf_counter() - started_read) * 1000
+                other = await session.call_tool("read_cell", {"cell_index": 0})
+                assert not other.isError
+                assert "c1-clone-only" in text(other)
+                assert "c1-live-unsaved" not in text(other)
+                _ = await anyio.Path(markers / "finish_edits").write_text("go", encoding="utf-8")
+                await _await_marker(frontend, markers / "edits_finished", 10)
+                with anyio.fail_after(15):
+                    while not await run_sync(_saved_edit_visible, original):  # noqa: ASYNC110
+                        await anyio.sleep(0.1)
+                # Existing room survives ordinary save and a real same-inode rename.
+                identity = await run_sync(original.stat)
+                renamed = project / "renamed.ipynb"
+                change = await http.patch(
+                    f"/api/contents/{original.name}", json={"path": renamed.name}
+                )
+                _ = change.raise_for_status()
+                assert (await run_sync(renamed.stat)).st_ino == identity.st_ino
+                await anyio.sleep(2.0)
+                renamed_read = await session.call_tool(
+                    "read_cell", {"notebook_name": "analysis", "cell_index": 0}
+                )
+                assert not renamed_read.isError
+                assert "c1-live-unsaved" in text(renamed_read)
+                # A later independent full disk GET revokes this proof BEFORE
+                # any external read/apply, even when the bytes are unchanged.
+                full = await http.get(f"/api/contents/{renamed.name}", params={"content": 1})
+                _ = full.raise_for_status()
+                denied = await session.call_tool(
+                    "read_cell", {"notebook_name": "analysis", "cell_index": 0}
+                )
+                assert denied.isError
+                still_other = await session.call_tool(
+                    "read_cell", {"notebook_name": "clone", "cell_index": 0}
+                )
+                assert not still_other.isError
+                assert "c1-clone-only" in text(still_other)
+                if persistent:
+                    database = Path(info.state_dir) / "data" / "file_id_manager.db"
+                    assert database.is_file()
+                    with closing(sqlite3.connect(database, timeout=0.5)) as locker:
+                        _ = locker.execute("BEGIN EXCLUSIVE")
+                        busy_started = time.perf_counter()
+                        blocked = await session.call_tool(
+                            "read_cell", {"notebook_name": "clone", "cell_index": 0}
+                        )
+                        assert blocked.isError
+                        elapsed = time.perf_counter() - busy_started
+                        # Receipt read is local and uses the original persisted UID.
+                        while_locked = record(
+                            await session.call_tool(
+                                "read_execution_receipt",
+                                {"state_dir": info.state_dir, "operation_id": operation},
+                            )
+                        )
+                        assert while_locked == receipt
+                        await anyio.sleep(max(0.0, 5.5 - elapsed))
+                        locker.rollback()
+                    _ = await anyio.Path(markers / "post_busy").write_text("go", encoding="utf-8")
+                    await _await_marker(frontend, markers / "post_busy_synced", 25)
+                    recovered_stock = await http.get(
+                        f"/api/contents/{clone.name}", params={"content": 1}
+                    )
+                    _ = recovered_stock.raise_for_status()
+                    with capsys.disabled():
+                        print(  # noqa: T201
+                            "C1B_REAL_HELD_FILEID_LOCK",
+                            f"ordinary_read_elapsed_ms={elapsed * 1000:.2f}",
+                            "same_saved_uid=1 late_rtc_progress=1 stock_read=1",
+                        )
+                else:
+                    revoked_clone = await http.get(
+                        f"/api/contents/{clone.name}", params={"content": 1}
+                    )
+                    _ = revoked_clone.raise_for_status()
+                last = await session.call_tool(
+                    "read_cell", {"notebook_name": "clone", "cell_index": 0}
+                )
+                assert last.isError
+                assert {tool.name for tool in (await session.list_tools()).tools} == base_names
+                after = await http.get("/api/kernels")
+                _ = after.raise_for_status()
+                assert [
+                    x.id for x in TypeAdapter(list[KernelInfo]).validate_json(after.content)
+                ] == [info.kernel_id]
+                sessions = await http.get("/api/sessions")
+                _ = sessions.raise_for_status()
+                original_ids = {
+                    x["id"] for x in cast("list[dict[str, str]]", original_sessions.json())
+                }
+                after_ids = {x["id"] for x in cast("list[dict[str, str]]", sessions.json())}
+                assert after_ids == original_ids
+                assert not await run_sync(_has_backend_child, parent_pid)
+                assert set(await run_sync(child_processes, parent_pid)) == direct_before - {child}
+                final_kernel = await http.get(f"/api/kernels/{info.kernel_id}")
+                _ = final_kernel.raise_for_status()
+                connections = cast("dict[str, object]", final_kernel.json())["connections"]
+                assert isinstance(connections, int)
+                assert connections <= connection_baseline
+                assert await anyio.Path(cell_effect).read_text(encoding="utf-8") == "once\n"
+                if persistent:
+                    assert (await run_sync(lambda: read_endpoint(daemon_home())))[
+                        0
+                    ].pid == parent_pid
+                else:
+                    assert child_alive(parent_pid)
+                _ = await anyio.Path(markers / "done").write_text("done", encoding="utf-8")
+                with anyio.fail_after(20):
+                    assert await frontend.wait() == 0
+                with capsys.disabled():
+                    # diff-guard-ok: only test fixture versions and aggregate no-repair metrics.
+                    print(  # noqa: T201
+                        " ".join(
+                            (
+                                "JUPYTER_ORDINARY_DOCUMENT_RECOVERY",
+                                browser,
+                                "new_kernels=0",
+                                "new_backends=0",
+                                "manual_repair_calls=0",
+                                "notebook_effects=1",
+                                "tracked_effects=1 same_uid=1",
+                                f"mode={'relay' if persistent else 'direct'}",
+                                f"unsaved_read_ms={latency:.3f}",
+                            )
+                        )
+                    )
+    finally:
+        if not await anyio.Path(release).exists():
+            _ = await anyio.Path(release).write_text("cleanup", encoding="utf-8")
+        if frontend is not None and frontend.returncode is None:
+            _ = await anyio.Path(markers / "done").write_text("cleanup", encoding="utf-8")
+            _ = await anyio.Path(markers / "finish_edits").write_text("cleanup", encoding="utf-8")
+            _ = await anyio.Path(markers / "edit").write_text("cleanup", encoding="utf-8")
+            with anyio.move_on_after(5):
+                _ = await frontend.wait()
+            if frontend.returncode is None:
+                os.killpg(frontend.pid, signal.SIGTERM)
+                with anyio.move_on_after(10):
+                    _ = await frontend.wait()
+                if frontend.returncode is None:
+                    os.killpg(frontend.pid, signal.SIGKILL)
+                    _ = await frontend.wait()
+        if frontend is not None:
+            await frontend.aclose()
+        if persistent:
+            await stop_controller_daemon_if_idle()
+        if info is not None:
+            await stop_saved_session(Path(info.state_dir))
+
+
+_PINNED_MANAGER_WITNESS: Final = """
+from importlib.metadata import version
+from jupyter_mcp_server.notebook_manager import NotebookManager
+import base64
+import json
+assert version("jupyter-mcp-server")=="1.1.4"
+class FixtureKernel:
+    def __init__(self, identity, alive):
+        self.id=identity
+        self.alive=alive
+    def is_alive(self): return self.alive
+m=NotebookManager()
+a=FixtureKernel("original",False)
+b=FixtureKernel("replacement-fixture",True)
+c=FixtureKernel("unaffected",True)
+m._notebooks={
+    "analysis":{"kernel":a,"notebook_info":{"path":"analysis.ipynb"}},
+    "clone":{"kernel":c,"notebook_info":{"path":"clone.ipynb"}},
+}
+m._current_notebook="analysis"
+calls=[]
+def replacement():
+    calls.append("inert_factory")
+    return b
+assert m.ensure_kernel_alive("analysis",replacement) is b
+assert m.get_kernel("analysis") is b and m.get_kernel("clone") is c
+assert m.get_notebook_path("analysis")=="analysis.ipynb" and m.get_current_notebook()=="analysis"
+assert calls==["inert_factory"]
+print(json.dumps({"pinned_manager":version("jupyter-mcp-server"),"alias_replaced":True,"document_path_unchanged":True,
+ "other_alias_unchanged":True,
+ "inert_factory_calls":len(calls),"real_kernel_calls":0}))
+"""
+
+
+@pytest.mark.integration
+# diff-guard-ok: pinned manager method, inert factory, no real kernel or network action.
+def test_actual_pinned_manager_mutation_survivor_witness() -> None:
+    python = os.environ.get("JUPYTER_LIVE_TEST_PYTHON")
+    if python is None:
+        pytest.skip("Select the locked Jupyter analysis environment.")
+    completed = subprocess.run(  # noqa: S603
+        [python, "-I", "-B", "-c", _PINNED_MANAGER_WITNESS],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=30,
+    )
+    result = cast("object", json.loads(completed.stdout))
+    assert result == {
+        "pinned_manager": "1.1.4",
+        "alias_replaced": True,
+        "document_path_unchanged": True,
+        "other_alias_unchanged": True,
+        "inert_factory_calls": 1,
+        "real_kernel_calls": 0,
+    }

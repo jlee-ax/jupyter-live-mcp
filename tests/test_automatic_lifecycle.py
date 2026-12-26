@@ -56,6 +56,7 @@ from test_native_routes import (  # pyright: ignore[reportImplicitRelativeImport
 from jupyter_live_mcp.backend import BackendConnection
 from jupyter_live_mcp.controller import Controller
 from jupyter_live_mcp.daemon_control import daemon_home, daemon_status, read_endpoint
+from jupyter_live_mcp.document_profile import document_child_args
 from jupyter_live_mcp.environments import inspect_environment
 from jupyter_live_mcp.execution_ledger import ExecutionLedger
 from jupyter_live_mcp.http_client import create_client
@@ -415,6 +416,14 @@ def _backend_children(parent_pid: int) -> list[int]:
             continue
         if argv == expected:
             matches.append(child)
+            continue
+        # Exact verified-byte observer CLI, not a generic Python child.
+        if len(argv) == 8 and argv[0:2] == [b"-I", b"-c"]:
+            source = Path(os.fsdecode(argv[3]))
+            if source.name == "document_backend_observer.py" and argv == [
+                os.fsencode(arg) for arg in document_child_args(source.parent)
+            ]:
+                matches.append(child)
     return matches
 
 

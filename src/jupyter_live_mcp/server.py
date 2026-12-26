@@ -37,6 +37,7 @@ async def lifespan(_server: Server[Controller, None]) -> AsyncGenerator[Controll
                 # Closing the MCP transport preserves the shared Jupyter process and kernel.
                 with anyio.CancelScope(shield=True):
                     await backend.stop()
+                    await controller.close_documents()
                 # Drain the lifecycle observer (including any bounded native
                 # worker) before releasing cooperative runtime ownership.
                 tasks.cancel_scope.cancel()
@@ -58,7 +59,9 @@ def create_server() -> Server[Controller, None]:
             "list preserved sessions, then attach the explicitly selected verified session. "
             "Never replace a session after a failed attach. Creation and package installation "
             "require the user's request. Never stop or restart a kernel unless asked. "
-            "After startup, list tools again. Use MCP for all notebook edits and read cells before "
+            "After startup, list tools again. After exact backend retirement only verified "
+            "ordinary reads may remain; do not create a replacement or retry execution. "
+            "Use MCP for all notebook edits and read cells before "
             "and after changing them. Default to code cells. Never reveal authentication tokens."
         ),
     )

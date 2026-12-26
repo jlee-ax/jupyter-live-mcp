@@ -1,0 +1,774 @@
+# Copyright (c) 2026 jlee-ax
+"""Controller-owned, exact previously selected live-document read continuity."""
+
+from __future__ import annotations
+
+import base64
+import binascii
+import json
+import os
+from dataclasses import dataclass, field
+from http import HTTPStatus
+from pathlib import Path
+from types import MappingProxyType
+from typing import TYPE_CHECKING, ClassVar, Final, Literal, cast
+from urllib.parse import urlsplit
+
+import anyio
+import httpx2
+from anyio.to_thread import run_sync
+from mcp.shared.exceptions import McpError
+from mcp.types import CallToolResult, ImageContent, TextContent
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError
+
+from jupyter_live_mcp.document_profile import (
+    DOCUMENT_CHILD_TOOL,
+    DOCUMENT_OWNER_HEADER,
+    DOCUMENT_PROFILE,
+    DOCUMENT_ROUTE,
+)
+from jupyter_live_mcp.document_provenance import (
+    matching_identity,
+    open_notebook_identity,
+    physical_id,
+    valid_file_id,
+)
+from jupyter_live_mcp.kernel_identity import KernelBusyError
+from jupyter_live_mcp.runtime_models import SessionInfo, SessionRuntimeError
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
+
+    from mcp.types import ContentBlock, Tool
+
+    from jupyter_live_mcp.backend import BackendConnection
+    from jupyter_live_mcp.runtime import SessionManager
+
+_MAX_BINDINGS: Final = 32
+_MAX_REPLY: Final = 4 * 1024 * 1024
+_DOCUMENT_DEADLINE: Final = 2.0
+_MAX_REQUEST: Final = 16 * 1024
+_MAX_PORT: Final = 65535
+_READ_TOOLS: Final = frozenset({"read_notebook", "read_cell"})
+
+
+class _DocumentRefusedError(SessionRuntimeError):
+    """The adapter refused; a bind may already have allocated an unseen handle."""
+
+
+class _Message(BaseModel):
+    model_config: ClassVar[ConfigDict] = ConfigDict(extra="forbid", strict=True)
+
+
+class _Selection(_Message):
+    name: str
+    exists: bool
+    path: str | None
+    current: str | None
+    kernel_id: str | None
+
+
+class _BindReply(_Message):
+    handle: str = Field(pattern=r"^[A-Za-z0-9_-]{32}$")
+    file_id: str
+    path: str
+
+
+class _ReadReply(_Message):
+    path: str
+    content: list[TextContent | ImageContent]
+
+
+class _NotebookRead(_Message):
+    notebook_name: str
+    response_format: Literal["brief", "detailed"] = "brief"
+    start_index: int = Field(default=0, ge=0)
+    limit: int = Field(default=20, ge=0)
+
+
+class _CellRead(_Message):
+    cell_index: int = Field(ge=0)
+    include_outputs: bool = True
+    notebook_name: str | None = None
+
+
+@dataclass(slots=True)
+class PreparedDocument:
+    """Hold original explicit source identity across the upstream selection."""
+
+    name: str
+    path: str
+    descriptor: int | None
+    info: SessionInfo
+    epoch: int
+    owner: str = field(repr=False)
+
+    def close(self) -> None:
+        """Release original identity exactly once."""
+        if self.descriptor is not None:
+            fd, self.descriptor = self.descriptor, None
+            os.close(fd)
+
+
+@dataclass(slots=True)
+class _BoundDocument:
+    prepared: PreparedDocument
+    reply: _BindReply
+
+
+@dataclass(frozen=True, slots=True)
+class ManagerChange:
+    """Withheld existing proof during one ordinary manager-changing operation."""
+
+    operation: str
+    sequence: int
+    info: SessionInfo
+    epoch: int
+    owner: str = field(repr=False)
+    bindings: Mapping[str, _BoundDocument] = field(repr=False)
+    prior_current: str | None
+
+
+def _unique_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        if key in result:
+            msg = "Duplicate document response key"
+            raise ValueError(msg)
+        result[key] = value
+    return result
+
+
+def _reject_constant(_value: str) -> object:
+    msg = "Nonfinite document response number"
+    raise ValueError(msg)
+
+
+def _bounded_document_json(raw: bytes) -> object:
+    return cast(
+        "object",
+        json.loads(
+            raw.decode("utf-8", errors="strict"),
+            object_pairs_hook=_unique_pairs,
+            parse_constant=_reject_constant,
+        ),
+    )
+
+
+def _private_client(url: str, token: str) -> httpx2.AsyncClient:
+    """One bounded fixed local document operation; no inherited proxy or retry."""
+    return httpx2.AsyncClient(
+        transport=httpx2.AsyncHTTPTransport(retries=0, trust_env=False),
+        base_url=url,
+        headers={"Authorization": f"token {token}"},
+        timeout=httpx2.Timeout(_DOCUMENT_DEADLINE),
+        trust_env=False,
+        follow_redirects=False,
+    )
+
+
+def _fixed_loopback(url: str) -> bool:
+    try:
+        port = urlsplit(url).port
+    except ValueError:
+        return False
+    return (
+        port is not None
+        and 0 < port <= _MAX_PORT
+        and url in {f"http://127.0.0.1:{port}", f"http://127.0.0.1:{port}/"}
+    )
+
+
+class _DocumentResponseError(ValueError):
+    """Malformed private document result."""
+
+
+def _validate_image(block: dict[str, object]) -> None:
+    data, mime = block.get("data"), block.get("mimeType")
+    if not isinstance(data, str) or mime not in {
+        "image/png",
+        "image/jpeg",
+        "image/gif",
+        "image/svg+xml",
+        "image/webp",
+    }:
+        message = "Invalid document image."
+        raise _DocumentResponseError(message)
+    try:
+        decoded = base64.b64decode(data, validate=True)
+    except (ValueError, binascii.Error):
+        message = "Invalid document image encoding."
+        raise _DocumentResponseError(message) from None
+    if base64.b64encode(decoded).decode("ascii") != data:
+        message = "Noncanonical document image encoding."
+        raise _DocumentResponseError(message)
+
+
+def _validate_content_block(block: object) -> None:
+    if not isinstance(block, dict):
+        message = "Malformed document content block."
+        raise _DocumentResponseError(message)
+    fields = cast("dict[str, object]", block)
+    optional = {"annotations", "meta"}
+    if any(fields.get(key) is not None for key in optional):
+        message = "Unexpected document metadata."
+        raise _DocumentResponseError(message)
+    required = {"type", "text"} if fields.get("type") == "text" else {"type", "data", "mimeType"}
+    if fields.get("type") not in {"text", "image"} or set(fields) - optional != required:
+        message = "Unexpected document content block."
+        raise _DocumentResponseError(message)
+    if fields.get("type") == "text":
+        if not isinstance(fields.get("text"), str):
+            message = "Invalid document text."
+            raise _DocumentResponseError(message)
+    else:
+        _validate_image(fields)
+
+
+def _read_content(raw: object) -> _ReadReply:
+    if not isinstance(raw, dict):
+        message = "Unexpected document response envelope."
+        raise _DocumentResponseError(message)
+    fields = cast("dict[str, object]", raw)
+    if set(fields) != {"path", "content"}:
+        message = "Unexpected document response envelope."
+        raise _DocumentResponseError(message)
+    blocks = fields.get("content")
+    if not isinstance(blocks, list):
+        message = "Unexpected document content."
+        raise _DocumentResponseError(message)
+    for block in cast("list[object]", blocks):
+        _validate_content_block(block)
+    return _ReadReply.model_validate(fields)
+
+
+class DocumentRecovery:
+    """Keep read continuity scoped to the existing serialized selected owner."""
+
+    def __init__(self, runtime: SessionManager, backend: BackendConnection) -> None:
+        """Use the controller's lifetime and actual backend, never a new owner."""
+        self._runtime: SessionManager = runtime
+        self._backend: BackendConnection = backend
+        self._bound: dict[str, _BoundDocument] = {}
+        self._current: str | None = None
+        self._schemas: list[Tool] = []
+        self._manager_epoch: int = 0
+        self._pending_manager: ManagerChange | None = None
+
+    @property
+    def available(self) -> bool:
+        """Report only the presence of a candidate bound read, not live proof."""
+        owner, info = self._runtime.document_owner, self._runtime.info
+        return bool(
+            owner
+            and info
+            and any(
+                binding.prepared.owner == owner and binding.prepared.info == info
+                for binding in self._bound.values()
+            )
+        )
+
+    def remember_tools(self) -> None:
+        """Retain only exact authenticated ordinary read schemas, not mutations."""
+        self._schemas = [tool for tool in self._backend.tools if tool.name in _READ_TOOLS]
+
+    def recovery_tools(self) -> list[Tool]:
+        """Advertise only potential exact read recovery after transport loss."""
+        return (
+            list(self._schemas)
+            if self.available
+            and any(self._current_owner(x.prepared, retired=True) for x in self._bound.values())
+            else []
+        )
+
+    async def _request(self, body: dict[str, JsonValue]) -> object:
+        info, owner = self._runtime.info, self._runtime.document_owner
+        if (
+            info is None
+            or info.document_profile != DOCUMENT_PROFILE
+            or not owner
+            or not _fixed_loopback(info.url)
+            or len(json.dumps(body, ensure_ascii=False).encode("utf-8")) > _MAX_REQUEST
+        ):
+            msg = "Document continuity is not available for this runtime."
+            raise SessionRuntimeError(msg)
+        try:
+            # Absolute elapsed budget over the whole streamed response, not just
+            # per-read idle timeout. Closing the client is part of cleanup.
+            with anyio.fail_after(_DOCUMENT_DEADLINE):
+                async with (
+                    _private_client(info.url, self._runtime.token) as client,
+                    client.stream(
+                        "POST",
+                        DOCUMENT_ROUTE,
+                        json=body,
+                        headers={DOCUMENT_OWNER_HEADER: owner, "Accept-Encoding": "identity"},
+                    ) as response,
+                ):
+                    if response.status_code == HTTPStatus.CONFLICT:
+                        msg = "The original live document could not be verified."
+                        raise _DocumentRefusedError(msg)
+                    if response.status_code != HTTPStatus.OK:
+                        msg = "Document continuity response was not verified."
+                        raise SessionRuntimeError(msg)
+                    if (
+                        response.headers.get("content-type", "").split(";")[0].strip().lower()
+                        != "application/json"
+                    ):
+                        msg = "Unexpected document response format."
+                        raise SessionRuntimeError(msg)
+                    if response.headers.get("content-encoding", "identity").lower() != "identity":
+                        msg = "Unexpected document response encoding."
+                        raise SessionRuntimeError(msg)
+                    data = bytearray()
+                    async for part in response.aiter_bytes():
+                        if len(data) + len(part) > _MAX_REPLY:
+                            msg = "Document result exceeds the supported read budget."
+                            raise SessionRuntimeError(msg)
+                        data.extend(part)
+                if info != self._runtime.info or owner != self._runtime.document_owner:
+                    msg = "Document owner changed during observation."
+                    raise SessionRuntimeError(msg)
+                return _bounded_document_json(bytes(data))
+        except (httpx2.HTTPError, ValueError, TimeoutError):
+            msg = "Document continuity is unverified; no repair or execution was attempted."
+            raise SessionRuntimeError(msg) from None
+
+    async def _discard(self, binding: _BoundDocument) -> None:
+        # Local authority is removed even if metadata-only revoke cannot
+        # reach Jupyter. An uncertain handle is fenced by owner rotation.
+        binding.prepared.close()
+        owner = binding.prepared.owner
+        if self._runtime.document_owner != owner:
+            return
+        confirmed = False
+        try:
+            with anyio.CancelScope(shield=True), anyio.move_on_after(2):
+                confirmed = await self._request(
+                    {"op": "revoke", "handle": binding.reply.handle}
+                ) == {"revoked": True}
+        except SessionRuntimeError:
+            pass
+        if not confirmed and self._runtime.document_owner == owner:
+            self.clear(rotate=True)
+
+    async def drop(self, name: str) -> None:
+        """Revoke named recovery before an uncertain explicit use/unuse."""
+        self._current = None
+        binding = self._bound.pop(name, None)
+        if binding is not None:
+            await self._discard(binding)
+
+    def clear(self, *, rotate: bool = False, expected_owner: str | None = None) -> None:
+        """Revoke all local/remote authority before owner/generation transitions."""
+        pending = self._pending_manager
+        self._pending_manager = None
+        self._manager_epoch += 1
+        bindings = tuple(self._bound.values()) + (
+            () if pending is None else tuple(pending.bindings.values())
+        )
+        self._bound.clear()
+        self._current = None
+        self._schemas = []
+        for binding in bindings:
+            binding.prepared.close()
+        # One local capability transition, not N fallible server round trips.
+        if expected_owner is None or self._runtime.document_owner == expected_owner:
+            self._runtime.revoke_document_capability(rotate=rotate)
+
+    def suspend_manager(self, name: str, args: dict[str, JsonValue]) -> ManagerChange | None:
+        """Withhold possible affected aliases before forwarding an ordinary manager operation."""
+        if self._pending_manager is not None:
+            # Controller calls are serialized. An unexpected duplicate
+            # admission invalidates the old local proof, not a new authority.
+            self.clear(rotate=True, expected_owner=self._pending_manager.owner)
+            return None
+        self._manager_epoch += 1
+        info, owner = self._runtime.info, self._runtime.document_owner
+        if info is None or not owner or not self._bound:
+            return None
+        previous = self._current
+        raw = args.get("notebook_name")
+        # These pinned tools execute the active notebook. An extra alias
+        # cannot select a different target or protect the wrong binding.
+        if (
+            name in {"execute_cell", "insert_execute_code_cell"}
+            and raw is not None
+            and raw != previous
+        ):
+            message = "Select the requested notebook before executing its cells."
+            raise SessionRuntimeError(message)
+        target = raw if isinstance(raw, str) else previous
+        # Unuse/restart can affect the shared selected generation; execute_code
+        # may use/borrow a current/default manager entry. Fence all candidates.
+        affected = (
+            set(self._bound)
+            if name in {"unuse_notebook", "restart_notebook", "execute_code"} or target is None
+            else {target}
+        )
+        candidates = {alias: self._bound.pop(alias) for alias in affected if alias in self._bound}
+        self._current = None
+        change = ManagerChange(
+            name,
+            self._manager_epoch,
+            info,
+            self._backend.epoch,
+            owner,
+            MappingProxyType(candidates),
+            previous,
+        )
+        self._pending_manager = change
+        return change
+
+    def _manager_current(self, change: ManagerChange) -> bool:
+        return (
+            change.sequence == self._manager_epoch
+            and self._backend.document_observer_ready
+            and self._backend.epoch == change.epoch
+            and self._runtime.document_owner == change.owner
+            and self._runtime.info == change.info
+        )
+
+    @staticmethod
+    def _binding_matches(
+        binding: _BoundDocument, actual: _Selection, change: ManagerChange
+    ) -> bool:
+        expected = binding.prepared
+        fd = expected.descriptor
+        return (
+            fd is not None
+            and expected.owner == change.owner
+            and expected.info == change.info
+            and expected.epoch == change.epoch
+            and actual.exists
+            and actual.path == expected.path
+            and actual.kernel_id == change.info.kernel_id
+            and matching_identity(
+                Path(change.info.project), expected.path, physical_id(os.fstat(fd))
+            )
+        )
+
+    async def _inspect_manager(
+        self,
+        change: ManagerChange,
+        retained: dict[str, _BoundDocument],
+        invalid: dict[str, _BoundDocument],
+        observed_current: set[str | None],
+    ) -> None:
+        """Inspect independently affected current/alias evidence without creating a binding."""
+        for alias, binding in {**self._bound, **change.bindings}.items():
+            actual = await self._selection(alias)
+            observed_current.add(actual.current)
+            if self._binding_matches(binding, actual, change):
+                if alias in change.bindings:
+                    retained[alias] = binding
+            elif alias in self._bound:
+                invalid[alias] = binding
+                _ = self._bound.pop(alias, None)
+
+    async def settle_manager(self, change: ManagerChange | None, *, tool_error: bool) -> None:
+        """Restore only preexisting exact aliases after a typed healthy postcondition."""
+        if change is None or self._pending_manager is not change:
+            return
+        # Consume exactly this ticket before any await. Cancellation, optional
+        # cleanup error or a duplicate completion cannot settle it twice.
+        self._pending_manager = None
+        retained: dict[str, _BoundDocument] = {}
+        invalid: dict[str, _BoundDocument] = {}
+        observed_current: set[str | None] = set()
+        try:
+            if tool_error or not self._manager_current(change):
+                return
+            if await self._runtime.tracked_context() != change.info or not self._manager_current(
+                change
+            ):
+                return
+            await self._runtime.ensure_generation()
+            await self._inspect_manager(change, retained, invalid, observed_current)
+            await self._runtime.ensure_generation()
+            observed_info = await self._runtime.tracked_context()
+            if observed_info != change.info or not self._manager_current(change):
+                retained.clear()
+                return
+            self._bound.update(retained)
+            current = next(iter(observed_current)) if len(observed_current) == 1 else None
+            self._current = current if current and current in self._bound else None
+        except (RuntimeError, OSError, ValueError, McpError):
+            retained.clear()
+        finally:
+            # All unverified withheld descriptors are disposed even on loss,
+            # cancellation or ambiguous ordinary result. No replay/rebind.
+            with anyio.CancelScope(shield=True):
+                for alias, binding in {**change.bindings, **invalid}.items():
+                    if self._bound.get(alias) is not binding:
+                        await self._discard(binding)
+
+    async def prepare(self, name: str, path: str) -> PreparedDocument | None:
+        """Capture physical identity before an explicit healthy notebook use."""
+        info, owner = self._runtime.info, self._runtime.document_owner
+        if (
+            # The pinned manager routes an empty current name to "default".
+            # FastMCP parses null, arrays and objects differently for optional
+            # read_cell names than the required string accepted by use_notebook.
+            not name
+            or name.strip() == "null"
+            or name.lstrip().startswith(("[", "{"))
+            or info is None
+            or info.document_profile != DOCUMENT_PROFILE
+            or not owner
+            or not self._backend.document_observer_ready
+            or len(self._bound) >= _MAX_BINDINGS
+        ):
+            return None
+        try:
+            with anyio.CancelScope(shield=True):
+                fd = await run_sync(open_notebook_identity, Path(info.project), path)
+                return PreparedDocument(name, path, fd, info, self._backend.epoch, owner)
+        except (OSError, RuntimeError, ValueError):
+            # An unsupported original selection still uses the original
+            # explicit healthy route. It cannot acquire recovery authority.
+            return None
+
+    async def _selection(self, name: str) -> _Selection:
+        actual = await self._backend.call(DOCUMENT_CHILD_TOOL, {"name": name})
+        if actual.isError or actual.structuredContent is None:
+            message = "The selected notebook could not be independently established."
+            raise SessionRuntimeError(message)
+        selected = _Selection.model_validate(actual.structuredContent)
+        if selected.name != name:
+            message = "The selected notebook identity does not match."
+            raise SessionRuntimeError(message)
+        return selected
+
+    def _current_owner(self, prepared: PreparedDocument, *, retired: bool = False) -> bool:
+        return (
+            prepared.owner == self._runtime.document_owner
+            and prepared.info == self._runtime.info
+            and (
+                self._backend.retired_failed_epoch(prepared.epoch)
+                if retired
+                else self._backend.document_observer_ready and self._backend.epoch == prepared.epoch
+            )
+        )
+
+    async def _healthy(self, prepared: PreparedDocument) -> bool:
+        if not self._current_owner(prepared):
+            return False
+        observed = await self._runtime.tracked_context()
+        return observed == prepared.info and self._current_owner(prepared)
+
+    @staticmethod
+    def _selection_matches(prepared: PreparedDocument, selected: _Selection) -> bool:
+        return (
+            selected.exists
+            and selected.current == prepared.name
+            and selected.path == prepared.path
+            and selected.kernel_id == prepared.info.kernel_id
+            and prepared.info.kernel_generation is not None
+        )
+
+    @staticmethod
+    def _reply_matches(
+        prepared: PreparedDocument, reply: _BindReply, identity: tuple[int, int]
+    ) -> bool:
+        return (
+            reply.path == prepared.path
+            and valid_file_id(reply.file_id)
+            and matching_identity(Path(prepared.info.project), reply.path, identity)
+        )
+
+    async def _failed_selection(
+        self, prepared: PreparedDocument, reply: _BindReply | None, *, bind_attempted: bool
+    ) -> None:
+        prepared.close()
+        with anyio.CancelScope(shield=True):
+            if reply is not None:
+                await self._discard(_BoundDocument(prepared, reply))
+            elif bind_attempted and prepared.owner == self._runtime.document_owner:
+                # A canceled/lost response may hide an allocated handle.
+                # Fence that owner's whole bounded scope before reuse.
+                self.clear(rotate=True, expected_owner=prepared.owner)
+
+    def _existing_explicit(self, prepared: PreparedDocument) -> bool:
+        existing = self._bound.get(prepared.name)
+        if existing is None:
+            return False
+        if not self._current_owner(existing.prepared):
+            _ = self._bound.pop(prepared.name, None)
+            existing.prepared.close()
+            self._current = None
+            return False
+        if existing.prepared.path != prepared.path:
+            self._current = None
+        return True
+
+    async def _prepared_selection(self, prepared: PreparedDocument) -> tuple[int, int] | None:
+        if prepared.descriptor is None or not await self._healthy(prepared):
+            return None
+        selected = await self._selection(prepared.name)
+        if not self._selection_matches(prepared, selected):
+            return None
+        identity = physical_id(os.fstat(prepared.descriptor))
+        if not matching_identity(Path(prepared.info.project), prepared.path, identity):
+            return None
+        return identity if self._current_owner(prepared) else None
+
+    async def selected(self, prepared: PreparedDocument | None, *, tool_error: bool) -> None:
+        """Commit recovery only after actual original selection and room evidence."""
+        if prepared is None:
+            return
+        reply: _BindReply | None = None
+        success = False
+        bind_attempted = False
+        try:
+            if tool_error or self._existing_explicit(prepared):
+                return
+            identity = await self._prepared_selection(prepared)
+            if identity is None:
+                return
+            info = prepared.info
+            bind_attempted = True
+            reply = _BindReply.model_validate(
+                await self._request(
+                    {
+                        "op": "bind",
+                        "path": prepared.path,
+                        "device": identity[0],
+                        "inode": identity[1],
+                        "kernel_id": info.kernel_id,
+                        "generation": info.kernel_generation,
+                    },
+                )
+            )
+            if not self._reply_matches(prepared, reply, identity):
+                return
+            await self._runtime.ensure_generation()
+            if not await self._healthy(prepared):
+                return
+            self._bound[prepared.name] = _BoundDocument(prepared, reply)
+            self._current = prepared.name
+            self.remember_tools()
+            success = True
+        except (RuntimeError, OSError, ValueError, McpError):
+            # Preserve the ordinary explicit result; no optional binding claim.
+            pass
+        finally:
+            if not success:
+                await self._failed_selection(prepared, reply, bind_attempted=bind_attempted)
+
+    def _read_request(
+        self, name: str, args: dict[str, JsonValue]
+    ) -> tuple[str | None, dict[str, JsonValue]]:
+        try:
+            if name == "read_notebook":
+                notebook = _NotebookRead.model_validate(args)
+                return notebook.notebook_name, {
+                    "op": name,
+                    "name": notebook.notebook_name,
+                    "response_format": notebook.response_format,
+                    "start_index": notebook.start_index,
+                    "limit": notebook.limit,
+                }
+            cell = _CellRead.model_validate(args)
+        except ValidationError:
+            message = "Invalid document read arguments."
+            raise SessionRuntimeError(message) from None
+        return (cell.notebook_name if cell.notebook_name is not None else self._current), {
+            "op": name,
+            "cell_index": cell.cell_index,
+            "include_outputs": cell.include_outputs,
+        }
+
+    async def _verified_read(
+        self, name: str, request: dict[str, JsonValue], binding: _BoundDocument
+    ) -> CallToolResult:
+        prepared = binding.prepared
+        fd = prepared.descriptor
+        observed = await self._runtime.tracked_context()
+        if (
+            fd is None
+            or observed != prepared.info
+            or not self._current_owner(prepared, retired=True)
+        ):
+            message = "The original document owner or runtime changed."
+            raise SessionRuntimeError(message)
+        identity = physical_id(os.fstat(fd))
+        await self._runtime.ensure_generation()
+        if not self._current_owner(prepared, retired=True):
+            message = "The original document owner or runtime changed."
+            raise SessionRuntimeError(message)
+        request["handle"] = binding.reply.handle
+        reply = _read_content(await self._request(request))
+        if not matching_identity(Path(prepared.info.project), reply.path, identity):
+            message = "Document physical provenance changed during the read."
+            raise SessionRuntimeError(message)
+        await self._runtime.ensure_generation()
+        observed = await self._runtime.tracked_context()
+        if (
+            observed != prepared.info
+            or not self._current_owner(prepared, retired=True)
+            or not matching_identity(Path(prepared.info.project), reply.path, identity)
+        ):
+            message = "The original document binding changed during the read."
+            raise SessionRuntimeError(message)
+        return self._format_response(name, reply.content)
+
+    async def _withdraw_refused_read(self, alias: str, binding: _BoundDocument) -> None:
+        with anyio.CancelScope(shield=True):
+            if self._runtime.document_owner == binding.prepared.owner:
+                _ = self._bound.pop(alias, None)
+                if self._current == alias:
+                    self._current = None
+                await self._discard(binding)
+            else:
+                self.clear(rotate=True, expected_owner=binding.prepared.owner)
+
+    async def read(self, name: str, args: dict[str, JsonValue]) -> CallToolResult:
+        """Recover only a previously proved ordinary read under the existing lease."""
+        if name not in _READ_TOOLS:
+            message = "No automatic mutation or notebook reconnect was attempted."
+            raise SessionRuntimeError(message)
+        alias, request = self._read_request(name, args)
+        binding = None if alias is None else self._bound.get(alias)
+        if binding is None or alias is None:
+            message = "No verified original document selection is available for this read."
+            raise SessionRuntimeError(message)
+        prepared = binding.prepared
+        if not self._backend.retired_failed_epoch(prepared.epoch):
+            if self._backend.failed_epoch(prepared.epoch):
+                message = "The original failed backend has not fully retired."
+                raise SessionRuntimeError(message)
+            self.clear(rotate=True, expected_owner=prepared.owner)
+            message = "The original document transport epoch changed."
+            raise SessionRuntimeError(message)
+        try:
+            return await self._verified_read(name, request, binding)
+        except KernelBusyError:
+            # No new work or repair; later idle proof can restore a valid read.
+            raise
+        except _DocumentRefusedError:
+            await self._withdraw_refused_read(alias, binding)
+            raise
+        except (ValidationError, OSError, ValueError):
+            self.clear(rotate=True, expected_owner=prepared.owner)
+            message = "Invalid or unverified document recovery response."
+            raise SessionRuntimeError(message) from None
+        except BaseException:
+            # Cancellation/unknown transport result: fence locally, never retry
+            # or touch an authority transferred to a different owner.
+            self.clear(rotate=True, expected_owner=prepared.owner)
+            raise
+
+    @staticmethod
+    def _format_response(name: str, content: list[TextContent | ImageContent]) -> CallToolResult:
+        if name == "read_notebook":
+            if len(content) != 1 or not isinstance(content[0], TextContent):
+                message = "Unexpected verified notebook read result."
+                raise SessionRuntimeError(message)
+            structured: dict[str, object] | None = {"result": content[0].text}
+        else:
+            # Pinned upstream read_cell explicitly disables structured output;
+            # preserve its normal text/image block response, not a new schema.
+            structured = None
+        blocks: list[ContentBlock] = [*content]
+        return CallToolResult(content=blocks, structuredContent=structured)
