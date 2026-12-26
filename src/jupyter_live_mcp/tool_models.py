@@ -39,6 +39,12 @@ class CreateInput(ToolInput):
 class StartInput(PythonInput):
     """Bind a user's interpreter choice to a project."""
 
+    auto_reconnect: bool = Field(
+        default=False,
+        strict=True,
+        description="Restore a lost notebook transport in this verified session. Never rerun code.",
+    )
+
     project: str = str(Path.cwd())
 
 

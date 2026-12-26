@@ -120,6 +120,16 @@ class BackendConnection:
             and self._session is None
         )
 
+    def successor(self) -> BackendConnection:
+        """Stage an isolated transport without disturbing the retired read route."""
+        if not self.retired_failed_epoch(self.epoch):
+            message = "The previous transport has not fully retired."
+            raise RuntimeError(message)
+        staged = BackendConnection(self._tasks)
+        staged._epoch = self.epoch
+        staged._closed.set()
+        return staged
+
     @property
     def transport_lost(self) -> bool:
         """A failed current epoch must not admit backend work."""

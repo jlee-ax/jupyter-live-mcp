@@ -17,7 +17,7 @@ import zlib
 from contextlib import closing
 from datetime import timedelta
 from pathlib import Path
-from typing import TYPE_CHECKING, Final, cast
+from typing import TYPE_CHECKING, Final, Literal, cast
 
 import anyio
 import pytest
@@ -46,6 +46,7 @@ from test_continuity_integration import (  # pyright: ignore[reportImplicitRelat
 )
 from test_execution_receipts import record  # pyright: ignore[reportImplicitRelativeImport]
 
+from jupyter_live_mcp.controller import NOTEBOOK_TOOLS
 from jupyter_live_mcp.daemon_control import daemon_home, read_endpoint
 from jupyter_live_mcp.document_profile import DOCUMENT_PROFILE
 from jupyter_live_mcp.environments import inspect_environment
@@ -428,14 +429,14 @@ def test_save_poll_requires_the_complete_edit(tmp_path: Path) -> None:
 
 @pytest.mark.anyio
 @pytest.mark.integration
-@pytest.mark.parametrize("persistent", [False, True])
+@pytest.mark.parametrize("persistent", [False, True, "auto"])
 # diff-guard-ok: complete actual frontend and normal MCP lifecycle causal proof.
 async def test_real_ordinary_reads_survive_backend_loss_with_live_document_identity(  # noqa: PLR0915, C901, PLR0912
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     *,
-    persistent: bool,
+    persistent: bool | Literal["auto"],
 ) -> None:
     python = os.environ.get("JUPYTER_LIVE_TEST_PYTHON")
     if python is None:
@@ -488,7 +489,12 @@ async def test_real_ordinary_reads_survive_backend_loss_with_live_document_ident
             base_names = {tool.name for tool in (await session.list_tools()).tools}
             assert len(base_names) == 16
             started = await session.call_tool(
-                "start_session", {"project": str(project), "python_path": env.python}
+                "start_session",
+                {
+                    "project": str(project),
+                    "python_path": env.python,
+                    "auto_reconnect": persistent == "auto",
+                },
             )
             assert not started.isError, text(started)
             info = SessionInfo.model_validate_json(text(started))
@@ -529,11 +535,21 @@ async def test_real_ordinary_reads_survive_backend_loss_with_live_document_ident
                     )
                     assert not opened.isError
                     assert f"Successfully activate notebook '{alias}'" in text(opened)
+                if persistent == "auto":
+                    await _check_auto_reconnect(session, child, parent_pid, info)
+                    assert not await anyio.Path(cell_effect).exists()
                 executed = await session.call_tool("execute_cell", {"cell_index": 0})
                 assert not executed.isError, text(executed)
                 assert "c1-real-output" in text(executed)
                 assert await anyio.Path(cell_effect).read_text(encoding="utf-8") == "once\n"
                 await wait_idle(info, token)
+                if persistent == "auto":
+                    after = await http.get("/api/kernels")
+                    _ = after.raise_for_status()
+                    assert [
+                        k.id for k in TypeAdapter(list[KernelInfo]).validate_json(after.content)
+                    ] == [info.kernel_id]
+                    return
                 before = await session.call_tool(
                     "read_cell", {"notebook_name": "analysis", "cell_index": 0}
                 )
@@ -910,3 +926,28 @@ def test_actual_pinned_manager_mutation_survivor_witness() -> None:
         "inert_factory_calls": 1,
         "real_kernel_calls": 0,
     }
+
+
+async def _check_auto_reconnect(
+    session: ClientSession, child: int, parent_pid: int, info: SessionInfo
+) -> None:
+    names = {tool.name for tool in (await session.list_tools()).tools}
+    assert names >= NOTEBOOK_TOOLS
+    assert await run_sync(_backend_child, parent_pid) == child
+    os.kill(child, signal.SIGKILL)
+    with anyio.fail_after(55):
+        while True:
+            status = await session.call_tool("session_info", {})
+            detail = status.structuredContent or {}
+            assert detail.get("notebook_rebind") not in {"unverified", "selection_required"}, detail
+            if detail.get("transport_reconnections") == 1:
+                assert SessionInfo.model_validate_json(text(status)) == info
+                assert detail.get("notebook_rebind") == "restored"
+                break
+            await anyio.sleep(0.1)
+    assert await run_sync(_backend_child, parent_pid) != child
+    assert {tool.name for tool in (await session.list_tools()).tools} == names
+    original = await session.call_tool("read_cell", {"cell_index": 0})
+    assert "c1-real-output" in text(original)
+    clone = await session.call_tool("read_cell", {"cell_index": 0, "notebook_name": "clone"})
+    assert "c1-clone-only" in text(clone)

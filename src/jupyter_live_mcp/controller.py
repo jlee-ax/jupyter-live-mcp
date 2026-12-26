@@ -73,6 +73,10 @@ NOTEBOOK_TOOLS: Final = frozenset(
 )
 
 
+MAX_RECONNECTIONS: Final = 3
+UNBOUND_TOOLS: Final = frozenset(
+    {"list_files", "list_kernels", "list_notebooks", "use_notebook", "execute_code"}
+)
 READ_ONLY_NOTEBOOK_TOOLS: Final = frozenset(
     {"list_files", "list_kernels", "list_notebooks", "read_notebook", "read_cell"}
 )
@@ -235,6 +239,13 @@ class Controller:
         # final generation verification. Discovery must not advertise a
         # merely provisional notebook surface during that await.
         self._selection_confirmed: bool = False
+        self._automatic: bool = False
+        self._closing: bool = False
+        self._restoration: str = "disabled"
+        self._unbound: bool = False
+        self._restored_authority: bool = False
+        self._reconnections: int = 0
+        self._consecutive_losses: int = 0
         self.tool_changes: ToolChangeNotifier = ToolChangeNotifier()
 
     async def supervise_backend(self) -> None:
@@ -267,6 +278,109 @@ class Controller:
                 with anyio.move_on_after(delay):
                     _ = await self.backend.wait_loss(epoch)
                 delay = min(15.0, delay * 2)
+
+            if self._automatic:
+                await self._recover_transport(epoch, info)
+
+    async def _recover_transport(self, epoch: int, info: SessionInfo) -> None:
+        """Bound recovery per loss and per lease. Release ownership between probes."""
+        for delay in (0.0, 0.5, 2.0, 5.0, 10.0):
+            if delay:
+                await anyio.sleep(delay)
+            async with self._lock:
+                if (
+                    self._closing
+                    or not self._automatic
+                    or not self._selection_confirmed
+                    or self.runtime.info != info
+                    or not self.backend.retired_failed_epoch(epoch)
+                ):
+                    return
+                self._restoration = "verifying"
+                try:
+                    with anyio.fail_after(35):
+                        await self._stage_transport(info)
+                except KernelBusyError:
+                    self._restoration = "waiting_for_idle"
+                    continue
+                except Exception:  # noqa: BLE001 - never expose child exceptions or cancel owner
+                    self._restoration = "unverified"
+                finally:
+                    self.tool_changes.observe()
+                return
+
+    async def _stage_transport(self, info: SessionInfo) -> None:
+        """Adopt only a fresh transport after both sides of the handoff verify."""
+        if (
+            self._consecutive_losses >= MAX_RECONNECTIONS
+            or await self.runtime.tracked_context() != info
+        ):
+            message = "Session recovery limit or identity mismatch."
+            raise SessionRuntimeError(message)
+        await self.runtime.ensure_generation()
+        env = await run_sync(inspect_environment, Path(info.python))
+        if not env.ready or env.fingerprint != info.environment_fingerprint:
+            message = "Selected Python environment provenance changed."
+            raise SessionRuntimeError(message)
+        staged = self.backend.successor()
+        try:
+            staged.select_document_observer(
+                info,
+                enabled=bool(
+                    self.runtime.document_owner and info.document_profile == DOCUMENT_PROFILE
+                ),
+            )
+            await staged.start(info, self.runtime.token)
+            await self._documents.restore(staged)
+            await self.runtime.ensure_generation()
+            if (
+                await self.runtime.tracked_context() != info
+                or self._closing
+                or not staged.document_observer_ready
+                or not any(tool.name in NOTEBOOK_TOOLS for tool in staged.tools)
+            ):
+                message = "The selected runtime changed during transport recovery."
+                raise SessionRuntimeError(message)
+            await self._documents.recheck_restoration()
+            if self._closing or not staged.document_observer_ready or self.runtime.info != info:
+                message = "The staged backend closed during handoff."
+                raise SessionRuntimeError(message)
+            self._documents.adopt(staged)
+            self._unbound = not self._documents.current_available
+            self._restored_authority = not self._unbound
+            self.backend = staged
+            self._reconnections += 1
+            self._consecutive_losses += 1
+            self._restoration = "selection_required" if self._unbound else "restored"
+        finally:
+            if self.backend is not staged:
+                with anyio.CancelScope(shield=True):
+                    await staged.stop()
+
+    def _set_reconnect(self, request: StartInput) -> None:
+        if request.auto_reconnect and not self.backend.document_observer_ready:
+            message = "Automatic reconnection requires the verified document adapter."
+            raise SessionRuntimeError(message)
+        self._automatic = request.auto_reconnect
+        self._restoration = "armed" if self._automatic else "disabled"
+
+    def _confirm(self, request: StartInput) -> None:
+        self._set_reconnect(request)
+        self._selection_confirmed = True
+        self._reconnections = 0
+        self._consecutive_losses = 0
+        self._unbound = False
+        self._restored_authority = False
+
+    def _withdraw_lost_selection(self) -> bool:
+        # A failed verification, restart or optional cleanup may revoke every
+        # document. An empty proof set must not silently permit implicit writes.
+        if not self._restored_authority or self._documents.restored_intact:
+            return False
+        self._restored_authority = False
+        self._unbound = True
+        self._restoration = "selection_required"
+        return True
 
     async def _observe_failed_epoch(self, epoch: int, info: SessionInfo) -> bool:
         """Process one bounded pass; release the controller lock between operations."""
@@ -319,7 +433,8 @@ class Controller:
         """Expose notebook operations only after a confirmed selection and live backend."""
         tools = management_tools(self._working_dir)
         if self._notebook_ready():
-            tools.extend(tool for tool in self.backend.tools if tool.name in NOTEBOOK_TOOLS)
+            allowed = UNBOUND_TOOLS if self._unbound else NOTEBOOK_TOOLS
+            tools.extend(tool for tool in self.backend.tools if tool.name in allowed)
         elif (
             self._selection_confirmed
             and self.runtime.info is not None
@@ -331,6 +446,7 @@ class Controller:
     async def call(self, name: str, args: dict[str, JsonValue]) -> CallToolResult:
         """Serialize shared operations and settle any inventory-changing result."""
         explicit = name in {"start_session", "attach_session", "detach_session", "stop_session"}
+        admission = self.backend, self.backend.epoch, self.runtime.info
         settle = explicit
         watermark = 0
         try:
@@ -340,9 +456,19 @@ class Controller:
                 )
                 before = self.tool_changes.watermark
                 try:
+                    if name in NOTEBOOK_TOOLS | {"submit_tracked_code", "reconcile_execution"} and (
+                        admission != (self.backend, self.backend.epoch, self.runtime.info)
+                    ):
+                        message = "Transport changed while queued. No operation was sent."
+                        raise SessionRuntimeError(message)
                     return await self._dispatch(name, args)
                 finally:
-                    if explicit or degraded_read:
+                    if (
+                        self._withdraw_lost_selection()
+                        or explicit
+                        or degraded_read
+                        or name == "use_notebook"
+                    ):
                         self.tool_changes.observe()
                         watermark = self.tool_changes.watermark
                         settle = explicit or watermark > before
@@ -395,6 +521,13 @@ class Controller:
                             else "unavailable"
                         ),
                     }
+                if info is not None and self._automatic:
+                    response.structuredContent = {
+                        **(response.structuredContent or {}),
+                        "backend_transport": "ready" if self._notebook_ready() else "lost",
+                        "notebook_rebind": self._restoration,
+                        "transport_reconnections": self._reconnections,
+                    }
                 return response
             case "stop_session":
                 _ = EmptyInput.model_validate(args)
@@ -421,9 +554,15 @@ class Controller:
                         "reconcile_saved_execution",
                         "recover_receipt_storage",
                     }
-                    else self._notebook
+                    else self._live_call
                 )
                 return await operation(name, args)
+
+    async def _live_call(self, name: str, args: dict[str, JsonValue]) -> CallToolResult:
+        answer = await self._notebook(name, args)
+        if not answer.isError and self.backend.ready:
+            self._consecutive_losses = 0
+        return answer
 
     async def _execution(self, name: str, args: dict[str, JsonValue]) -> CallToolResult:
         """Keep tracked ledger writes inside the serialized controller and real lease."""
@@ -557,6 +696,8 @@ class Controller:
             try:
                 await self._start_backend(info)
                 await self.runtime.ensure_generation()
+                if "auto_reconnect" in request.model_fields_set:
+                    self._set_reconnect(request)
                 self._selection_confirmed = True
             finally:
                 # A failed shutdown can leave a lease without a backend. Never
@@ -574,7 +715,7 @@ class Controller:
                 message = "Kernel generation changed during environment verification."
                 raise RuntimeError(message)
             info = self.runtime.record_verified(generation, environment)
-            self._selection_confirmed = True
+            self._confirm(request)
             success = True
         finally:
             if not success:
@@ -600,7 +741,7 @@ class Controller:
         try:
             await self._start_backend(info)
             await self.runtime.ensure_generation()
-            self._selection_confirmed = True
+            self._confirm(request)
             success = True
         finally:
             if not success:
@@ -644,10 +785,19 @@ print('JUPYTER_LIVE_KERNEL_VERIFIED')
             raise RuntimeError(message)
 
     async def _ensure_notebook_generation(self, name: str) -> None:
-        if name in READ_ONLY_NOTEBOOK_TOOLS:
+        _ = self._withdraw_lost_selection()
+        if self._automatic and not self._notebook_ready():
+            message = "The selected backend is not verified."
+            raise SessionRuntimeError(message)
+        if self._unbound and name not in UNBOUND_TOOLS:
+            message = "Select a notebook explicitly after transport recovery."
+            raise SessionRuntimeError(message)
+        if name in READ_ONLY_NOTEBOOK_TOOLS and not self._reconnections:
             return
         try:
             await self.runtime.ensure_generation()
+            if self._reconnections and name not in UNBOUND_TOOLS:
+                await self._documents.check_restored_paths()
         except KernelBusyError:
             raise
         except SessionRuntimeError:
@@ -705,6 +855,9 @@ print('JUPYTER_LIVE_KERNEL_VERIFIED')
 
     async def _use_notebook(self, forwarded: dict[str, JsonValue]) -> CallToolResult:
         request = NotebookInput.model_validate(forwarded)
+        if self._reconnections and not self._documents.unambiguous(request.notebook_name):
+            message = "Select an unambiguous notebook name after recovery."
+            raise SessionRuntimeError(message)
         change = self._documents.suspend_manager("use_notebook", forwarded)
         prepared = None
         response = None
@@ -718,12 +871,28 @@ print('JUPYTER_LIVE_KERNEL_VERIFIED')
             change = None
             await self._documents.selected(prepared, tool_error=bool(response.isError))
             prepared = None
+            if (
+                self._unbound
+                and not response.isError
+                and await self._documents.confirmed_target(
+                    request.notebook_name, request.notebook_path
+                )
+            ):
+                self._unbound = False
+                self._restored_authority = self._documents.confirm_reselection()
+                self._restoration = "restored"
             return response
         finally:
             if prepared is not None:
                 prepared.close()
             if change is not None:
                 await self._documents.settle_manager(change, tool_error=True)
+
+    async def shutdown(self) -> None:
+        """Reject staged transports as soon as the host begins shutdown."""
+        self._closing = True
+        await self.backend.stop()
+        await self.close_documents()
 
     async def close_documents(self) -> None:
         """Release private candidate descriptors before runtime owner teardown."""
