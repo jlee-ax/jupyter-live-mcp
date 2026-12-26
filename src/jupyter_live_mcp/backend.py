@@ -6,9 +6,12 @@ from __future__ import annotations
 import hashlib
 import os
 import stat
+from contextvars import ContextVar
 from datetime import timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Final
+from uuid import uuid4
+from weakref import WeakValueDictionary
 
 import anyio
 from anyio.to_thread import run_sync
@@ -16,18 +19,20 @@ from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 from mcp.shared.exceptions import McpError
 from mcp.shared.message import SessionMessage
-from mcp.types import CONNECTION_CLOSED
+from mcp.types import CONNECTION_CLOSED, CallToolResult, JSONRPCError
+from pydantic import ValidationError
 
 from jupyter_live_mcp.document_profile import (
     DOCUMENT_CHILD_TOOL,
     document_child_args,
     source_digest,
 )
+from jupyter_live_mcp.execution_ledger import MAX_OUTPUT_BYTES
 
 if TYPE_CHECKING:
     from anyio.abc import TaskGroup, TaskStatus
     from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream
-    from mcp.types import CallToolResult, Tool
+    from mcp.types import ErrorData, Tool
     from pydantic import JsonValue
 
     from jupyter_live_mcp.runtime_models import SessionInfo
@@ -83,6 +88,55 @@ def _backend_environment(info: SessionInfo, token: str) -> dict[str, str]:
     return env
 
 
+class BackendTransportLostError(RuntimeError):
+    """A proven transport loss interrupted this admitted SDK call without a reply."""
+
+
+# Only public, opted-in calls use the private child channel. Nested manager
+# checks and the interpreter probe during restart are separate requests.
+reply_tool: ContextVar[str | None] = ContextVar("reply_tool", default=None)
+
+
+class _FinalReply:
+    """Keep a single bounded, per-request final answer until the SDK waiter settles."""
+
+    def __init__(self, name: str) -> None:
+        self.nonce: str = uuid4().hex
+        self._prefix: str = f"{self.nonce}:{name}:"
+        self._received: bool = False
+        self._payload: str | None = None
+
+    async def receive(self, progress: float, total: float | None, message: str | None) -> None:
+        # ClientSession already scoped this callback to the request's progress token.
+        if message is None or not message.startswith(self._prefix):
+            return
+        duplicate, self._received = self._received, True
+        self._payload = None
+        if (
+            not duplicate
+            and progress == total == 1
+            and len(message) <= MAX_OUTPUT_BYTES + len(self._prefix)
+        ):
+            payload = message[len(self._prefix) :]
+            if len(payload.encode()) <= MAX_OUTPUT_BYTES:
+                self._payload = payload
+
+    async def recover(self, session: ClientSession, name: str) -> CallToolResult | None:
+        if self._payload is None:
+            return None
+        try:
+            result = CallToolResult.model_validate_json(self._payload, strict=True)
+            if not result.isError:
+                # Same pinned SDK validation as call_tool, never a schema
+                # refresh or any new request on a retired transport.
+                if name not in session._tool_output_schemas:  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
+                    return None
+                await session._validate_tool_result(name, result)  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
+        except (ValidationError, RuntimeError, RecursionError):
+            return None
+        return result
+
+
 class BackendConnection:
     """Mutable connection state; its transport remains owned by the lifespan task."""
 
@@ -98,10 +152,12 @@ class BackendConnection:
         self._changed: anyio.Event = anyio.Event()
         self._closing: bool = False
         self._active: int = 0
+        self._peer_errors: WeakValueDictionary[int, ErrorData] = WeakValueDictionary()
         self._pending_waiters: dict[anyio.CancelScope, int] = {}
         self._drained: anyio.Event = anyio.Event()
         self._drained.set()
         self._document_observer: bool = False
+        self.recovered_replies: int = 0
 
     @property
     def epoch(self) -> int:
@@ -183,6 +239,15 @@ class BackendConnection:
         async with reader, writer:
             try:
                 async for message in reader:
+                    if isinstance(message, SessionMessage) and isinstance(
+                        message.message.root, JSONRPCError
+                    ):
+                        # The SDK passes this exact ErrorData to McpError. Its
+                        # locally synthesized EOF has no wire object, even
+                        # when every field of a real peer error is identical.
+                        error = message.message.root.error
+                        if error.code == CONNECTION_CLOSED:
+                            self._peer_errors[id(error)] = error
                     await writer.send(message)
             except (anyio.BrokenResourceError, anyio.ClosedResourceError):
                 pass
@@ -293,8 +358,7 @@ class BackendConnection:
             self.tools = []
             self._closed.set()
 
-    async def call(self, name: str, arguments: dict[str, JsonValue]) -> CallToolResult:
-        """Forward one tool call only within the current healthy transport epoch."""
+    def _admit(self, name: str) -> ClientSession:
         session = self._session
         if self.transport_lost or self._closing:
             message = "Notebook backend transport is unavailable; no operation was replayed."
@@ -305,36 +369,52 @@ class BackendConnection:
         if not any(tool.name == name for tool in self.tools):
             message = "The active notebook backend does not advertise this operation."
             raise RuntimeError(message)
+        return session
+
+    async def call(self, name: str, arguments: dict[str, JsonValue]) -> CallToolResult:
+        """Forward one tool call only within the current healthy transport epoch."""
+        session = self._admit(name)
         epoch = self._epoch
         if not self._active:
             self._drained = anyio.Event()
+        reply = (
+            _FinalReply(name) if reply_tool.get() == name and self.document_observer_ready else None
+        )
         self._active += 1
         try:
             with anyio.CancelScope() as waiter:
                 self._pending_waiters[waiter] = epoch
                 try:
-                    return await session.call_tool(name, arguments)
+                    if reply is None:
+                        return await session.call_tool(name, arguments)
+                    return await session.call_tool(
+                        name,
+                        arguments,
+                        progress_callback=reply.receive,
+                        meta={"jupyter-live/final-v1": reply.nonce},
+                    )
                 except (anyio.BrokenResourceError, anyio.ClosedResourceError):
                     self._signal_loss(epoch)
-                    message = (
-                        "Notebook backend transport closed; the operation outcome may be unknown."
-                    )
-                    raise RuntimeError(message) from None
                 except McpError as error:
-                    # A peer may itself use the same JSON-RPC error code; only the
-                    # observed transport closure proves this epoch was lost.
-                    if error.error.code != CONNECTION_CLOSED or not self.failed_epoch(epoch):
+                    # Real JSON-RPC errors always take precedence over a copy.
+                    if (
+                        error.error.code != CONNECTION_CLOSED
+                        or self._peer_errors.get(id(error.error)) is error.error
+                        or not self.failed_epoch(epoch)
+                    ):
                         raise
-                    message = (
-                        "Notebook backend transport closed; the operation outcome may be unknown."
-                    )
-                    raise RuntimeError(message) from None
                 finally:
                     _ = self._pending_waiters.pop(waiter)
-            # Reached only when this local response waiter was canceled after
-            # a proven epoch loss. Never replay, imply success or interrupt.
+            # Only an interrupted local waiter reaches here. External
+            # cancellation must still win, even if a copy already arrived.
+            await anyio.lowlevel.checkpoint_if_cancelled()
+            if reply is not None and self.failed_epoch(epoch) and not self._closing:
+                recovered = await reply.recover(session, name)
+                if recovered is not None:
+                    self.recovered_replies += 1
+                    return recovered
             message = "Notebook backend transport closed; the operation outcome may be unknown."
-            raise RuntimeError(message)
+            raise BackendTransportLostError(message)
         finally:
             self._active -= 1
             if not self._active:

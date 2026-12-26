@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, ClassVar, Literal, cast
 import anyio
 from anyio.to_thread import run_sync
 from mcp.types import CallToolResult, Tool
-from pydantic import BaseModel, ConfigDict, Field, JsonValue
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError
 
 from jupyter_live_mcp.execution_ledger import (
     MAX_CODE_BYTES,
@@ -233,6 +233,7 @@ async def recorded_call(
     dispatch: Callable[[str, dict[str, JsonValue]], Awaitable[CallToolResult]],
     name: str,
     args: dict[str, JsonValue],
+    report_write_failure: Callable[[], None],
 ) -> CallToolResult:
     """Run once inside the controller lock and current exclusive session lease."""
     forwarded = args.copy()
@@ -258,4 +259,9 @@ async def recorded_call(
         return response
     finally:
         with anyio.CancelScope(shield=True):
-            await run_sync(journal.finish, intent, response, runtime.token)
+            try:
+                await run_sync(journal.finish, intent, response, runtime.token)
+            except (OSError, SessionRuntimeError, ValidationError):
+                # Preserve the actual return, exception or cancellation. The
+                # claim is never removed, even if COMMIT succeeded then raised.
+                report_write_failure()

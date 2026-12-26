@@ -117,6 +117,18 @@ class _BoundDocument:
 
 
 @dataclass(frozen=True, slots=True)
+class PendingRead:
+    """Controller-local evidence for a single, already admitted read."""
+
+    name: str
+    args: dict[str, JsonValue] = field(repr=False)
+    alias: str
+    binding: _BoundDocument = field(repr=False)
+    sequence: int
+    epoch: int
+
+
+@dataclass(frozen=True, slots=True)
 class ManagerChange:
     """Withheld existing proof during one ordinary manager-changing operation."""
 
@@ -284,7 +296,10 @@ class DocumentRecovery:
         info = self._runtime.info
         if not self.unambiguous(alias) or info is None or not self._backend.document_observer_ready:
             return False
-        actual = await self._selection(alias)
+        try:
+            actual = await self._selection(alias)
+        except (RuntimeError, ValueError, OSError, McpError):
+            return False
         return (
             actual.exists
             and actual.current == alias
@@ -312,7 +327,12 @@ class DocumentRecovery:
         """Stage verified aliases without executing code or opening a notebook by path."""
         if not self._bound:
             return
-        if not self.current_available or not staged.document_observer_ready:
+        # A manager call may have withdrawn the current alias while other
+        # verified rooms survived. Those names can be checked individually.
+        # Keep _current empty so the controller requires explicit selection.
+        if not staged.document_observer_ready or (
+            self._current is not None and not self.current_available
+        ):
             message = "The original current notebook cannot be established."
             raise SessionRuntimeError(message)
         # Reestablish the current alias last, independently inspecting each
@@ -618,6 +638,10 @@ class DocumentRecovery:
             if change.operation == "unuse_notebook":
                 self._restored.intersection_update(self._bound)
             current = next(iter(observed_current)) if len(observed_current) == 1 else None
+            # A manager can implicitly select a surviving alias. Execution
+            # and teardown cannot grant that alias new implicit authority.
+            if change.operation != "use_notebook" and current != change.prior_current:
+                current = None
             self._current = current if current and current in self._bound else None
         except (RuntimeError, OSError, ValueError, McpError):
             retained.clear()
@@ -846,6 +870,41 @@ class DocumentRecovery:
                 await self._discard(binding)
             else:
                 self.clear(rotate=True, expected_owner=binding.prepared.owner)
+
+    def capture_read(self, name: str, args: dict[str, JsonValue]) -> PendingRead | None:
+        """Capture a strict original target without restricting ordinary upstream reads."""
+        if name not in _READ_TOOLS or not self.available:
+            return None
+        try:
+            alias, _ = self._read_request(name, args)
+        except SessionRuntimeError:
+            return None
+        binding = self._bound.get(alias) if alias is not None else None
+        if alias is None or binding is None or not self._current_owner(binding.prepared):
+            return None
+        # Every field in the two strict read schemas is a scalar.
+        return PendingRead(
+            name, args.copy(), alias, binding, self._manager_epoch, self._backend.epoch
+        )
+
+    def _same_read(self, read: PendingRead) -> bool:
+        alias, _ = self._read_request(read.name, read.args)
+        return (
+            self._backend.retired_failed_epoch(read.epoch)
+            and self._manager_epoch == read.sequence
+            and alias == read.alias
+            and self._bound.get(read.alias) is read.binding
+            and self._current_owner(read.binding.prepared, retired=True)
+        )
+
+    async def finish_read(self, read: PendingRead) -> CallToolResult:
+        """Use only the pre-loss selection, rechecked on both sides of the one read."""
+        if self._same_read(read):
+            answer = await self.read(read.name, read.args)
+            if self._same_read(read):
+                return answer
+        message = "The original notebook selection changed during the read. Select it again."
+        raise SessionRuntimeError(message)
 
     async def read(self, name: str, args: dict[str, JsonValue]) -> CallToolResult:
         """Recover only a previously proved ordinary read under the existing lease."""

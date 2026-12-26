@@ -24,6 +24,7 @@ import pytest
 from anyio.to_thread import run_sync
 from mcp import ClientSession
 from mcp.client.stdio import stdio_client
+from mcp.types import ImageContent
 from pydantic import TypeAdapter
 
 # diff-guard-ok: existing exact controller-child identification in the hosted fixture.
@@ -52,8 +53,9 @@ from jupyter_live_mcp.document_profile import DOCUMENT_PROFILE
 from jupyter_live_mcp.environments import inspect_environment
 from jupyter_live_mcp.execution_ledger import ExecutionLedger
 from jupyter_live_mcp.http_client import create_client
-from jupyter_live_mcp.runtime_models import KernelInfo, SessionInfo
+from jupyter_live_mcp.runtime_models import KernelInfo, SessionInfo, SessionRuntimeError
 from jupyter_live_mcp.saved_sessions import stop_saved_session
+from jupyter_live_mcp.tool_journal import ToolJournal
 
 if TYPE_CHECKING:
     from anyio.abc import Process
@@ -429,14 +431,14 @@ def test_save_poll_requires_the_complete_edit(tmp_path: Path) -> None:
 
 @pytest.mark.anyio
 @pytest.mark.integration
-@pytest.mark.parametrize("persistent", [False, True, "auto"])
+@pytest.mark.parametrize("persistent", [False, True, "auto", "flight-direct", "flight-relay"])
 # diff-guard-ok: complete actual frontend and normal MCP lifecycle causal proof.
 async def test_real_ordinary_reads_survive_backend_loss_with_live_document_identity(  # noqa: PLR0915, C901, PLR0912
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     *,
-    persistent: bool | Literal["auto"],
+    persistent: bool | Literal["auto", "flight-direct", "flight-relay"],
 ) -> None:
     python = os.environ.get("JUPYTER_LIVE_TEST_PYTHON")
     if python is None:
@@ -455,7 +457,7 @@ async def test_real_ordinary_reads_survive_backend_loss_with_live_document_ident
     source = "\n".join(
         (
             # Brief notebook reads expose the first source line only.
-            'print("c1-real-output")',
+            'print("c1-real-output", 6 * 7)',
             f'with open({str(cell_effect)!r}, "a") as stream: stream.write("once\\n")',
             "from IPython.display import Image, display",
             "import base64",
@@ -468,9 +470,11 @@ async def test_real_ordinary_reads_survive_backend_loss_with_live_document_ident
     wait_marker, release = project / "tracked-waiting", project / "tracked-release"
     effect = project / "tracked-effect"
     notices = HostNotificationRecorder()
+    flight = persistent in ("flight-direct", "flight-relay")
+    relay = persistent is True or persistent in ("auto", "flight-relay")
     params = (
         params_for(project, persistent=True)
-        if persistent
+        if relay
         else _direct_controller_params(project, controller_marker)
     )
     info: SessionInfo | None = None
@@ -493,7 +497,7 @@ async def test_real_ordinary_reads_survive_backend_loss_with_live_document_ident
                 {
                     "project": str(project),
                     "python_path": env.python,
-                    "auto_reconnect": persistent == "auto",
+                    "auto_reconnect": persistent == "auto" or flight,
                 },
             )
             assert not started.isError, text(started)
@@ -502,7 +506,7 @@ async def test_real_ordinary_reads_survive_backend_loss_with_live_document_ident
             assert info.kernel_generation
             token = await anyio.Path(info.token_file).read_text(encoding="utf-8")
             await notices.wait_count(1)
-            if persistent:
+            if relay:
                 parent, _ = read_endpoint(daemon_home())
                 parent_pid = parent.pid
             else:
@@ -543,9 +547,13 @@ async def test_real_ordinary_reads_survive_backend_loss_with_live_document_ident
                     execution["operation_id"] = str(uuid.uuid4())
                 executed = await session.call_tool("execute_cell", execution)
                 assert not executed.isError, text(executed)
-                assert "c1-real-output" in text(executed)
+                assert "c1-real-output 42" in text(executed)
                 assert await anyio.Path(cell_effect).read_text(encoding="utf-8") == "once\n"
                 await wait_idle(info, token)
+                if flight:
+                    await _check_inflight_reads(session, parent_pid, info, frontend, markers)
+                    assert await anyio.Path(cell_effect).read_text(encoding="utf-8") == "once\n"
+                    return
                 if persistent == "auto":
                     assert await session.call_tool("execute_cell", execution) == executed
                     assert await anyio.Path(cell_effect).read_text(encoding="utf-8") == "once\n"
@@ -559,6 +567,10 @@ async def test_real_ordinary_reads_survive_backend_loss_with_live_document_ident
                     )
                     assert not saved.isError
                     assert '"state":"RETURNED"' in text(saved)
+                    reread = await session.call_tool(
+                        "read_cell", {"cell_index": 0, "include_outputs": True}
+                    )
+                    _check_outputs(reread)
                     after = await http.get("/api/kernels")
                     _ = after.raise_for_status()
                     assert [
@@ -569,7 +581,7 @@ async def test_real_ordinary_reads_survive_backend_loss_with_live_document_ident
                     "read_cell", {"notebook_name": "analysis", "cell_index": 0}
                 )
                 assert not before.isError
-                assert "c1-real-output" in text(before)
+                _check_outputs(before)
                 assert before.structuredContent is None
                 brief = await session.call_tool("read_notebook", {"notebook_name": "analysis"})
                 assert not brief.isError
@@ -731,7 +743,7 @@ async def test_real_ordinary_reads_survive_backend_loss_with_live_document_ident
                 observed = text(live)
                 assert not live.isError
                 assert "c1-live-unsaved" in observed
-                assert "c1-real-output" in observed
+                _check_outputs(live)
                 assert live.structuredContent is None
                 # Repeated dirty frontend updates keep the actual disk source old.
                 assert "c1-live-unsaved" not in await run_sync(_source, original)
@@ -879,7 +891,7 @@ async def test_real_ordinary_reads_survive_backend_loss_with_live_document_ident
                     _ = await frontend.wait()
         if frontend is not None:
             await frontend.aclose()
-        if persistent:
+        if relay:
             await stop_controller_daemon_if_idle()
         if info is not None:
             await stop_saved_session(Path(info.state_dir))
@@ -943,6 +955,14 @@ def test_actual_pinned_manager_mutation_survivor_witness() -> None:
     }
 
 
+def _check_outputs(response: CallToolResult) -> None:
+    assert not response.isError
+    assert "c1-real-output 42" in text(response)
+    assert [
+        (item.mimeType, item.data) for item in response.content if isinstance(item, ImageContent)
+    ] == [("image/png", _tiny_png())]
+
+
 async def _check_auto_reconnect(
     session: ClientSession, child: int, parent_pid: int, info: SessionInfo
 ) -> None:
@@ -966,3 +986,102 @@ async def _check_auto_reconnect(
     assert "c1-real-output" in text(original)
     clone = await session.call_tool("read_cell", {"cell_index": 0, "notebook_name": "clone"})
     assert "c1-clone-only" in text(clone)
+    for alias in ("clone", "analysis"):
+        selected = await session.call_tool(
+            "use_notebook", {"notebook_name": alias, "notebook_path": f"{alias}.ipynb"}
+        )
+        assert not selected.isError, text(selected)
+        active = await session.call_tool("read_cell", {"cell_index": 0})
+        assert not active.isError
+        assert ("c1-clone-only" if alias == "clone" else "c1-real-output") in text(active)
+
+
+async def _interrupt_read(
+    session: ClientSession, parent: int, info: SessionInfo, name: str, args: dict[str, JsonValue]
+) -> CallToolResult:
+    """Hold only this controller's selected child until the original call is outstanding."""
+    journal = ToolJournal(Path(info.state_dir))
+    operation = str(uuid.uuid4())
+    request = {**args, "operation_id": operation}
+    child = await run_sync(_backend_child, parent)
+    answers: list[CallToolResult] = []
+
+    async def first_request() -> None:
+        answers.append(await session.call_tool(name, request))
+
+    os.kill(child, signal.SIGSTOP)
+    killed = False
+    try:
+        with anyio.fail_after(25):
+            async with anyio.create_task_group() as tasks:
+                _ = tasks.start_soon(first_request)
+                while True:
+                    try:
+                        row = await run_sync(journal.read, operation)
+                    except SessionRuntimeError:
+                        assert not answers
+                        await anyio.sleep(0.05)
+                        continue
+                    assert row.tool == name
+                    assert row.state == "RUNNING"
+                    break
+                await anyio.sleep(0.25)
+                assert not answers
+                assert await run_sync(_backend_child, parent) == child
+                os.kill(child, signal.SIGKILL)
+                killed = True
+    finally:
+        if not killed and child_alive(child):
+            os.kill(child, signal.SIGCONT)
+    (answer,) = answers
+    if answer.isError:
+        _ = await session.call_tool("session_info", {})
+    assert not answer.isError, text(answer)
+    stored = await run_sync(journal.read, operation)
+    assert stored.state == "RETURNED"
+    assert stored.response == answer
+    return answer
+
+
+async def _check_inflight_reads(
+    session: ClientSession,
+    parent: int,
+    info: SessionInfo,
+    frontend: Process,
+    markers: Path,
+) -> None:
+    """Read an unsaved edit across two real SDK EOFs on the original client connection."""
+    path = Path(info.project) / "analysis.ipynb"
+    _ = await anyio.Path(markers / "edit").write_text("go", encoding="utf-8")
+    await _await_marker(frontend, markers / "edited", 20)
+    cases: list[tuple[str, dict[str, JsonValue]]] = [
+        ("read_cell", {"cell_index": 0, "include_outputs": True}),
+        ("read_notebook", {"notebook_name": "analysis", "start_index": 0, "limit": 1}),
+    ]
+    for count, (name, args) in enumerate(cases, 1):
+        assert "c1-live-unsaved" not in await run_sync(_source, path)
+        answer = await _interrupt_read(session, parent, info, name, args)
+        assert "c1-live-unsaved" in text(answer)
+        assert "c1-live-unsaved" not in await run_sync(_source, path)
+        if name == "read_cell":
+            _check_outputs(answer)
+        else:
+            assert answer.structuredContent == {"result": text(answer)}
+        with anyio.fail_after(45):
+            while True:
+                status = await session.call_tool("session_info", {})
+                detail = status.structuredContent or {}
+                assert detail.get("in_flight_reads_recovered") == count
+                assert SessionInfo.model_validate_json(text(status)) == info
+                if detail.get("transport_reconnections") == count:
+                    assert detail.get("notebook_rebind") == "restored"
+                    break
+                await anyio.sleep(0.1)
+        later = await session.call_tool("read_cell", {"cell_index": 0, "notebook_name": "clone"})
+        assert "c1-clone-only" in text(later)
+        assert "c1-live-unsaved" not in text(later)
+    _ = await anyio.Path(markers / "finish_edits").write_text("go", encoding="utf-8")
+    await _await_marker(frontend, markers / "edits_finished", 10)
+    _ = await anyio.Path(markers / "done").write_text("go", encoding="utf-8")
+    with anyio.fail_after(20):
+        assert await frontend.wait() == 0
