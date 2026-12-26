@@ -7,6 +7,8 @@
 
 # ruff: noqa: A002, N802, D, ARG001, ARG002, FBT001, FBT002
 # pyright: reportUninitializedInstanceVariable=false, reportUnusedParameter=false, reportMissingSuperCall=false
+from __future__ import annotations
+
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -39,7 +41,22 @@ if TYPE_CHECKING:
         def locked(self) -> bool:
             raise NotImplementedError
 
+    class _CellEvent(Protocol):
+        path: list[int | str]
+
+    class _Doc(Protocol):
+        def transaction(self) -> ContextManager[object]: ...
+
     class Array:
+        doc: _Doc
+
+        def clear(self) -> None: ...
+        def extend(self, values: list[Map]) -> None: ...
+        def observe_deep(self, callback: Callable[[list[_CellEvent]], None]) -> object: ...
+        def unobserve(self, subscription: object) -> None: ...
+        def __delitem__(self, index: int) -> None: ...
+        def insert(self, index: int, cell: Map) -> None: ...
+
         def __len__(self) -> int:
             raise NotImplementedError
 
@@ -47,6 +64,11 @@ if TYPE_CHECKING:
             raise NotImplementedError
 
     class Map:
+        doc: _Doc
+
+        def __init__(self, values: dict[str, object]) -> None: ...
+        def __setitem__(self, key: str, value: object) -> None: ...
+
         def __len__(self) -> int:
             raise NotImplementedError
 
@@ -57,12 +79,20 @@ if TYPE_CHECKING:
             raise NotImplementedError
 
     class Text:
+        doc: _Doc
+
+        def __init__(self, value: str) -> None: ...
+        def clear(self) -> None: ...
+        def insert(self, index: int, value: str) -> None: ...
+
         def __len__(self) -> int:
             raise NotImplementedError
 
     class _YDocument(Protocol):
         path: str | None
         ycells: Array
+
+        def create_ycell(self, value: dict[str, JsonValue]) -> Map: ...
 
     class _FileLoader(Protocol):
         _file_id_manager: object
@@ -71,6 +101,7 @@ if TYPE_CHECKING:
         number_of_subscriptions: int
 
     class DocumentRoom:
+        clients: set[object]
         room_id: str
         file_format: str
         file_type: str
