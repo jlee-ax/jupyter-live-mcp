@@ -909,7 +909,11 @@ tracked_value = sum((index * index) % 1000003 for index in range(2500000))
 tracked_compute_ms = 1000 * (_tracked_time.perf_counter() - _tracked_start)
 # Deterministic barrier between two actual arithmetic phases. The test releases
 # only after proving that the controller died and the kernel remains busy.
-_ = _TrackedPath(__WAIT_PATH__).write_text('waiting', encoding='utf-8')
+# Publish only after close. A concurrent observer must never see an empty marker.
+_tracked_waiting = _TrackedPath(__WAIT_PATH__)
+_tracked_staging = _tracked_waiting.with_suffix('.pending')
+_ = _tracked_staging.write_text('waiting', encoding='utf-8')
+_ = _tracked_staging.replace(_tracked_waiting)
 _tracked_timeout = _tracked_time.monotonic() + 45
 while not _TrackedPath(__RELEASE_PATH__).exists():
     if _tracked_time.monotonic() > _tracked_timeout:

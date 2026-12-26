@@ -43,6 +43,7 @@ flowchart TB
     subgraph PrivateState["Private local state"]
         State["Saved registry, token, config<br/>Kernel connection file / lease"]
         Ledger["Bounded SQLite receipt ledger<br/>UUID, generation, UID, result"]
+        Operations["Opt-in notebook operations<br/>UUID / state / bounded response"]
         Owner["Optional document owner fence<br/>Capability / process lock / actual lease"]
     end
     subgraph AnalysisEnv["Selected Python environment"]
@@ -74,6 +75,7 @@ flowchart TB
     Documents <-->|"Verified existing-room metadata / read only"| Profile
     Documents -->|"Same native generation"| Probe
     Documents -->|"Fence uncertain bound candidates"| Owner
+    Controller <-->|"Claim / record / recover"| Operations
     Controller <-->|"Explicit tracked submit / read"| Receipts
     Receipts <-->|"Durable evidence"| Ledger
     Receipts <-->|"Explicit POST / known UID GET"| Server
@@ -145,11 +147,20 @@ jupyter-live-mcp stop --state-dir /path/to/session
 
 `--state-dir`에는 조회 결과의 `state_dir` 값을 지정합니다.
 
-## 백엔드 자동 재연결
+## 백엔드 자동 재연결과 작업별 결과 저장
 
 `start_session` 또는 `attach_session`에서 `auto_reconnect=true`를 지정하면 선택한 연결에서 자동 재연결을 사용합니다. 기본값은 `false`입니다. 자동 재연결에는 검증된 관리형 문서 어댑터가 필요합니다. 이 어댑터의 자식 프로세스는 연결 오류 시 상위 라이브러리의 재시도를 한 번의 시도로 제한합니다. 다른 백엔드는 내부적으로 재시도할 수 있습니다. 내부 프로세스가 종료되면 컨트롤러는 기존 호출을 정리하고, 세션 소유권과 Python 환경, 유휴 커널 세대를 검증합니다. 복원할 노트북이 있으면 파일 식별자와 열린 실시간 문서, 현재 별칭, 커널을 모두 확인한 뒤 새 연결을 공개합니다. 검증에 실패하면 변경이나 실행 요청을 재전송하지 않습니다. `session_info`의 `notebook_rebind`와 `transport_reconnections`에서 상태와 성공 횟수를 확인하세요. `selection_required` 상태에서는 `use_notebook`으로 노트북을 다시 선택합니다. 외부 컨트롤러가 종료된 경우에는 저장 세션을 명시적으로 선택해야 합니다.
 
 빈 이름, 양쪽 공백을 뺀 값이 `null`인 이름, 앞 공백을 제거하면 `[` 또는 `{`로 시작하는 이름은 자동 복구에서 제외합니다. 일반 연결에서 쓸 수 있는 이름도 포함됩니다. 이 경우 도구에 따라 이름을 다르게 해석할 수 있습니다.
+
+POSIX에서는 노트북 도구 17개에서 각각 고유한 UUID를 `operation_id`로 지정하면 호출 전 상태를 저장합니다. ID를 생략하면 일반 호출로 동작합니다. 같은 세션과 커널 세대에서 같은 ID와 인수로 다시 호출하면 보관한 응답을 돌려줍니다. 동일한 ID에 다른 요청을 넣으면 거부합니다. 한 세션에서는 실행을 순서대로 처리하며, 실행 중에도 아래 두 도구로 결과를 조회할 수 있습니다.
+
+- `read_execution_receipt(state_dir, operation_id, kind="notebook")`으로 단일 작업을 조회합니다.
+- `list_execution_receipts(state_dir, kind="notebook")`으로 출력이 제외된 목록을 봅니다. `kind`를 생략하면 기존 코드 조각 영수증을 조회합니다.
+
+`RUNNING`은 요청을 보내기 전에 기록한 상태입니다. `RETURNED`와 `ERROR`는 MCP 응답을 받았다는 뜻입니다. 오류 응답에도 파일 변경 같은 효과가 있을 수 있습니다. 응답 유실 또는 취소 시에는 `UNKNOWN`으로 기록합니다. 컨트롤러가 갑자기 종료되어 남은 `RUNNING`은 다음 검증된 연결에서 `UNKNOWN`으로 바뀝니다. 미확정 작업은 자동으로 다시 실행하지 않습니다.
+
+비공개 POSIX 세션마다 최대 256건을 저장합니다. 요청과 보관 응답의 크기 제한은 각각 256 KiB입니다. 큰 응답과 세션 토큰이 포함된 응답은 보관하지 않으며 `output_omitted`에 표시합니다. 노트북 출력이나 셀 내용에 민감한 데이터가 있다면 결과 보관 여부를 먼저 결정하세요.
 
 ## 선택형 실행 영수증(Execution Receipt)
 
@@ -181,8 +192,8 @@ jupyter-live-mcp stop --state-dir /path/to/session
 | `stop_session` | 없음 | 현재 세션 명시적 종료 |
 | `recover_receipt_storage` | `state_dir` | 쓰기 중단 후 분리된 저장소에서 배타적으로 수행하는 로컬 복구 |
 | `submit_tracked_code` | `operation_id`, `code` | 검증된 유휴 커널에서 선택형 영수증과 함께 코드 한 번 제출 |
-| `read_execution_receipt` | `state_dir`, `operation_id` | 마지막 영속 기록을 순수 로컬 조회 |
-| `list_execution_receipts` | `state_dir` | 순수 로컬 요약 목록 조회 |
+| `read_execution_receipt` | `state_dir`, `operation_id`, `kind` (선택) | 마지막 영속 기록을 순수 로컬 조회 |
+| `list_execution_receipts` | `state_dir`, `kind` (선택) | 순수 로컬 요약 목록 조회 |
 | `reconcile_execution` | `operation_id` | 선택된 검증 유휴 세션에서 알려진 큐 실행 관측 |
 | `reconcile_saved_execution` | `state_dir`, `project`, `python_path`, `operation_id` | 임시 배타적 소유권으로 노트북 백엔드 접속 없이 저장 UID 관측 |
 

@@ -241,13 +241,17 @@ def _private_regular(path: Path) -> os.stat_result:
     return details
 
 
-class ExecutionLedger:
+class PrivateReceiptStore:
     """Only instantiated for a directory validated under the managed session root.
 
     All writable operations additionally run under the owning controller's
     cooperative SessionLease. SQLite uses a separate local rollback journal.
     Same-owner adversarial processes and power loss are not fenced by this API.
     """
+
+    filename: ClassVar[str]
+    ddl: ClassVar[str]
+    indexes: ClassVar[int]
 
     def __init__(self, state: Path) -> None:
         """Bind only a previously validated private managed directory."""
@@ -257,9 +261,14 @@ class ExecutionLedger:
                 "ordinary notebook execution is unchanged."
             )
             raise SessionRuntimeError(message)
-        self.path: Path = state / LEDGER_NAME
+        self.path: Path = state / self.filename
 
     def _verify_files(self, *, writable: bool) -> os.stat_result:
+        created = False
+        marker = self.path.with_suffix(".initialized")
+        if writable and not os.path.lexists(self.path) and os.path.lexists(marker):
+            message = "A previously initialized receipt store is missing."
+            raise SessionRuntimeError(message)
         if writable:
             flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
             try:
@@ -268,7 +277,12 @@ class ExecutionLedger:
                 pass
             else:
                 os.close(descriptor)
+                created = True
+                os.close(os.open(marker, flags, 0o600))
         before = _private_regular(self.path)
+        if not created and not before.st_size:
+            message = "Existing receipt storage is empty. No new request was sent."
+            raise SessionRuntimeError(message)
         for suffix in ("-wal", "-shm", "-journal"):
             try:
                 _ = _private_regular(self.path.with_name(self.path.name + suffix))
@@ -342,25 +356,32 @@ class ExecutionLedger:
                 "COMMIT"
             )  # The enclosing context closes the connection on error.
 
-    @staticmethod
-    def _schema(connection: sqlite3.Connection, *, initialize: bool) -> None:
+    @classmethod
+    def _schema(cls, connection: sqlite3.Connection, *, initialize: bool) -> None:
         version = cast("tuple[object]", connection.execute("PRAGMA user_version").fetchone())[0]
         rows = cast(
             "list[tuple[object,object,object]]",
             connection.execute("SELECT type,name,sql FROM sqlite_schema").fetchall(),
         )
         if version == 0 and initialize and not rows:
-            _ = connection.execute(_SCHEMA)
+            _ = connection.execute(cls.ddl)
             _ = connection.execute("PRAGMA user_version=1")
             return
         expected = {
-            ("table", "op", _SCHEMA),
-            ("index", "sqlite_autoindex_op_1", None),
-            ("index", "sqlite_autoindex_op_2", None),
+            ("table", "op", cls.ddl),
+            *(("index", f"sqlite_autoindex_op_{i + 1}", None) for i in range(cls.indexes)),
         }
         if version != 1 or set(rows) != expected:
             message = "Receipt database has an unsupported schema."
             raise SessionRuntimeError(message)
+
+
+class ExecutionLedger(PrivateReceiptStore):
+    """Persist explicit tracked snippets and their actual queue UIDs."""
+
+    filename: ClassVar[str] = LEDGER_NAME
+    ddl: ClassVar[str] = _SCHEMA
+    indexes: ClassVar[int] = 2
 
     @staticmethod
     def _record(connection: sqlite3.Connection, op: str) -> ExecutionRecord | None:

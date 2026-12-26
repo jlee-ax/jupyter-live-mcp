@@ -538,12 +538,27 @@ async def test_real_ordinary_reads_survive_backend_loss_with_live_document_ident
                 if persistent == "auto":
                     await _check_auto_reconnect(session, child, parent_pid, info)
                     assert not await anyio.Path(cell_effect).exists()
-                executed = await session.call_tool("execute_cell", {"cell_index": 0})
+                execution: dict[str, JsonValue] = {"cell_index": 0}
+                if persistent == "auto":
+                    execution["operation_id"] = str(uuid.uuid4())
+                executed = await session.call_tool("execute_cell", execution)
                 assert not executed.isError, text(executed)
                 assert "c1-real-output" in text(executed)
                 assert await anyio.Path(cell_effect).read_text(encoding="utf-8") == "once\n"
                 await wait_idle(info, token)
                 if persistent == "auto":
+                    assert await session.call_tool("execute_cell", execution) == executed
+                    assert await anyio.Path(cell_effect).read_text(encoding="utf-8") == "once\n"
+                    saved = await session.call_tool(
+                        "read_execution_receipt",
+                        {
+                            "kind": "notebook",
+                            "state_dir": info.state_dir,
+                            "operation_id": execution["operation_id"],
+                        },
+                    )
+                    assert not saved.isError
+                    assert '"state":"RETURNED"' in text(saved)
                     after = await http.get("/api/kernels")
                     _ = after.raise_for_status()
                     assert [

@@ -92,3 +92,15 @@ class TrackedListInput(ToolInput):
     """List bounded execution receipt summaries in the exact selected state directory."""
 
     state_dir: str
+
+
+class ReceiptLookup(TrackedReceiptInput):
+    """Select a queue receipt or a notebook tool result."""
+
+    kind: Literal["snippet", "notebook"] = "snippet"
+
+
+class ReceiptListing(TrackedListInput):
+    """Select the receipt collection without retrieving any outputs."""
+
+    kind: Literal["snippet", "notebook"] = "snippet"
