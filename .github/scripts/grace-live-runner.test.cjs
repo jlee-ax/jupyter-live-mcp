@@ -567,6 +567,33 @@ test('receipt readback forged user fails; no successful creation result',async()
   await assert.rejects(s.invoke(),{message:'LIVE_CREATION_RECEIPT_INVALID'});
   assert.equal(mutations(s).length,4);assert.equal(revoked(s),1);
 });
+test('only a single pull read requests the schema that exposes the synthetic commit',async()=>{
+  const reads=[];
+  const request=makeRequest(async(url,opts)=>{
+    reads.push([opts.method,opts.headers['X-GitHub-Api-Version']]);
+    return {status:200,ok:true,headers:new Headers(),json:async()=>({})};
+  });
+  for(const route of ['/pulls/38','/pulls/7','/pulls','/pulls/38/reviews?per_page=100',
+    '/pulls/38/reviews/123','/pulls/38?detail=1','/pulls/38/','/pulls/0','/git/commits/'+SHA])
+    await request(TOKEN,'GET',C.ROOT+route);
+  await request(TOKEN,'PUT',C.ROOT+'/pulls/38/merge',{sha:SHA,merge_method:'squash',
+    commit_title:'Fix behavior (#38)',commit_message:OWNER_COAUTHOR});
+  assert.deepEqual(reads,[
+    ['GET','2022-11-28'],['GET','2022-11-28'],
+    ...Array.from({length:7},()=>['GET','2026-03-10']),['PUT','2026-03-10']
+  ]);
+});
+for(const kind of ['absent','null','malformed']) {
+  test('unavailable synthetic commit stops the live merge before key access: '+kind,async()=>{
+    const s=scenario('merge');
+    if(kind==='absent')delete s.f.pr.merge_commit_sha;
+    else s.f.pr.merge_commit_sha=kind==='null'?null:'bad';
+    await assert.rejects(s.invoke(),{message:'SYNTHETIC_MERGE_MISSING'});
+    assert.deepEqual(s.counts(),{keyReads:0,mints:0});
+    assert.equal(mutations(s).length,0);
+  });
+}
+
 test('transport deadline blocks ordinary calls but reserves a revocation window',async()=>{
   let clock=100, calls=0;
   const request=makeRequest(async(_url,opts)=>{

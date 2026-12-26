@@ -195,10 +195,14 @@ function makeRequest(fetcher=fetch, monotonic=()=>performance.now()) {
         !/[\r\n]/.test(body.body), 'LIVE_RECEIPT_SCOPE_INVALID');
     const remaining=deadline+(method==='DELETE'?20000:0)-monotonic();
     requireLive(remaining>0,'LIVE_API_TIME_BUDGET_EXCEEDED');
+    // On PR #38 the 2026 schema omitted merge_commit_sha even while clean.
+    // Match the review publisher for this exact read. Still require the full
+    // synthetic tree and both parents on each independent merge preflight.
+    const pullDetail=method==='GET' && new RegExp('^'+ROOT+'/pulls/[1-9][0-9]*$').test(path);
     const response=await fetcher(url.href,{
       method,redirect:'error',signal:AbortSignal.timeout(Math.max(1,Math.floor(Math.min(15000,remaining)))),
       headers:{Authorization:'Bearer '+auth,Accept:'application/vnd.github+json',
-        'X-GitHub-Api-Version':'2026-03-10',...(body===undefined?{}:{'Content-Type':'application/json'})},
+        'X-GitHub-Api-Version':pullDetail?'2022-11-28':'2026-03-10',...(body===undefined?{}:{'Content-Type':'application/json'})},
       ...(body===undefined?{}:{body:JSON.stringify(body)}),
     });
     // On refusal never parse/log an error body, which might contain arbitrary input.
