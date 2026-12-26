@@ -99,6 +99,11 @@ class BackendConnection:
         """A failed current epoch must not admit backend work."""
         return self._epoch != 0 and self._epoch == self._lost_epoch
 
+    @property
+    def ready(self) -> bool:
+        """Expose a tool surface only for the initialized, nonclosing live epoch."""
+        return self._session is not None and not self.transport_lost and not self._closing
+
     def failed_epoch(self, epoch: int) -> bool:
         """Only the same failed epoch is eligible for lifecycle retirement."""
         return self.transport_lost and self._epoch == epoch
