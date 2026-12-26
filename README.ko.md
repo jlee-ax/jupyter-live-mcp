@@ -25,12 +25,14 @@ codex mcp add jupyterLive -- jupyter-live-mcp serve
 
 컨트롤러는 `uv`가 관리하는 독립적인 도구 환경에서 동작하고 JupyterLab, 노트북 백엔드와 커널은 사용자가 명시적으로 선택한 Python을 사용합니다. 세션 선택 및 인증된 루프백 접근은 노트북 작업과 구분됩니다. 직접 연결과 인증된 각 릴레이 연결은 독립적인 MCP Server 인스턴스, 검증 캐시와 컨트롤러를 사용합니다. 연결마다 내부 백엔드 장애를 감지하고 기존 연결을 정리합니다. 사용자가 자동 재연결을 선택한 경우 같은 커널을 검증한 뒤 새 백엔드에 연결할 수 있습니다. 별도의 제한된 알림 작업은 실제 제공 도구가 바뀌면 그 연결의 MCP 호스트에만 알립니다. 실행 영수증은 일반 노트북 실행과 분리된 선택형 기능입니다. 관리 문서 프로필과 비공개 선택 검증 경로는 정확한 백엔드 종료 이후 기존 읽기 도구를 제한적으로 유지할 수 있는 후보를 확보합니다. 문서 선택을 복원할 때는 열린 파일과 실시간 편집 내용의 출처를 다시 확인합니다. `session_info`는 토큰 내용이 아닌 깨끗한 URL과 토큰 파일 경로를 반환합니다. 지원되는 경우 호스트가 브라우저를 열며 MCP 서버가 직접 여는 것은 아닙니다.
 
+검증된 문서를 읽는 도중 응답을 잃으면 컨트롤러가 실시간 문서와 커널을 다시 확인하고 같은 호출에서 한 번 더 읽을 수 있습니다. 자동 재연결을 켜거나 작업 ID를 지정하면 관리형 백엔드는 같은 MCP 연결로 완료 응답의 사본을 컨트롤러에 미리 보낼 수 있습니다. 이 사본으로 답을 복구할 때 작업을 다시 실행하지 않습니다. 두 응답이 모두 사라진 편집과 실행은 미확정으로 남습니다.
+
 ```mermaid
 flowchart TB
     User["User"]
     subgraph Host["Codex host"]
         Codex["MCP client"]
-        Browser["JupyterLab browser<br/>Host credential workflow"]
+        Browser["JupyterLab browsers<br/>Independent RTC clients"]
     end
     subgraph ToolEnv["uv-managed tool environment"]
         Relay["Optional authenticated relay / daemon<br/>Private endpoint / capability<br/>Preloaded imports"]
@@ -43,11 +45,11 @@ flowchart TB
     subgraph PrivateState["Private local state"]
         State["Saved registry, token, config<br/>Kernel connection file / lease"]
         Ledger["Bounded SQLite receipt ledger<br/>UUID, generation, UID, result"]
-        Operations["Opt-in notebook operations<br/>UUID / state / bounded response"]
+        Operations["Opt-in notebook operations<br/>UUID / result / UNKNOWN"]
         Owner["Optional document owner fence<br/>Capability / process lock / actual lease"]
     end
     subgraph AnalysisEnv["Selected Python environment"]
-        Backend["Datalayer MCP backend<br/>Optional verified selection adapter"]
+        Backend["Datalayer MCP backend<br/>Selection / snapshot execution"]
         Server["JupyterLab / Jupyter Server<br/>Authenticated loopback"]
         Probe["Signed native generation<br/>Receipt-only control probe"]
         Profile["Optional managed source profile<br/>Physical source / file ID / YDoc room<br/>Fault latch; existing room only"]
@@ -62,7 +64,8 @@ flowchart TB
     Relay <-->|"Per-connection MCP / notifications"| Controller
     Codex -->|"Clean URL / token-file path"| Browser
 
-    Controller <-->|"MCP / stdio"| Backend
+    Controller <-->|"MCP / stdio<br/>Tools or checked source"| Backend
+    Backend -.->|"Optional completed reply copy<br/>Same request, no replay"| Controller
     Controller <-->|"Start / stop / verified REST"| Server
     Browser <-->|"Independent HTTP / WS"| Server
     Backend <-->|"Authenticated HTTP / WS"| Server
@@ -70,9 +73,10 @@ flowchart TB
     Supervisor -->|"Retire / notify / opt-in reconnect"| Controller
     Supervisor -->|"Known UID observation only"| Receipts
     Supervisor -->|"Exact drained and closed epoch"| Documents
-    Controller <-->|"Explicit selection / ordinary bounded reads"| Documents
+    Controller <-->|"Select / verify / one fresh read"| Documents
     Documents <-->|"Confirm or restore verified aliases"| Backend
-    Documents <-->|"Verified existing-room metadata / read only"| Profile
+    Documents <-->|"Read recovery only"| Profile
+    Documents <-->|"Check revision / edit<br/>Publish outputs on match"| Profile
     Documents -->|"Same native generation"| Probe
     Documents -->|"Fence uncertain bound candidates"| Owner
     Controller <-->|"Claim / record / recover"| Operations
@@ -103,6 +107,21 @@ flowchart TB
 일반적인 명시적 노트북 선택이 성공하면 기존 `read_notebook` 및 `read_cell`을 이후에 제한적으로 유지할 수 있는 후보를 확보합니다. 비공개 선택 검증 경로는 실제 별칭, 경로, 현재 선택 및 캐시된 커널 식별을 확인합니다. 상위 도구의 성공 응답 문자열만으로는 입증하지 않습니다. 관리자의 현재 선택이나 커널 참조를 변경할 수 있는 일반 작업은 전달 전에 영향받는 후보를 보류하고, 정상 연결에서 실제 선택을 다시 검증할 때만 기존 증거를 복원합니다. 원래 커널이 살아 있다는 사실만으로 현재 별칭의 동일성을 입증하지 않으며 명시적 재시작, 연결 해제, 종료 시 이전 문서 권한을 무효화합니다.
 
 기본 설정에서 내부 전송 장애가 확인되면 기존 백엔드 호출과 자식 프로세스가 완전히 종료될 때까지 노트북 호출을 차단합니다. 이후 검증된 후보가 남아 있을 때만 동일한 외부 연결의 기존 두 읽기 도구를 조건부로 제공합니다. 요청 전후에 정확한 소유권, 원본 물리적 파일, 기존 실시간 room 및 변경되지 않은 유휴 커널 세대를 확인합니다. 새 room, 대체 디스크 문서, 새로운 프런트엔드·백엔드·커널 생성, 실행 재전송 및 입력 응답은 수행하지 않습니다. 커널이 실행 중인 사실이 확인되면 비공개 읽기를 시도하지 않고 거부하며, 유휴 상태에서 기존 후보를 다시 검증할 수 있습니다. 불확실한 문서 증거는 철회하며 영향받지 않은 후보는 기존 권한이 확인되는 경우만 유지합니다. 별도의 공개 복구 도구는 없습니다. 최초 동기식 SQLite mapping BUSY는 읽기 클라이언트가 제한 시간에 종료되더라도 서버의 RTC 및 영수증 처리를 잠시 지연시킬 수 있습니다. 전체 서버 지연 시간을 보장하지 않습니다.
+
+### JupyterLab과 함께 셀 편집하기
+
+관리형 세션에서 같은 노트북을 여러 브라우저와 Codex로 편집할 때는 브라우저에서 문서를 연 뒤 `use_notebook`으로 선택하세요. 도구에 `for_edit`가 표시되고 서버가 현재 실시간 문서와 커널을 확인할 수 있어야 합니다. 먼저 아래 방법으로 읽고, 응답의 `revision`을 다음 요청의 `expected_revision`에 넣으세요.
+
+| 작업 | 먼저 읽을 대상 |
+| --- | --- |
+| 소스 일부 수정·덮어쓰기, 출력 지우기, `execute_cell` | `read_cell(cell_index=0, for_edit=true)`처럼 대상 셀을 읽습니다. `include_outputs=false`로 출력을 생략해도 버전 검사에는 포함됩니다. |
+| 셀 삽입·삭제·이동, `insert_execute_code_cell` | `read_notebook(notebook_name="analysis", for_edit=true, response_format="detailed")`로 전체 배치를 읽습니다. 페이지 옵션은 생략하세요. 출력은 반환하지 않습니다. |
+
+서버는 변경 시점에 문서, 셀 ID, 위치와 내용을 대조합니다. 다른 셀의 내용만 바뀌면 대상 셀을 계속 편집할 수 있습니다. 구조 변경에는 전체 배치가 일치해야 합니다. 셀 이동이나 수정 후 되돌리기도 이전 버전을 무효화할 수 있습니다. 버전은 일회용이며 서버 메모리에 최대 64개까지 남습니다. `EDIT_CONFLICT`가 발생하면 현재 내용을 다시 읽고 사용자의 수정과 비교하세요. 이름 변경, 복제본 전환, 커널 재시작 뒤에는 문서를 다시 선택하고 새 버전을 받으세요.
+
+실행 시 확인한 소스를 한 번만 제출하고 결과를 붙이기 직전에 셀을 다시 확인합니다. `OUTPUT_APPLIED`는 반영을 확인한 상태입니다. `OUTPUT_CONFLICT`는 대상 변경이나 표현할 수 없는 값 때문에 반영을 거절한 경우이고, `OUTPUT_UNVERIFIED`는 반영 여부를 확인하지 못한 경우입니다. 두 경우 모두 오류 응답에 실행 결과가 남습니다. `executed=true`이면 출력 문제를 해결하려고 코드를 다시 실행하지 마세요. 응답을 잃어 실행 여부가 `UNKNOWN`일 때도 먼저 커널과 문서를 확인하세요.
+
+이 연결에서 버전을 사용하거나 쓰기 전에 공유 중인 문서를 감지하면 이후 셀 변경과 실행에는 버전이 필요합니다. 최초 공유 감지 요청이 일반 `execute_cell`이면 그 시점의 셀을 읽어 실행합니다. 공동 작업에는 첫 요청부터 명시적으로 버전을 사용하세요. 브라우저에서 아직 서버에 전송하지 않은 입력, 외부의 커널 조작, 버전 없는 일반 호출은 보호 범위 밖입니다. 버전 기반 실행은 스트리밍을 지원하지 않습니다.
 
 ## 선택형 상시 컨트롤러
 
@@ -136,7 +155,7 @@ Codex에서 프로젝트의 가상환경이나 Conda 환경을 선택하거나, 
 
 MCP 연결이 종료되어도 Jupyter 서버·커널·비공개 저장 세션 상태는 유지됩니다. 재연결은 명시적으로 수행합니다. `list_preserved_sessions`로 저장된 세션을 조회한 뒤 선택한 상태 경로·프로젝트·Python 실행 파일을 지정해 `attach_session`을 호출합니다. 이때 저장된 프로젝트, 인터프리터와 패키지 버전 지문, 인증된 커널 ID 및 실제 커널 프로세스의 세대 식별자를 검증합니다. 검증 실패 시 새 커널을 시작하거나 실행 중인 커널을 중단하지 않으며, 종료되거나 재시작된 커널의 메모리를 복원하지 않습니다. 세대 식별자가 검증되지 않은 이전 저장 세션은 재연결할 수 없습니다.
 
-재연결 후 `use_notebook`으로 기존 노트북을 선택합니다. 노트북 변경·실행 전에는 커널 세대를 확인하지만, 별도의 JupyterLab 클라이언트까지 잠그는 것은 아니므로 동시 작업으로 상태가 바뀔 수 있습니다. 패키지 지문은 완전한 재현성 스냅샷을 의미하지 않습니다. 커널 세대는 선택한 인터프리터와 관리 대상 비공개 커널 연결 파일을 이용한 서명된 루프백 ZeroMQ 요청으로 검증합니다. 별도의 Jupyter Server WebSocket 프런트엔드를 열거나 기존 브라우저의 오프라인 메시지 버퍼를 소비하지 않습니다. 비공개 연결 식별 정보를 검증할 수 없다면 새 프런트엔드로 대체하지 않고 실패합니다. 백엔드는 외부 런타임·문서 ID 또는 프록시 경로를 상속하지 않고 선택한 로컬 Jupyter 경로에 한정됩니다. 이 검증은 다른 클라이언트가 검증과 실행 사이에 커널을 재시작하는 상황까지 막는 잠금은 아닙니다.
+재연결 후 `use_notebook`으로 기존 노트북을 선택합니다. 노트북 변경·실행 전에는 커널 세대를 확인합니다. 다른 JupyterLab 클라이언트도 계속 작업할 수 있으므로 함께 편집할 때는 위의 셀 버전 검사를 사용하세요. 패키지 지문은 완전한 재현성 스냅샷을 의미하지 않습니다. 커널 세대는 선택한 인터프리터와 관리 대상 비공개 커널 연결 파일을 이용한 서명된 루프백 ZeroMQ 요청으로 검증합니다. 별도의 Jupyter Server WebSocket 프런트엔드를 열거나 기존 브라우저의 오프라인 메시지 버퍼를 소비하지 않습니다. 비공개 연결 식별 정보를 검증할 수 없다면 새 프런트엔드로 대체하지 않고 실패합니다. 백엔드는 외부 런타임·문서 ID 또는 프록시 경로를 상속하지 않고 선택한 로컬 Jupyter 경로에 한정됩니다. 이 검증은 다른 클라이언트가 검증과 실행 사이에 커널을 재시작하는 상황까지 막는 잠금은 아닙니다.
 
 `detach_session`은 Jupyter를 종료하지 않고 컨트롤러 연결을 해제합니다. 환경을 변경하기 전에는 선택한 세션을 `stop_session`으로 명시적으로 종료합니다. 별도 CLI의 `sessions`는 토큰 파일이 존재하는 읽을 수 있는 저장 메타데이터를 나열하며, 실제 서버의 실행 여부를 보장하지 않습니다. 연결 해제된 세션에 대한 `stop`은 인증된 루프백 종료 요청 및 상태 확인을 수행하고 종료 확인 후에만 토큰을 제거합니다.
 
