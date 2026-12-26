@@ -11,19 +11,38 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast
 
 import anyio
+import httpx2
 import pytest
 from anyio.abc import SocketAttribute, SocketStream
-from mcp.types import CallToolResult, TextContent, Tool
+from mcp import ClientSession
+from mcp.shared.exceptions import McpError
+from mcp.shared.message import SessionMessage
+from mcp.types import (
+    CONNECTION_CLOSED,
+    CallToolRequestParams,
+    CallToolResult,
+    ErrorData,
+    JSONRPCError,
+    JSONRPCMessage,
+    JSONRPCNotification,
+    JSONRPCRequest,
+    JSONRPCResponse,
+    TextContent,
+    Tool,
+)
 
 # diff-guard-ok: existing synthetic selected runtime and authenticated queue fixture.
 from test_execution_receipts import (  # pyright: ignore[reportImplicitRelativeImport]
+    GEN,
     TOKEN,
+    fake_environment_matches,
     fake_generation,
     peer,
+    record,
     selected,
 )
 
-from jupyter_live_mcp.backend import BackendConnection
+from jupyter_live_mcp.backend import BackendConnection, BackendTransportLostError, reply_tool
 from jupyter_live_mcp.controller import Controller
 from jupyter_live_mcp.document_profile import DOCUMENT_PROFILE
 from jupyter_live_mcp.document_provenance import owner_lock_format
@@ -36,6 +55,7 @@ from jupyter_live_mcp.document_recovery import (
     _read_content,  # pyright: ignore[reportPrivateUsage]
     _Selection,  # pyright: ignore[reportPrivateUsage]
 )
+from jupyter_live_mcp.execution_ledger import MAX_OUTPUT_BYTES, ExecutionLedger
 from jupyter_live_mcp.kernel_identity import KernelBusyError
 from jupyter_live_mcp.runtime import SessionManager
 from jupyter_live_mcp.runtime_models import SessionInfo, SessionRuntimeError
@@ -43,6 +63,8 @@ from jupyter_live_mcp.session_registry import write_session
 
 if TYPE_CHECKING:
     from pydantic import JsonValue
+
+    from jupyter_live_mcp.environment_models import EnvironmentInfo
 
 pytestmark = pytest.mark.skipif(owner_lock_format() is None, reason="Known POSIX owner record lock")
 PATH = "analysis.ipynb"
@@ -626,6 +648,12 @@ async def test_ambiguous_selection_never_recovers_or_targets_wrong_document(
                 await doc.settle_manager(change, tool_error=False)
                 assert doc.available
                 assert doc._current is None  # pyright: ignore[reportPrivateUsage]
+                current = "default"
+                # The worker chose the only surviving alias. A kernel-only
+                # operation cannot silently select it for the next user edit.
+                await doc.settle_manager(doc.suspend_manager("execute_code", {}), tool_error=False)
+                assert not doc.current_available
+                assert doc.available
                 execution = doc.suspend_manager("execute_cell", {"cell_index": 0})
                 assert execution is not None
                 assert set(execution.bindings) == {"default"}
@@ -639,8 +667,8 @@ async def test_ambiguous_selection_never_recovers_or_targets_wrong_document(
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("failure", ["generation", "restart"])
-async def test_restored_selection_is_withdrawn_when_proof_is_lost(  # noqa: PLR0915
+@pytest.mark.parametrize("failure", ["generation", "restart", "repeated_start", "unretained"])
+async def test_restored_selection_is_withdrawn_when_proof_is_lost(  # noqa: PLR0915, C901
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
 ) -> None:
     monkeypatch.setattr("jupyter_live_mcp.runtime.kernel_generation", fake_generation)
@@ -653,6 +681,10 @@ async def test_restored_selection_is_withdrawn_when_proof_is_lost(  # noqa: PLR0
         write_session(Path(info.state_dir), info)
         path = anyio.Path(root / PATH)
         _ = await path.write_text("original", encoding="utf-8")
+
+        def inspect(_path: Path) -> EnvironmentInfo:
+            return env
+
         runtime = SessionManager(root)
         assert await runtime.attach(Path(info.state_dir), root, env) == info
         async with anyio.create_task_group() as tasks:
@@ -696,18 +728,468 @@ async def test_restored_selection_is_withdrawn_when_proof_is_lost(  # noqa: PLR0
                 assert doc.restored_intact
                 controller._restored_authority = True  # pyright: ignore[reportPrivateUsage]
                 assert "insert_cell" in {tool.name for tool in controller.tools()}
+                if failure == "unretained":
+                    doc.clear(rotate=True)
+                    controller._restored_authority = False  # pyright: ignore[reportPrivateUsage]
+                changes: list[set[str]] = []
+
+                async def send_change() -> None:
+                    changes.append({tool.name for tool in controller.tools()})
+
+                controller.tool_changes.bind(send_change, controller.tools)
+                _ = tasks.start_soon(controller.tool_changes.run)
                 with monkeypatch.context() as transient:
-                    if failure == "generation":
+                    if failure != "restart":
                         transient.setattr(runtime, "ensure_generation", fail)
-                    operation = "read_cell" if failure == "generation" else "restart_notebook"
+                    operation = "restart_notebook" if failure == "restart" else "read_cell"
+                    args: dict[str, JsonValue] = {}
+                    if failure == "repeated_start":
+                        transient.setattr(
+                            "jupyter_live_mcp.controller.inspect_environment", inspect
+                        )
+                        operation = "start_session"
+                        args = {"project": info.project, "python_path": info.python}
                     with pytest.raises(SessionRuntimeError, match="Transient fixture"):
-                        _ = await controller.call(operation, {})
+                        _ = await controller.call(operation, args)
                 _ = await path.rename(root / "previous")
                 _ = await path.write_text("replacement", encoding="utf-8")
                 assert "insert_cell" not in {tool.name for tool in controller.tools()}
                 with pytest.raises(SessionRuntimeError, match="Select a notebook explicitly"):
                     _ = await controller.call("insert_cell", {})
-                assert sent == ([] if failure == "generation" else ["restart_notebook"])
+                assert sent == (["restart_notebook"] if failure == "restart" else [])
+                assert changes == [{tool.name for tool in controller.tools()}]
             finally:
                 doc.clear()
                 await runtime.detach()
+                tasks.cancel_scope.cancel()
+
+
+def _creation_client(
+    url: str, backend: BackendConnection, calls: list[str], fault: str
+) -> httpx2.AsyncClient:
+    def request(req: httpx2.Request) -> httpx2.Response:
+        calls.append(req.method)
+        if fault == "get" or req.method == "PUT":
+            _retire(backend)
+        if req.method == "PUT":
+            if fault == "put":
+                message = "lost PUT reply"
+                raise httpx2.ReadError(message)
+            return httpx2.Response(201)
+        return httpx2.Response(404)
+
+    return httpx2.AsyncClient(base_url=url, transport=httpx2.MockTransport(request))
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("fault", ["absent", "generation", "get", "put", "after_put"])
+# diff-guard-ok: the same selected lease spans creation, failure and recovery checks.
+async def test_creation_activation_loss_preserves_exact_document_fence(  # noqa: PLR0915
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str
+) -> None:
+    monkeypatch.setattr("jupyter_live_mcp.runtime.kernel_generation", fake_generation)
+    monkeypatch.setattr("jupyter_live_mcp.runtime.document_profile_supported", _supported)
+    monkeypatch.setattr(BackendConnection, "ready", BackendConnection.document_observer_ready)
+    root = tmp_path / "state"
+    with peer() as fixture:
+        original, env = selected(root, fixture)
+        info = original.model_copy(update={"document_profile": DOCUMENT_PROFILE})
+        write_session(Path(info.state_dir), info)
+        _ = await anyio.Path(root / PATH).write_text("original", encoding="utf-8")
+        runtime = SessionManager(root)
+        assert await runtime.attach(Path(info.state_dir), root, env) == info
+        async with anyio.create_task_group() as tasks:
+            backend = BackendConnection(tasks)
+            backend._epoch = 1  # pyright: ignore[reportPrivateUsage]
+            backend.tools = [Tool(name="read_cell", inputSchema={"type": "object"})]
+            if fault != "absent":
+                backend.tools.append(Tool(name="use_notebook", inputSchema={"type": "object"}))
+            controller = Controller(backend, runtime)
+            controller._selection_confirmed = True  # pyright: ignore[reportPrivateUsage]
+            doc = controller._documents  # pyright: ignore[reportPrivateUsage]
+            calls: list[str] = []
+
+            async def selection(name: str) -> _Selection:
+                return _Selection(
+                    name=name, exists=True, path=PATH, current=ALIAS, kernel_id=info.kernel_id
+                )
+
+            async def adapter(body: dict[str, JsonValue]) -> object:
+                if body["op"] == "bind":
+                    return {"path": PATH, "file_id": str(uuid.uuid4()), "handle": HANDLE}
+                calls.append(str(body["op"]))
+                return {"path": PATH, "content": [{"type": "text", "text": "original"}]}
+
+            async def verify() -> None:
+                if fault == "generation":
+                    _retire(backend)
+
+            def client(_url: str, _token: str) -> httpx2.AsyncClient:
+                return _creation_client(info.url, backend, calls, fault)
+
+            monkeypatch.setattr(doc, "_selection", selection)
+            monkeypatch.setattr(doc, "_request", adapter)
+            monkeypatch.setattr("jupyter_live_mcp.notebooks.create_client", client)
+            try:
+                await doc.selected(await doc.prepare(ALIAS, PATH), tool_error=False)
+                assert doc.current_available
+                with monkeypatch.context() as loss:
+                    loss.setattr(runtime, "ensure_generation", verify)
+                    pattern = "UNKNOWN" if fault in {"put", "after_put"} else "activation"
+                    with pytest.raises(SessionRuntimeError, match=pattern):
+                        _ = await controller.call(
+                            "use_notebook",
+                            {
+                                "notebook_name": "new",
+                                "notebook_path": "new.ipynb",
+                                "mode": "create",
+                            },
+                        )
+                _retire(backend)
+                expected = {"get": ["GET"], "put": ["GET", "PUT"], "after_put": ["GET", "PUT"]}
+                assert calls == expected.get(fault, [])
+                args: dict[str, JsonValue] = {"cell_index": 0, "notebook_name": ALIAS}
+                with pytest.raises(SessionRuntimeError):
+                    _ = await controller.call("read_cell", {**args, "notebook_name": "new"})
+                assert not (await controller.call("read_cell", args)).isError
+                controller._selection_confirmed = False  # pyright: ignore[reportPrivateUsage]
+                assert "read_cell" not in {tool.name for tool in controller.tools()}
+                with pytest.raises(SessionRuntimeError):
+                    _ = await controller.call("read_cell", args)
+                assert calls.count("read_cell") == 1
+                state = await controller.call("session_info", {})
+                assert (state.structuredContent or {}).get(
+                    "document_read_continuity"
+                ) == "unavailable"
+            finally:
+                doc.clear()
+                await runtime.detach()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "fault", ["busy_exhaustion", "receipt_transient", "receipt_persistent", "retry_cancelled"]
+)
+# diff-guard-ok: retain the real ledger and verify observer state on the same controller.
+async def test_auto_reconnect_status_and_receipt_continuity(  # noqa: PLR0915
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str
+) -> None:
+    monkeypatch.setattr("jupyter_live_mcp.runtime.kernel_generation", fake_generation)
+    monkeypatch.setattr(
+        "jupyter_live_mcp.tracked_execution._environment_matches", fake_environment_matches
+    )
+    monkeypatch.setattr(BackendConnection, "ready", BackendConnection.document_observer_ready)
+    root = tmp_path / "state"
+    with peer() as fixture:
+        info, env = selected(root, fixture)
+        runtime = SessionManager(root)
+        assert await runtime.attach(Path(info.state_dir), root, env) == info
+        async with anyio.create_task_group() as tasks:
+            backend = BackendConnection(tasks)
+            backend._epoch = 1  # pyright: ignore[reportPrivateUsage]
+            controller = Controller(backend, runtime)
+            controller._selection_confirmed = True  # pyright: ignore[reportPrivateUsage]
+            controller._automatic = True  # pyright: ignore[reportPrivateUsage]
+            attempts: list[str] = []
+            probes: list[str] = []
+            attempted, restored = anyio.Event(), anyio.Event()
+
+            async def stage(current: SessionInfo) -> None:
+                probes.append(current.kernel_id)
+                if fault == "busy_exhaustion":
+                    message = "selected kernel busy"
+                    raise KernelBusyError(message)
+                controller.backend = backend.successor()
+                controller.backend._epoch = 2  # pyright: ignore[reportPrivateUsage]
+                restored.set()
+
+            async def probe(current: SessionInfo, _token: str) -> str:
+                attempts.append(current.kernel_id)
+                attempted.set()
+                if len(attempts) == 1 or fault == "receipt_persistent":
+                    message = "Transient failure before receipt GET."
+                    raise SessionRuntimeError(message)
+                return GEN
+
+            async def skip_delay(_seconds: float) -> None:
+                return
+
+            monkeypatch.setattr("jupyter_live_mcp.tracked_execution.receipt_generation", probe)
+            monkeypatch.setattr(controller, "_stage_transport", stage)
+            try:
+                if fault == "busy_exhaustion":
+                    _retire(backend)
+                    monkeypatch.setattr(anyio, "sleep", skip_delay)
+                    await controller._recover_transport(1, info)  # pyright: ignore[reportPrivateUsage]
+                    detail = (await controller.call("session_info", {})).structuredContent or {}
+                    assert probes == [info.kernel_id] * 5
+                    assert detail["notebook_rebind"] == "idle_wait_exhausted"
+                    return
+                op = str(uuid.uuid4())
+                submitted = record(
+                    await controller.call(
+                        "submit_tracked_code", {"operation_id": op, "code": "check"}
+                    )
+                )
+                assert submitted.uid
+                _retire(backend)
+                _ = tasks.start_soon(controller.supervise_backend)
+                with anyio.fail_after(6):
+                    await attempted.wait()
+                    if fault == "retry_cancelled":
+                        _ = await controller.call("detach_session", {})
+                        await anyio.sleep(0.65)
+                        assert len(attempts) == 1
+                        assert not probes
+                    else:
+                        await restored.wait()
+                saved = await anyio.to_thread.run_sync(
+                    ExecutionLedger(Path(info.state_dir)).read, op
+                )
+                detail = (await controller.call("session_info", {})).structuredContent or {}
+                assert saved.uid == submitted.uid
+                assert fixture.posts == 1
+                if fault == "receipt_transient":
+                    assert saved.state == "OBSERVED"
+                    assert fixture.gets == 1
+                else:
+                    assert saved.state == "SUBMITTED"
+                    assert fixture.gets == 0
+                    if fault == "receipt_persistent":
+                        assert len(attempts) == 3
+                        assert detail["receipt_recovery"] == "observation_unverified"
+            finally:
+                await runtime.detach()
+                tasks.cancel_scope.cancel()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "during_verification",
+        "lost",
+        "reply",
+        "tool_error",
+        "other_error",
+        "cancel",
+        "selection",
+        "generation",
+        "closing",
+        "mutation",
+    ],
+)
+# diff-guard-ok: one owned session and real transport bookkeeping across the loss boundary.
+async def test_inflight_read_requires_missing_reply_and_exact_selection(  # noqa: C901, PLR0915
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str
+) -> None:
+    monkeypatch.setattr("jupyter_live_mcp.runtime.kernel_generation", fake_generation)
+    monkeypatch.setattr("jupyter_live_mcp.runtime.document_profile_supported", _supported)
+    root = tmp_path / "state"
+    with peer() as fixture:
+        original, env = selected(root, fixture)
+        info = original.model_copy(update={"document_profile": DOCUMENT_PROFILE})
+        write_session(Path(info.state_dir), info)
+        _ = await anyio.Path(root / PATH).write_text("same file", encoding="utf-8")
+        runtime = SessionManager(root)
+        assert await runtime.attach(Path(info.state_dir), root, env) == info
+        async with anyio.create_task_group() as tasks:
+            backend = BackendConnection(tasks)
+            backend._epoch = 1  # pyright: ignore[reportPrivateUsage]
+            name = "insert_cell" if fault == "mutation" else "read_cell"
+            backend.tools = [Tool(name=name, inputSchema={"type": "object"})]
+            controller = Controller(backend, runtime)
+            controller._selection_confirmed = True  # pyright: ignore[reportPrivateUsage]
+            doc = controller._documents  # pyright: ignore[reportPrivateUsage]
+            requests: list[str] = []
+            reads: list[dict[str, JsonValue]] = []
+            reply = CallToolResult(
+                content=[TextContent(type="text", text="reply")], isError=fault == "tool_error"
+            )
+
+            async def selection(alias: str) -> _Selection:
+                return _Selection(
+                    name=alias, exists=True, path=PATH, current=ALIAS, kernel_id=info.kernel_id
+                )
+
+            async def adapter(body: dict[str, JsonValue]) -> object:
+                if body["op"] == "bind":
+                    return {"path": PATH, "file_id": str(uuid.uuid4()), "handle": HANDLE}
+                if body["op"] == "read_cell":
+                    reads.append(body)
+                    assert backend.retired_failed_epoch(1)
+                return {"path": PATH, "content": [{"type": "text", "text": "recovered"}]}
+
+            async def mismatch() -> None:
+                message = "generation changed"
+                raise SessionRuntimeError(message)
+
+            async def invoke(tool: str, args: dict[str, JsonValue]) -> CallToolResult:
+                requests.append(tool)
+                assert args == {"cell_index": 2, "include_outputs": False}
+                if fault == "other_error":
+                    message = "ordinary SDK error"
+                    raise RuntimeError(message)
+                if fault == "selection":
+                    _ = doc.suspend_manager("use_notebook", {"notebook_name": "new"})
+                if fault == "generation":
+                    monkeypatch.setattr(runtime, "ensure_generation", mismatch)
+                if fault == "closing":
+                    controller._closing = True  # pyright: ignore[reportPrivateUsage]
+                backend._session = None  # pyright: ignore[reportPrivateUsage]
+                _retire(backend)
+                if fault in {"reply", "tool_error"}:
+                    return reply
+                if fault == "cancel":
+                    raise anyio.get_cancelled_exc_class()
+                raise anyio.BrokenResourceError
+
+            monkeypatch.setattr(doc, "_selection", selection)
+            monkeypatch.setattr(doc, "_request", adapter)
+            monkeypatch.setattr(backend, "_session", SimpleNamespace(call_tool=invoke))
+            try:
+                await doc.selected(await doc.prepare(ALIAS, PATH), tool_error=False)
+                assert doc.current_available
+                args: dict[str, JsonValue] = {"cell_index": 2, "include_outputs": False}
+                if fault == "during_verification":
+
+                    async def retire_during_check(_name: str) -> None:
+                        backend._session = None  # pyright: ignore[reportPrivateUsage]
+                        _retire(backend)
+
+                    monkeypatch.setattr(
+                        controller, "_ensure_notebook_generation", retire_during_check
+                    )
+                if fault in {"reply", "tool_error"}:
+                    assert await controller.call(name, args) is reply
+                elif fault in {"lost", "during_verification"}:
+                    result = await controller.call(name, args)
+                    assert result.content == [TextContent(type="text", text="recovered")]
+                    assert reads == [
+                        {
+                            "op": "read_cell",
+                            "cell_index": 2,
+                            "include_outputs": False,
+                            "handle": HANDLE,
+                        }
+                    ]
+                elif fault == "cancel":
+                    with pytest.raises(anyio.get_cancelled_exc_class()):
+                        _ = await controller.call(name, args)
+                else:
+                    with pytest.raises(RuntimeError):
+                        _ = await controller.call(name, args)
+                if fault not in {"lost", "during_verification"}:
+                    assert not reads
+                assert requests == ([] if fault == "during_verification" else [name])
+            finally:
+                doc.clear()
+                await runtime.detach()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("tool", ["read_cell", "read_notebook"])
+async def test_wire_error_identical_to_sdk_eof_is_still_a_reply(tool: str) -> None:
+    # Deliberately indistinguishable by code, message and data.
+    error = ErrorData(code=CONNECTION_CLOSED, message="Connection closed")
+    downstream, reader = anyio.create_memory_object_stream[SessionMessage | Exception](0)
+    forward, observed = anyio.create_memory_object_stream[SessionMessage | Exception](0)
+    writer, upstream = anyio.create_memory_object_stream[SessionMessage](0)
+
+    async def reply() -> None:
+        async with downstream, upstream:
+            request = (await upstream.receive()).message.root
+            assert isinstance(request, JSONRPCRequest)
+            rpc = JSONRPCError(jsonrpc="2.0", id=request.id, error=error)
+            await downstream.send(SessionMessage(JSONRPCMessage(rpc)))
+
+    async with anyio.create_task_group() as tasks:
+        backend = BackendConnection(tasks)
+        backend._epoch = 1  # pyright: ignore[reportPrivateUsage]
+        backend.tools = [Tool(name=tool, inputSchema={"type": "object"})]
+        _ = tasks.start_soon(backend._relay_receives, reader, forward, 1)  # pyright: ignore[reportPrivateUsage]
+        _ = tasks.start_soon(reply)
+        async with ClientSession(observed, writer) as session:
+            backend._session = session  # pyright: ignore[reportPrivateUsage]
+            with anyio.fail_after(3):
+                with pytest.raises(McpError) as caught:
+                    _ = await backend.call(tool, {})
+                assert caught.value.error is error
+                assert await backend.wait_loss(0) == 1
+
+
+def _final_copy(
+    request: JSONRPCRequest, tool: str, copy: CallToolResult, fault: str
+) -> JSONRPCNotification:
+    meta = CallToolRequestParams.model_validate(request.params).meta
+    assert meta is not None
+    assert meta.progressToken == request.id
+    nonce: object = (meta.model_extra or {}).get("jupyter-live/final-v1")
+    assert isinstance(nonce, str)
+    body = {"invalid": "{}", "oversized": " " * MAX_OUTPUT_BYTES + copy.model_dump_json()}
+    prefix = "other" if fault == "wrong" else nonce
+    data = f"{prefix}:{tool}:{body.get(fault, copy.model_dump_json())}"
+    return JSONRPCNotification(
+        jsonrpc="2.0",
+        method="notifications/progress",
+        params={"progressToken": request.id, "message": data, "progress": 1, "total": 1},
+    )
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "fault", ["confirmed", "wrong", "duplicate", "invalid", "oversized", "peer", "primary"]
+)
+async def test_private_result_is_only_used_for_a_proven_interrupted_request(fault: str) -> None:
+    downstream, reader = anyio.create_memory_object_stream[SessionMessage | Exception](0)
+    forward, observed = anyio.create_memory_object_stream[SessionMessage | Exception](0)
+    writer, upstream = anyio.create_memory_object_stream[SessionMessage](0)
+    tool = "insert_cell"
+    copy = CallToolResult(content=[TextContent(type="text", text="committed")])
+    primary = CallToolResult(content=[], isError=True)
+    error = ErrorData(code=CONNECTION_CLOSED, message="Connection closed")
+
+    async def reply() -> None:
+        async with downstream, upstream:
+            request = (await upstream.receive()).message.root
+            assert isinstance(request, JSONRPCRequest)
+            notification = _final_copy(request, tool, copy, fault)
+            for _ in range(2 if fault == "duplicate" else 1):
+                await downstream.send(SessionMessage(JSONRPCMessage(notification)))
+            if fault == "peer":
+                fail = JSONRPCError(jsonrpc="2.0", id=request.id, error=error)
+                await downstream.send(SessionMessage(JSONRPCMessage(fail)))
+            if fault == "primary":
+                result = JSONRPCResponse(
+                    jsonrpc="2.0",
+                    id=request.id,
+                    result=primary.model_dump(by_alias=True, exclude_none=True),
+                )
+                await downstream.send(SessionMessage(JSONRPCMessage(result)))
+
+    async with anyio.create_task_group() as tasks:
+        backend = BackendConnection(tasks)
+        backend._epoch = 1  # pyright: ignore[reportPrivateUsage]
+        backend.tools = [Tool(name=tool, inputSchema={"type": "object"})]
+        _ = tasks.start_soon(backend._relay_receives, reader, forward, 1)  # pyright: ignore[reportPrivateUsage]
+        _ = tasks.start_soon(reply)
+        async with ClientSession(observed, writer) as session:
+            backend._session = session  # pyright: ignore[reportPrivateUsage]
+            session._tool_output_schemas[tool] = None  # pyright: ignore[reportPrivateUsage]
+            scope = reply_tool.set(tool)
+            try:
+                with anyio.fail_after(3):
+                    if fault == "peer":
+                        with pytest.raises(McpError) as caught:
+                            _ = await backend.call(tool, {})
+                        assert caught.value.error is error
+                    elif fault in {"confirmed", "primary"}:
+                        expected = copy if fault == "confirmed" else primary
+                        assert await backend.call(tool, {}) == expected
+                    else:
+                        with pytest.raises(BackendTransportLostError):
+                            _ = await backend.call(tool, {})
+                    assert await backend.wait_loss(0) == 1
+                    assert backend.recovered_replies == int(fault == "confirmed")
+            finally:
+                reply_tool.reset(scope)

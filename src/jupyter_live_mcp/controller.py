@@ -5,14 +5,18 @@ from __future__ import annotations
 
 import json
 import os
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Final
 
 import anyio
+import httpx2
 from anyio.to_thread import run_sync
+from mcp.shared.exceptions import McpError
 from mcp.types import CallToolResult, TextContent, Tool, ToolAnnotations
 from pydantic import BaseModel, JsonValue, ValidationError
 
+from jupyter_live_mcp.backend import BackendTransportLostError, reply_tool
 from jupyter_live_mcp.document_profile import DOCUMENT_PROFILE
 from jupyter_live_mcp.document_recovery import DocumentRecovery
 from jupyter_live_mcp.environments import (
@@ -50,6 +54,7 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
 
     from jupyter_live_mcp.backend import BackendConnection
+    from jupyter_live_mcp.document_recovery import PendingRead
     from jupyter_live_mcp.runtime import SessionManager
     from jupyter_live_mcp.runtime_models import SessionInfo
 
@@ -77,6 +82,8 @@ NOTEBOOK_TOOLS: Final = frozenset(
 
 
 MAX_RECONNECTIONS: Final = 3
+MAX_OBSERVATION_FAILURES: Final = 3
+RECONNECT_DELAYS: Final = (0.0, 0.5, 2.0, 5.0, 10.0)
 UNBOUND_TOOLS: Final = frozenset(
     {"list_files", "list_kernels", "list_notebooks", "use_notebook", "execute_code"}
 )
@@ -236,6 +243,7 @@ class Controller:
         self._documents: DocumentRecovery = DocumentRecovery(runtime, backend)
         self._lock: anyio.Lock = anyio.Lock()
         self._working_dir: Path = connection_working_dir.get() or Path.cwd()
+        self._journal_warning: str | None = None
         self._receipt_recovery: str | None = None
         self._receipt_recovery_epoch: int | None = None
         # Runtime.attach obtains an owned saved record before the backend's
@@ -243,10 +251,13 @@ class Controller:
         # merely provisional notebook surface during that await.
         self._selection_confirmed: bool = False
         self._automatic: bool = False
+        self._restart_proof: tuple[int, SessionInfo, str] | None = None
         self._closing: bool = False
         self._restoration: str = "disabled"
         self._unbound: bool = False
         self._restored_authority: bool = False
+        self._inflight_reads: int = 0
+        self._recovered_replies: int = 0
         self._reconnections: int = 0
         self._consecutive_losses: int = 0
         self.tool_changes: ToolChangeNotifier = ToolChangeNotifier()
@@ -266,6 +277,8 @@ class Controller:
                     continue
                 self._receipt_recovery_epoch = epoch
                 self._receipt_recovery = "retiring"
+                if self._automatic and self._selection_confirmed:
+                    self._restoration = "pending"
                 await self.backend.stop()
                 # A failed epoch is not eligible for document reads until
                 # every admitted backend waiter and child have retired.
@@ -275,19 +288,29 @@ class Controller:
                     self._receipt_recovery = None
                     continue
             # Only poll while known submitted operations remain, never while idle.
-            delay = 0.5
-            while await self._observe_failed_epoch(epoch, info):
-                # A new failed epoch should wake this backoff immediately.
-                with anyio.move_on_after(delay):
-                    _ = await self.backend.wait_loss(epoch)
-                delay = min(15.0, delay * 2)
-
+            await self._recover_receipts(epoch, info)
             if self._automatic:
                 await self._recover_transport(epoch, info)
 
+    async def _recover_receipts(self, epoch: int, info: SessionInfo) -> None:
+        # Re-read the ledger on each pass. A consuming GET is preceded by a
+        # durable RECONCILING claim, which can only settle as UNKNOWN on loss.
+        delay = 0.5
+        failures = 0
+        while not self._closing:
+            pending = await self._observe_failed_epoch(epoch, info)
+            if pending is False:
+                return
+            failures = failures + 1 if pending is None else 0
+            if failures >= MAX_OBSERVATION_FAILURES:
+                return
+            with anyio.move_on_after(delay):
+                _ = await self.backend.wait_loss(epoch)
+            delay = min(15.0, delay * 2)
+
     async def _recover_transport(self, epoch: int, info: SessionInfo) -> None:
         """Bound recovery per loss and per lease. Release ownership between probes."""
-        for delay in (0.0, 0.5, 2.0, 5.0, 10.0):
+        for index, delay in enumerate(RECONNECT_DELAYS, start=1):
             if delay:
                 await anyio.sleep(delay)
             async with self._lock:
@@ -304,13 +327,24 @@ class Controller:
                     with anyio.fail_after(35):
                         await self._stage_transport(info)
                 except KernelBusyError:
-                    self._restoration = "waiting_for_idle"
+                    self._restoration = (
+                        "idle_wait_exhausted"
+                        if index == len(RECONNECT_DELAYS)
+                        else "waiting_for_idle"
+                    )
                     continue
                 except Exception:  # noqa: BLE001 - never expose child exceptions or cancel owner
                     self._restoration = "unverified"
                 finally:
                     self.tool_changes.observe()
                 return
+
+    async def _check_reconnect_generation(self, restarted: str | None) -> None:
+        if restarted is None:
+            await self.runtime.ensure_generation()
+        elif await self.runtime.generation() != restarted:
+            message = "Restarted kernel changed before handoff."
+            raise SessionRuntimeError(message)
 
     async def _stage_transport(self, info: SessionInfo) -> None:
         """Adopt only a fresh transport after both sides of the handoff verify."""
@@ -320,7 +354,9 @@ class Controller:
         ):
             message = "Session recovery limit or identity mismatch."
             raise SessionRuntimeError(message)
-        await self.runtime.ensure_generation()
+        proof = self._restart_proof
+        restarted = proof[2] if proof and proof[:2] == (self.backend.epoch, info) else None
+        await self._check_reconnect_generation(restarted)
         env = await run_sync(inspect_environment, Path(info.python))
         if not env.ready or env.fingerprint != info.environment_fingerprint:
             message = "Selected Python environment provenance changed."
@@ -335,7 +371,13 @@ class Controller:
             )
             await staged.start(info, self.runtime.token)
             await self._documents.restore(staged)
-            await self.runtime.ensure_generation()
+            if restarted is not None:
+                # Consume before sending the one interpreter probe, even on
+                # busy, cancellation or a second transport failure.
+                self._restart_proof = None
+                await self._check_reconnect_generation(restarted)
+                await self._verify_kernel(staged)
+            await self._check_reconnect_generation(restarted)
             if (
                 await self.runtime.tracked_context() != info
                 or self._closing
@@ -348,8 +390,12 @@ class Controller:
             if self._closing or not staged.document_observer_ready or self.runtime.info != info:
                 message = "The staged backend closed during handoff."
                 raise SessionRuntimeError(message)
+            if restarted is not None:
+                _ = self.runtime.record_verified(restarted, env)
             self._documents.adopt(staged)
-            self._unbound = not self._documents.current_available
+            # Only explicit reselection can lift an existing fence. A new
+            # worker may report a surviving, previously non-current alias.
+            self._unbound = self._unbound or not self._documents.current_available
             self._restored_authority = not self._unbound
             self.backend = staged
             self._reconnections += 1
@@ -369,7 +415,12 @@ class Controller:
 
     def _confirm(self, request: StartInput) -> None:
         self._set_reconnect(request)
+        self._restart_proof = None
+        self._receipt_recovery = None
+        self._receipt_recovery_epoch = None
         self._selection_confirmed = True
+        self._inflight_reads = 0
+        self._recovered_replies = 0
         self._reconnections = 0
         self._consecutive_losses = 0
         self._unbound = False
@@ -385,24 +436,27 @@ class Controller:
         self._restoration = "selection_required"
         return True
 
-    async def _observe_failed_epoch(self, epoch: int, info: SessionInfo) -> bool:
+    def _observing(self, epoch: int, info: SessionInfo) -> bool:
+        return not self._closing and self.backend.failed_epoch(epoch) and self.runtime.info == info
+
+    async def _observe_failed_epoch(self, epoch: int, info: SessionInfo) -> bool | None:
         """Process one bounded pass; release the controller lock between operations."""
         try:
             async with self._lock:
-                if not self.backend.failed_epoch(epoch) or self.runtime.info != info:
+                if not self._observing(epoch, info):
                     return False
                 pending = await self._tracked.recoverable()
             keep = False
             for operation in pending:
                 async with self._lock:
-                    if not self.backend.failed_epoch(epoch) or self.runtime.info != info:
+                    if not self._observing(epoch, info):
                         return False
                     record = await self._tracked.reconcile_owned_pending(operation)
                     keep = keep or record.state == "SUBMITTED"
                     if keep:
                         self._receipt_recovery = "observing_submitted_receipts"
             async with self._lock:
-                if not self.backend.failed_epoch(epoch) or self.runtime.info != info:
+                if not self._observing(epoch, info):
                     return False
                 if not keep:
                     self._receipt_recovery = "no_submitted_receipts"
@@ -410,8 +464,9 @@ class Controller:
         except (SessionRuntimeError, OSError, TimeoutError, ValidationError):
             async with self._lock:
                 # Preserve exact ledger state and selected owner. No replay/create.
-                if self.backend.failed_epoch(epoch) and self.runtime.info == info:
+                if self._observing(epoch, info):
                     self._receipt_recovery = "observation_unverified"
+                    return None
             return False
 
     def _notebook_ready(self) -> bool:
@@ -462,9 +517,7 @@ class Controller:
         watermark = 0
         try:
             async with self._lock:
-                degraded_read = (
-                    name in {"read_notebook", "read_cell"} and self.backend.transport_lost
-                )
+                unbound = self._unbound
                 before = self.tool_changes.watermark
                 try:
                     if name in NOTEBOOK_TOOLS | {"submit_tracked_code", "reconcile_execution"} and (
@@ -476,9 +529,10 @@ class Controller:
                 finally:
                     if (
                         self._withdraw_lost_selection()
+                        or unbound != self._unbound
                         or explicit
-                        or degraded_read
-                        or name == "use_notebook"
+                        or (name in {"read_notebook", "read_cell"} and self.backend.transport_lost)
+                        or name in {"use_notebook", "restart_notebook"}
                     ):
                         self.tool_changes.observe()
                         watermark = self.tool_changes.watermark
@@ -511,35 +565,7 @@ class Controller:
                 return await self._continuity(name, args)
             case "session_info":
                 _ = EmptyInput.model_validate(args)
-                info = self.runtime.info
-                response = result(info if info is not None else {"status": "selection_required"})
-                if info is not None and self.backend.transport_lost:
-                    current = self._receipt_recovery_epoch
-                    recovery = (
-                        self._receipt_recovery
-                        if current is not None and self.backend.failed_epoch(current)
-                        else None
-                    )
-                    response.structuredContent = {
-                        "backend_transport": "lost",
-                        "receipt_recovery": recovery or "pending",
-                        "notebook_rebind": "not_automatic",
-                        "document_read_continuity": (
-                            "bound_pending_verification"
-                            if self._documents.recovery_tools()
-                            else "retiring"
-                            if self._documents.available
-                            else "unavailable"
-                        ),
-                    }
-                if info is not None and self._automatic:
-                    response.structuredContent = {
-                        **(response.structuredContent or {}),
-                        "backend_transport": "ready" if self._notebook_ready() else "lost",
-                        "notebook_rebind": self._restoration,
-                        "transport_reconnections": self._reconnections,
-                    }
-                return response
+                return self._session_info()
             case "stop_session":
                 _ = EmptyInput.model_validate(args)
                 # This explicit request already owns the controller lock.
@@ -569,13 +595,117 @@ class Controller:
                 )
                 return await operation(name, args)
 
-    async def _admit_notebook(self, name: str, args: dict[str, JsonValue]) -> CallToolResult:
-        if name in NOTEBOOK_TOOLS and "operation_id" in args:
-            return await recorded_call(self.runtime, self._live_call, name, args)
-        return await self._live_call(name, args)
+    def _session_info(self) -> CallToolResult:
+        info = self.runtime.info
+        response = result(info if info is not None else {"status": "selection_required"})
+        if info is not None and self.backend.transport_lost:
+            current = self._receipt_recovery_epoch
+            recovery = (
+                self._receipt_recovery
+                if current is not None and self.backend.failed_epoch(current)
+                else None
+            )
+            response.structuredContent = {
+                "backend_transport": "lost",
+                "receipt_recovery": recovery or "pending",
+                "notebook_rebind": "not_automatic",
+                "document_read_continuity": (
+                    "bound_pending_verification"
+                    if self._selection_confirmed and self._documents.recovery_tools()
+                    else "retiring"
+                    if self._selection_confirmed and self._documents.available
+                    else "unavailable"
+                ),
+            }
+        if info is not None and self._automatic:
+            response.structuredContent = {
+                **(response.structuredContent or {}),
+                "backend_transport": "ready" if self._notebook_ready() else "lost",
+                "notebook_rebind": self._restoration,
+                "transport_reconnections": self._reconnections,
+            }
+            if self._receipt_recovery == "observation_unverified":
+                response.structuredContent["receipt_recovery"] = self._receipt_recovery
+        if info is not None and self._restoration == "restart_unverified":
+            response.structuredContent = {
+                **(response.structuredContent or {}),
+                "notebook_rebind": "restart_unverified",
+            }
+        if info is not None and self._inflight_reads:
+            response.structuredContent = {
+                **(response.structuredContent or {}),
+                "in_flight_reads_recovered": self._inflight_reads,
+            }
+        if info is not None and self._recovered_replies:
+            response.structuredContent = {
+                **(response.structuredContent or {}),
+                "in_flight_replies_recovered": self._recovered_replies,
+            }
+        if info is not None and self._journal_warning:
+            response.structuredContent = {
+                **(response.structuredContent or {}),
+                "notebook_journal": self._journal_warning,
+            }
+        return response
 
-    async def _live_call(self, name: str, args: dict[str, JsonValue]) -> CallToolResult:
-        answer = await self._notebook(name, args)
+    async def _admit_notebook(self, name: str, args: dict[str, JsonValue]) -> CallToolResult:
+        # Capture before any journal or generation await. Both can outlive
+        # the original backend even when it was healthy at admission.
+        read = None
+        if (
+            name in {"read_cell", "read_notebook"}
+            and self._selection_confirmed
+            and not self._unbound
+        ):
+            args = args.copy()
+            forwarded = args.copy()
+            _ = forwarded.pop("operation_id", None)
+            read = self._documents.capture_read(name, forwarded)
+        dispatch = partial(
+            self._live_call, read=read, recover=self._automatic or "operation_id" in args
+        )
+        if name in NOTEBOOK_TOOLS and "operation_id" in args:
+            if self._journal_warning:
+                info = await self.runtime.tracked_context()
+                await self._recover_journal(info)
+                if self._journal_warning:
+                    message = "The notebook journal is unavailable. No operation was sent."
+                    raise SessionRuntimeError(message)
+            return await recorded_call(self.runtime, dispatch, name, args, self._write_failed)
+        return await dispatch(name, args)
+
+    def _write_failed(self) -> None:
+        self._journal_warning = "write_unverified"
+
+    async def _recover_journal(self, info: SessionInfo) -> None:
+        # Only under the selected lease and controller lock, with no dispatch
+        # in flight. An abandoned claim is fenced even when its result was lost.
+        try:
+            await run_sync(ToolJournal(Path(info.state_dir)).recover)
+        except (SessionRuntimeError, OSError, ValidationError):
+            self._journal_warning = "unavailable"
+        else:
+            self._journal_warning = None
+
+    async def _live_call(
+        self, name: str, args: dict[str, JsonValue], *, read: PendingRead | None, recover: bool
+    ) -> CallToolResult:
+        backend = self.backend
+        before = backend.recovered_replies
+        scope = reply_tool.set(name if recover else None)
+        try:
+            answer = (
+                await self._notebook(name, args) if read is None else await self._read_live(read)
+            )
+        except BackendTransportLostError:
+            if not recover:
+                raise  # Preserve the ordinary transport error for ordinary calls.
+            message = "Notebook operation outcome is UNKNOWN. No operation was replayed."
+            raise SessionRuntimeError(message) from None
+        finally:
+            reply_tool.reset(scope)
+        if backend.recovered_replies > before:
+            self._recovered_replies += 1
         if not answer.isError and self.backend.ready:
             self._consecutive_losses = 0
         return answer
@@ -715,12 +845,14 @@ class Controller:
                 raise RuntimeError(message)
             # A repeated request is not a new launch. Never destroy the existing
             # server, kernel or credential when verification/connection fails.
-            await self.runtime.ensure_generation()
+            await self._check_generation()
             try:
                 await self._start_backend(info)
-                await self.runtime.ensure_generation()
+                await self._check_generation()
                 if "auto_reconnect" in request.model_fields_set:
                     self._set_reconnect(request)
+                if self._restoration == "restart_unverified":
+                    self._restoration = "selection_required" if self._automatic else "disabled"
                 self._selection_confirmed = True
             finally:
                 # A failed shutdown can leave a lease without a backend. Never
@@ -738,6 +870,7 @@ class Controller:
                 message = "Kernel generation changed during environment verification."
                 raise RuntimeError(message)
             info = self.runtime.record_verified(generation, environment)
+            self._journal_warning = None
             self._confirm(request)
             success = True
         finally:
@@ -765,7 +898,7 @@ class Controller:
             await self._start_backend(info)
             await self.runtime.ensure_generation()
             if os.name == "posix":
-                await run_sync(ToolJournal(Path(info.state_dir)).recover)
+                await self._recover_journal(info)
             self._confirm(request)
             success = True
         finally:
@@ -784,7 +917,7 @@ class Controller:
         )
         await self.backend.start(info, self.runtime.token)
 
-    async def _verify_kernel(self) -> None:
+    async def _verify_kernel(self, staged: BackendConnection | None = None) -> None:
         info = self.runtime.info
         if info is None:
             message = "No selected runtime is available."
@@ -795,7 +928,8 @@ assert __import__('os').path.realpath(__import__('sys').prefix) == (
     __import__('os').path.realpath({info.prefix!r}))
 print('JUPYTER_LIVE_KERNEL_VERIFIED')
 """
-        identity = await self.backend.call(
+        target = self.backend if staged is None else staged
+        identity = await target.call(
             "execute_code",
             {
                 "code": code,
@@ -811,7 +945,9 @@ print('JUPYTER_LIVE_KERNEL_VERIFIED')
 
     async def _ensure_notebook_generation(self, name: str) -> None:
         _ = self._withdraw_lost_selection()
-        if self._automatic and not self._notebook_ready():
+        if self._restoration == "restart_unverified" or (
+            self._automatic and not self._notebook_ready()
+        ):
             message = "The selected backend is not verified."
             raise SessionRuntimeError(message)
         if self._unbound and name not in UNBOUND_TOOLS:
@@ -819,15 +955,28 @@ print('JUPYTER_LIVE_KERNEL_VERIFIED')
             raise SessionRuntimeError(message)
         if name in READ_ONLY_NOTEBOOK_TOOLS and not self._reconnections:
             return
+        await self._check_generation(
+            check_paths=bool(self._reconnections and name not in UNBOUND_TOOLS)
+        )
+
+    def _invalidate_selection(self) -> None:
+        if self._reconnections:
+            # An explicitly confirmed manager selection need not have a live
+            # document room. A restart still invalidates its implicit target.
+            self._unbound = True
+            self._restored_authority = False
+            self._restoration = "selection_required"
+        self._documents.clear(rotate=True)
+
+    async def _check_generation(self, *, check_paths: bool = False) -> None:
         try:
             await self.runtime.ensure_generation()
-            if self._reconnections and name not in UNBOUND_TOOLS:
+            if check_paths:
                 await self._documents.check_restored_paths()
         except KernelBusyError:
             raise
-        except SessionRuntimeError:
-            if self._documents.available:
-                self._documents.clear(rotate=True)
+        except (RuntimeError, OSError, ValueError):
+            self._invalidate_selection()
             raise
 
     @staticmethod
@@ -838,16 +987,52 @@ print('JUPYTER_LIVE_KERNEL_VERIFIED')
             raise RuntimeError(message)
         forwarded["kernel_id"] = expected
 
+    async def _read_retired(self, name: str, args: dict[str, JsonValue]) -> CallToolResult:
+        if name not in {"read_notebook", "read_cell"}:
+            message = "Notebook backend transport is unavailable; no operation was replayed."
+            raise RuntimeError(message)
+        if self._unbound and args.get("notebook_name") is None:
+            message = "Select a notebook explicitly after transport recovery."
+            raise SessionRuntimeError(message)
+        if not self._selection_confirmed or self._closing:
+            message = "No confirmed session for document recovery."
+            raise SessionRuntimeError(message)
+        return await self._documents.read(name, args)
+
+    async def _read_live(self, read: PendingRead) -> CallToolResult:
+        backend = self.backend
+        if not backend.failed_epoch(read.epoch):
+            await self._ensure_notebook_generation(read.name)
+        if not backend.failed_epoch(read.epoch):
+            try:
+                return await backend.call(read.name, read.args.copy())
+            except BackendTransportLostError:
+                if not backend.failed_epoch(read.epoch):
+                    raise
+        # The SDK waiter has exited and released its drain count. Retire the
+        # child here: waiting for the supervisor would deadlock on our lock.
+        with anyio.fail_after(15):
+            await backend.stop()
+            await anyio.lowlevel.checkpoint_if_cancelled()
+            if self._can_finish_read(backend):
+                answer = await self._documents.finish_read(read)
+                await anyio.lowlevel.checkpoint_if_cancelled()
+                if self._can_finish_read(backend):
+                    self._inflight_reads += 1
+                    return answer
+        message = "The selected session changed during the original read."
+        raise SessionRuntimeError(message)
+
+    def _can_finish_read(self, backend: BackendConnection) -> bool:
+        return self.backend is backend and self._selection_confirmed and not self._closing
+
     async def _notebook(self, name: str, args: dict[str, JsonValue]) -> CallToolResult:
         info = self.runtime.info
         if info is None or name not in NOTEBOOK_TOOLS:
             message = "Select an environment and call start_session before notebook operations."
             raise RuntimeError(message)
         if self.backend.transport_lost:
-            if name in {"read_notebook", "read_cell"}:
-                return await self._documents.read(name, args)
-            message = "Notebook backend transport is unavailable; no operation was replayed."
-            raise RuntimeError(message)
+            return await self._read_retired(name, args)
         if name == "use_notebook":
             self._require_activation()
         await self._ensure_notebook_generation(name)
@@ -858,14 +1043,44 @@ print('JUPYTER_LIVE_KERNEL_VERIFIED')
             self._require_activation()
             return await self._use_notebook(forwarded)
         if name == "restart_notebook":
-            self._documents.clear(rotate=True)
-            response = await self.backend.call(name, forwarded)
-            if not response.isError:
-                await self._after_restart()
-            return response
+            return await self._restart(forwarded)
         if name in {"unuse_notebook", "execute_cell", "insert_execute_code_cell", "execute_code"}:
             return await self._forward_manager(name, forwarded)
         return await self.backend.call(name, forwarded)
+
+    @staticmethod
+    def _restart_confirmed(alias: JsonValue, result: CallToolResult) -> bool:
+        # The pinned tool reports missing notebooks and failed restarts as
+        # ordinary strings with isError=false. Only its exact positive result
+        # for this alias can authorize verification of a different generation.
+        if result.isError or not isinstance(alias, str) or not alias:
+            return False
+        expected = (
+            f"Notebook '{alias}' kernel restarted successfully. "
+            "Memory state and imported packages have been cleared."
+        )
+        return (
+            len(result.content) == 1
+            and isinstance(result.content[0], TextContent)
+            and result.content[0].text == expected
+            and result.structuredContent in (None, {"result": expected})
+        )
+
+    async def _restart(self, forwarded: dict[str, JsonValue]) -> CallToolResult:
+        self._invalidate_selection()
+        self._restart_proof = None
+        response = await self.backend.call("restart_notebook", forwarded)
+        if self._restart_confirmed(forwarded.get("notebook_name"), response):
+            try:
+                await self._after_restart()
+            except (RuntimeError, OSError, ValueError, McpError, httpx2.HTTPError):
+                # Preserve the completed public command independently of the
+                # interpreter probe. Never offer an unverified new generation.
+                self._restart_proof = None
+                self._selection_confirmed = False
+                self._unbound = True
+                self._restoration = "restart_unverified"
+        return response
 
     async def _forward_manager(self, name: str, forwarded: dict[str, JsonValue]) -> CallToolResult:
         change = self._documents.suspend_manager(name, forwarded)
@@ -878,6 +1093,22 @@ print('JUPYTER_LIVE_KERNEL_VERIFIED')
                 change, tool_error=response is None or bool(response.isError)
             )
 
+    async def _create_once(self, path: str) -> None:
+        submitting = False
+
+        def before_put() -> None:
+            nonlocal submitting
+            self._require_activation()
+            submitting = True
+
+        try:
+            await create_notebook(self.runtime, path, before_put)
+        except (httpx2.TransportError, OSError):
+            if not submitting:
+                raise
+            message = "Notebook creation outcome is UNKNOWN. Check the path before continuing."
+            raise SessionRuntimeError(message) from None
+
     async def _use_notebook(self, forwarded: dict[str, JsonValue]) -> CallToolResult:
         request = NotebookInput.model_validate(forwarded)
         if self._reconnections and not self._documents.unambiguous(request.notebook_name):
@@ -888,30 +1119,41 @@ print('JUPYTER_LIVE_KERNEL_VERIFIED')
         response = None
         try:
             if request.mode == "create":
-                await create_notebook(self.runtime, request.notebook_path, self._require_activation)
+                await self._create_once(request.notebook_path)
                 forwarded["mode"] = "connect"
             prepared = await self._documents.prepare(request.notebook_name, request.notebook_path)
-            response = await self.backend.call("use_notebook", forwarded)
+            try:
+                response = await self.backend.call("use_notebook", forwarded)
+            except RuntimeError:
+                if request.mode != "create" or not self.backend.transport_lost:
+                    raise
+                message = (
+                    "Notebook creation returned successfully. Activation outcome is UNKNOWN. "
+                    "Check the file and selection before continuing."
+                )
+                raise SessionRuntimeError(message) from None
             await self._documents.settle_manager(change, tool_error=bool(response.isError))
             change = None
             await self._documents.selected(prepared, tool_error=bool(response.isError))
             prepared = None
-            if (
-                self._unbound
-                and not response.isError
-                and await self._documents.confirmed_target(
-                    request.notebook_name, request.notebook_path
-                )
-            ):
-                self._unbound = False
-                self._restored_authority = self._documents.confirm_reselection()
-                self._restoration = "restored"
+            if self._unbound and not response.isError:
+                await self._confirm_activation(request)
             return response
         finally:
             if prepared is not None:
                 prepared.close()
             if change is not None:
                 await self._documents.settle_manager(change, tool_error=True)
+
+    async def _confirm_activation(self, request: NotebookInput) -> None:
+        # This optional observation governs the *next* implicit operation.
+        # It cannot invalidate a reply that the public tool already returned.
+        if await self._documents.confirmed_target(request.notebook_name, request.notebook_path):
+            self._unbound = False
+            self._restored_authority = self._documents.confirm_reselection()
+            self._restoration = "restored"
+        else:
+            await self._documents.drop(request.notebook_name)
 
     async def shutdown(self) -> None:
         """Reject staged transports as soon as the host begins shutdown."""
@@ -932,6 +1174,13 @@ print('JUPYTER_LIVE_KERNEL_VERIFIED')
             raise RuntimeError(message)
         generation = await self.runtime.generation(starting=True)
         if generation == info.kernel_generation:
+            return
+        if await self.runtime.tracked_context() != info:
+            message = "The session changed during restart verification."
+            raise SessionRuntimeError(message)
+        if self.backend.transport_lost:
+            if self._automatic and not self._closing:
+                self._restart_proof = (self.backend.epoch, info, generation)
             return
         environment = await run_sync(inspect_environment, Path(info.python))
         if environment.fingerprint != info.environment_fingerprint:

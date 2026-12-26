@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 import sqlite3
 import uuid
@@ -13,6 +14,8 @@ from typing import TYPE_CHECKING
 import anyio
 import pytest
 from anyio.to_thread import run_sync
+from mcp import ClientSession
+from mcp.shared.message import SessionMessage
 from mcp.types import CallToolResult, TextContent, Tool
 from test_continuity_integration import text  # pyright: ignore[reportImplicitRelativeImport]
 from test_execution_receipts import (  # pyright: ignore[reportImplicitRelativeImport]
@@ -24,6 +27,7 @@ from test_execution_receipts import (  # pyright: ignore[reportImplicitRelativeI
 
 from jupyter_live_mcp.backend import BackendConnection
 from jupyter_live_mcp.controller import NOTEBOOK_TOOLS, Controller
+from jupyter_live_mcp.document_profile import DOCUMENT_CHILD_TOOL
 from jupyter_live_mcp.execution_ledger import MAX_OUTPUT_BYTES
 from jupyter_live_mcp.runtime import SessionManager
 from jupyter_live_mcp.runtime_models import SessionRuntimeError
@@ -37,9 +41,12 @@ from jupyter_live_mcp.tool_journal import (
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
 
+    from mcp.shared.session import ProgressFnT
     from pydantic import JsonValue
 
+    from jupyter_live_mcp.environment_models import EnvironmentInfo
     from jupyter_live_mcp.runtime_models import SessionInfo
+    from jupyter_live_mcp.tool_journal import ToolSummary
 
 
 pytestmark = pytest.mark.skipif(os.name != "posix", reason="Private POSIX receipt store")
@@ -266,3 +273,304 @@ def test_zero_length_database_does_not_rearm_a_claim(tmp_path: Path) -> None:
         with pytest.raises(SessionRuntimeError, match="empty"):
             _ = journal.claim(intent)
         assert journal.path.stat().st_size == 0
+
+
+@pytest.mark.anyio
+async def test_optional_journal_recovery_failure_preserves_ordinary_attach(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("jupyter_live_mcp.runtime.kernel_generation", fake_generation)
+    calls: list[str] = []
+    root = tmp_path / "root"
+    with peer() as fixture:
+        info, env = selected(root, fixture)
+
+        def inspect(_path: Path) -> EnvironmentInfo:
+            return env
+
+        runtime = SessionManager(root)
+        journal = ToolJournal(Path(info.state_dir))
+        op = str(uuid.uuid4())
+        intent = _intent(op, "execute_code", {}, info)
+        assert journal.claim(intent) is None
+        journal.finish(intent, _reply("stored"), TOKEN)
+        monkeypatch.setattr("jupyter_live_mcp.controller.inspect_environment", inspect)
+
+        async def start(_info: SessionInfo) -> None:
+            assert _info == info
+
+        def unavailable(_journal: ToolJournal) -> None:
+            message = "private storage failure"
+            raise OSError(message)
+
+        async def dispatch(name: str, _args: dict[str, JsonValue]) -> CallToolResult:
+            calls.append(name)
+            return _reply("live")
+
+        async with anyio.create_task_group() as tasks:
+            controller = Controller(BackendConnection(tasks), runtime)
+            monkeypatch.setattr(controller, "_start_backend", start)
+            monkeypatch.setattr(controller, "_notebook", dispatch)
+            try:
+                with monkeypatch.context() as outage:
+                    outage.setattr(ToolJournal, "recover", unavailable)
+                    _ = await controller.call(
+                        "attach_session",
+                        {
+                            "state_dir": info.state_dir,
+                            "project": info.project,
+                            "python_path": info.python,
+                        },
+                    )
+                    assert runtime.info == info
+                    assert await controller.call("list_files", {}) == _reply("live")
+                    status = await controller.call("session_info", {})
+                    assert (status.structuredContent or {}).get("notebook_journal") == "unavailable"
+                    with pytest.raises(SessionRuntimeError, match="journal"):
+                        _ = await controller.call(
+                            "insert_cell", {"operation_id": str(uuid.uuid4())}
+                        )
+                assert await controller.call("execute_code", {"operation_id": op}) == _reply(
+                    "stored"
+                )
+                assert calls == ["list_files"]
+                assert (await controller.call("session_info", {})).structuredContent is None
+            finally:
+                await runtime.detach()
+
+
+async def _finish_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: str, *, committed: bool
+) -> None:
+
+    original = ToolJournal.finish
+    op = str(uuid.uuid4())
+    args: dict[str, JsonValue] = {"operation_id": op}
+    calls: list[str] = []
+    answer = _reply("actual reply", error=outcome == "error_reply")
+
+    def fail(
+        store: ToolJournal, intent: ToolSummary, response: CallToolResult | None, token: str
+    ) -> None:
+        if committed:
+            original(store, intent, response, token)
+        message = "private storage failure"
+        raise OSError(message)
+
+    async def dispatch(name: str, _args: dict[str, JsonValue]) -> CallToolResult:
+        calls.append(name)
+        if outcome == "exception":
+            message = "dispatch failed"
+            raise RuntimeError(message)
+        if outcome == "cancel":
+            raise asyncio.CancelledError
+        return answer
+
+    async with _controller(tmp_path, monkeypatch) as (controller, info):
+        monkeypatch.setattr(controller, "_notebook", dispatch)
+        monkeypatch.setattr(ToolJournal, "finish", fail)
+        if outcome == "exception":
+            with pytest.raises(RuntimeError, match="dispatch failed"):
+                _ = await controller.call("execute_cell", args)
+        elif outcome == "cancel":
+            with pytest.raises(asyncio.CancelledError):
+                _ = await controller.call("execute_cell", args)
+        else:
+            assert await controller.call("execute_cell", args) is answer
+        status = await controller.call("session_info", {})
+        assert (status.structuredContent or {}).get("notebook_journal") == "write_unverified"
+        if committed:
+            assert await controller.call("execute_cell", args) == answer
+        else:
+            with pytest.raises(SessionRuntimeError, match="UNKNOWN"):
+                _ = await controller.call("execute_cell", args)
+            assert ToolJournal(Path(info.state_dir)).read(op).state == "UNKNOWN"
+        assert calls == ["execute_cell"]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("fault", ["before_commit", "after_commit"])
+async def test_notebook_reply_survives_terminal_persistence_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str
+) -> None:
+    await _finish_failure(tmp_path, monkeypatch, "success", committed=fault == "after_commit")
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("outcome", ["error_reply", "exception", "cancel"])
+async def test_terminal_persistence_failure_preserves_original_dispatch_outcome(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: str
+) -> None:
+    await _finish_failure(tmp_path, monkeypatch, outcome, committed=False)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("tool", sorted(NOTEBOOK_TOOLS))
+async def test_each_tool_reconciles_only_its_own_final_answer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tool: str
+) -> None:
+    """Exercise the controller, waiter and real journal with a scripted child."""
+    async with _controller(tmp_path, monkeypatch) as (controller, info):
+        backend = controller.backend
+        journal = ToolJournal(Path(info.state_dir))
+        monkeypatch.setattr(controller, "_notebook", backend.call)
+        backend.tools = [
+            Tool(name=name, inputSchema={"type": "object"}) for name in (tool, DOCUMENT_CHILD_TOOL)
+        ]
+        monkeypatch.setattr(backend, "_document_observer", True)
+        for epoch, fault in enumerate(
+            ("lost", "cancel", "confirmed", "storage", "before_dispatch"), start=1
+        ):
+            monkeypatch.setattr(backend, "_epoch", epoch)
+            await _interrupt_one(controller, journal, tool, fault, monkeypatch)
+
+
+async def _interrupt_one(
+    controller: Controller,
+    journal: ToolJournal,
+    tool: str,
+    fault: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    backend = controller.backend
+    op = str(uuid.uuid4())
+    args: dict[str, JsonValue] = {"operation_id": op}
+    calls: list[str] = []
+    answer = _reply(f"{tool}-{fault}", error=tool == "delete_cell")
+
+    async def send(
+        name: str,
+        arguments: dict[str, JsonValue],
+        *,
+        progress_callback: ProgressFnT,
+        meta: dict[str, str],
+    ) -> CallToolResult:
+        assert name == tool
+        assert not arguments
+        calls.append(name)
+        if fault != "lost":
+            nonce = meta["jupyter-live/final-v1"]
+            await progress_callback(1, 1, f"{nonce}:{name}:{answer.model_dump_json()}")
+        if fault == "cancel":
+            raise asyncio.CancelledError
+        raise anyio.BrokenResourceError
+
+    def unavailable(*_args: object) -> None:
+        message = "storage offline"
+        raise OSError(message)
+
+    incoming, reader = anyio.create_memory_object_stream[SessionMessage | Exception](0)
+    writer, outgoing = anyio.create_memory_object_stream[SessionMessage](0)
+    async with incoming, outgoing, ClientSession(reader, writer) as session:
+        monkeypatch.setattr(session, "call_tool", send)
+        monkeypatch.setattr(session, "_tool_output_schemas", {tool: None})
+        monkeypatch.setattr(backend, "_session", session)
+        with monkeypatch.context() as store:
+            if fault == "before_dispatch":
+                store.setattr(ToolJournal, "claim", unavailable)
+                with pytest.raises(OSError, match="offline"):
+                    _ = await controller.call(tool, args)
+                assert not calls
+                return
+            if fault == "storage":
+                store.setattr(ToolJournal, "finish", unavailable)
+            if fault == "cancel":
+                with pytest.raises(asyncio.CancelledError):
+                    _ = await controller.call(tool, args)
+            elif fault == "lost":
+                with pytest.raises(SessionRuntimeError, match="UNKNOWN"):
+                    _ = await controller.call(tool, args)
+            else:
+                assert await controller.call(tool, args) == answer
+        if fault == "confirmed":
+            assert (await run_sync(journal.read, op)).response == answer
+            assert await controller.call(tool, args) == answer
+        else:
+            with pytest.raises(SessionRuntimeError, match="UNKNOWN"):
+                _ = await controller.call(tool, args)
+            assert (await run_sync(journal.read, op)).state == "UNKNOWN"
+        assert calls == [tool]
+
+
+def _restart_success(alias: str) -> str:
+    return (
+        f"Notebook '{alias}' kernel restarted successfully. "
+        "Memory state and imported packages have been cleared."
+    )
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("tool", ["use_notebook", "restart_notebook"])
+async def test_public_reply_and_receipt_survive_an_unverified_postcondition(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tool: str
+) -> None:
+    answer = _reply(_restart_success("analysis") if tool == "restart_notebook" else "selected")
+    op = str(uuid.uuid4())
+    args: dict[str, JsonValue] = {"notebook_name": "analysis", "operation_id": op}
+    if tool == "use_notebook":
+        args["notebook_path"] = "analysis.ipynb"
+    calls: list[str] = []
+
+    async def send(name: str, _args: dict[str, JsonValue]) -> CallToolResult:
+        if name == DOCUMENT_CHILD_TOOL:
+            return _reply("selection unavailable", error=True)
+        calls.append(name)
+        return answer
+
+    async def observe() -> None:
+        message = "post-restart observation failed"
+        raise OSError(message)
+
+    def ready(_backend: BackendConnection) -> bool:
+        return True
+
+    async with _controller(tmp_path, monkeypatch) as (controller, info):
+        monkeypatch.setattr(controller, "_unbound", tool == "use_notebook")
+        monkeypatch.setattr(controller, "_selection_confirmed", True)
+        monkeypatch.setattr(controller, "_reconnections", 1)
+        monkeypatch.setattr(BackendConnection, "ready", property(ready))
+        monkeypatch.setattr(BackendConnection, "document_observer_ready", property(ready))
+        monkeypatch.setattr(controller.backend, "call", send)
+        monkeypatch.setattr(controller, "_after_restart", observe)
+        controller.backend.tools = [
+            Tool(name=name, inputSchema={"type": "object"}) for name in (tool, "insert_cell")
+        ]
+        assert await controller.call(tool, args) == answer
+        assert await controller.call(tool, args) == answer
+        assert ToolJournal(Path(info.state_dir)).read(op).response == answer
+        assert "insert_cell" not in {item.name for item in controller.tools()}
+        with pytest.raises(SessionRuntimeError):
+            _ = await controller.call("insert_cell", {})
+        assert controller.runtime.info == info
+        assert calls == [tool]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("kind", ["failed", "missing", "wrong_alias", "acknowledged"])
+async def test_only_the_exact_positive_restart_acknowledgement_can_change_generation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    messages = {
+        "failed": (
+            "Failed to restart notebook 'analysis'. The kernel may not support restart operation."
+        ),
+        "missing": "Notebook 'analysis' is not connected. All currently connected notebooks: []",
+        "wrong_alias": _restart_success("other"),
+        "acknowledged": _restart_success("analysis"),
+    }
+    probes: list[str] = []
+    answer = _reply(messages[kind])
+
+    async def send(name: str, _args: dict[str, JsonValue]) -> CallToolResult:
+        assert name == "restart_notebook"
+        return answer
+
+    async def verify() -> None:
+        probes.append("generation")
+
+    async with _controller(tmp_path, monkeypatch) as (controller, _):
+        monkeypatch.setattr(controller.backend, "call", send)
+        monkeypatch.setattr(controller, "_after_restart", verify)
+        result = await controller.call("restart_notebook", {"notebook_name": "analysis"})
+        assert result == answer
+        assert probes == (["generation"] if kind == "acknowledged" else [])

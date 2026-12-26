@@ -7,10 +7,12 @@ This is loaded in the selected interpreter, not imported by the MCP controller.
 from __future__ import annotations
 
 import os
+import re
 from typing import TYPE_CHECKING, Protocol
 from uuid import UUID
 
-from mcp.types import ToolAnnotations
+import anyio
+from mcp.types import CallToolRequest, CallToolResult, ServerResult, ToolAnnotations
 from pydantic import BaseModel
 
 if TYPE_CHECKING:
@@ -109,6 +111,40 @@ def restore(name: str, path: str, kernel_id: str) -> SelectionEvidence:
     return selection(name)
 
 
+def _install_final_replies() -> None:
+    """Copy a completed tool answer over the private, request-scoped SDK channel."""
+    server = mcp._mcp_server  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
+    original = server.request_handlers[CallToolRequest]
+
+    async def call(request: CallToolRequest) -> ServerResult:
+        result = await original(request)
+        meta = request.params.meta
+        if (
+            meta is None
+            or meta.progressToken is None
+            or not isinstance(result.root, CallToolResult)
+        ):
+            return result
+        nonce: object = (meta.model_extra or {}).get("jupyter-live/final-v1")
+        if not isinstance(nonce, str) or not re.fullmatch("[0-9a-f]{32}", nonce):
+            return result
+        try:
+            payload = result.root.model_dump_json(by_alias=True, exclude_none=True)
+            token = os.environ.get("JUPYTER_TOKEN")
+            if token and token not in payload and len(payload.encode()) <= 256 * 1024:
+                # This worker talks only to the controller. No additional
+                # files, client progress events or changes to the public result.
+                with anyio.move_on_after(1):
+                    await server.request_context.session.send_progress_notification(
+                        meta.progressToken, 1, 1, f"{nonce}:{request.params.name}:{payload}"
+                    )
+        except Exception:  # noqa: BLE001 - optional copy must not replace a real tool answer
+            return result
+        return result
+
+    server.request_handlers[CallToolRequest] = call
+
+
 def main() -> None:
     """Run the pinned upstream CLI with the private typed observer."""
     # The pinned server normally retries after a websocket closes, even
@@ -122,6 +158,7 @@ def main() -> None:
         annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False),
     )(selection)
     _ = mcp.tool(name="_jupyter_live_restore_selection_v1")(restore)
+    _install_final_replies()
     serve()
 
 
