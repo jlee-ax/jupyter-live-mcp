@@ -104,35 +104,103 @@ class CDP:
         return result["result"].get("value")
 
     async def edit(self, source):
-        rect = await self.evaluate("""(() => {
-            const selector='.jp-NotebookPanel .jp-CodeCell .cm-content';
-            const editor=document.querySelector(selector);
-            if (!editor) return null;
-            const r=editor.getBoundingClientRect();
-            return {x:r.left+Math.min(10,r.width/2),y:r.top+Math.min(10,r.height/2)};
-        })()""")
-        assert rect
-        await self.call(
-            "Input.dispatchMouseEvent",
-            {"type": "mousePressed", "button": "left", "clickCount": 1, **rect},
-        )
-        await self.call(
-            "Input.dispatchMouseEvent",
-            {"type": "mouseReleased", "button": "left", "clickCount": 1, **rect},
-        )
-        assert await self.evaluate("document.activeElement.classList.contains('cm-content')")
+        # Another profile can take focus while joining. A single click at
+        # stale coordinates can also hit a different cell after a layout shift.
+        await self.call("Page.bringToFront")
+        selector = ".jp-NotebookPanel .jp-CodeCell .cm-content"
+        target = "document.querySelector(" + json.dumps(selector) + ")"
+        focused = "document.hasFocus() && document.activeElement === " + target
+
+        async def focus_editor():
+            return await self.evaluate("""(() => {
+                const editor = """ + target + """;
+                if (!editor?.isContentEditable || !editor.getClientRects().length) return false;
+                editor.focus();
+                return """ + focused + """;
+            })()""")
+
+        await wait_for(focus_editor, 5)
+        assert await self.evaluate(focused)
         # The actual browser keyboard edits the foreground CodeMirror cell;
         # no synthetic mutation of Jupyter's server or model internals.
         key = {"key": "a", "code": "KeyA", "modifiers": 2, "windowsVirtualKeyCode": 65}
         await self.call("Input.dispatchKeyEvent", {"type": "rawKeyDown", **key})
         await self.call("Input.dispatchKeyEvent", {"type": "keyUp", **key})
+        assert await self.evaluate(focused)
         await self.call("Input.insertText", {"text": source})
         await wait_for(
-            lambda: self.evaluate(
-                "document.querySelector('.jp-NotebookPanel .jp-CodeCell .cm-content')"
-                ".innerText === " + json.dumps(source)
-            )
+            lambda: self.evaluate(target + ".innerText === " + json.dumps(source))
         )
+
+
+async def collaborate(root, cdp, peer):
+    # Two independent headless Chrome profiles. Actual CodeMirror keyboard
+    # changes on one must reach the other browser, not just a local model.
+    async def marker(name):
+        return (root / name).exists()
+
+    async def churn():
+        tick = 0
+        while not await marker("stop_churn"):
+            peer.set_cell_source(4, f"# unsaved {tick}")
+            tick += 1
+            await asyncio.sleep(.12)
+
+    task = None
+    try:
+        for i in range(30):
+            name = f"command-{i}"
+            async def ready():
+                return await marker(name) or await marker("done")
+            await wait_for(ready, 150)
+            if await marker("done"):
+                return
+            op, value = json.loads((root / name).read_text())
+            if op == "hold":
+                task = asyncio.create_task(churn())
+            elif op == "release":
+                (root / "stop_churn").touch()
+                await task
+            elif op == "edit":
+                await cdp.edit(value)
+            elif op == "position":
+                async def positioned():
+                    return await cdp.evaluate(
+                        "document.querySelector('.jp-NotebookPanel .jp-CodeCell .cm-content')"
+                        ".innerText.includes(" + json.dumps(value)+")")
+                await wait_for(positioned, 18)
+            elif op in ("outputs", "cleared"):
+                async def rendered():
+                    return await cdp.evaluate("""(() => {
+                        const cell = document.querySelectorAll(
+                            '.jp-NotebookPanel .jp-CodeCell')[""" + str(int(value)) + """];
+                        if (!cell || !cell.innerText.includes('fresh-result')) return false;
+                        const area = cell.querySelector('.jp-OutputArea');
+                        const img = area?.querySelector('img');
+                        const fresh = area?.innerText.includes('fresh-result');
+                        return """ + ("fresh && img?.naturalWidth === 1 && img?.naturalHeight === 1"
+                                  if op == "outputs" else "!fresh && !img") + """;
+                    })()""")
+                await wait_for(rendered, 18)
+            elif op == "move":
+                doc = peer._doc
+                with doc.ycells.doc.transaction():
+                    cell = doc.create_ycell(doc.ycells[0].to_py())
+                    del doc.ycells[0]
+                    doc.ycells.insert(1,cell)
+            else:
+                assert op == "see"
+                async def visible():
+                    return await cdp.evaluate(
+                        "Array.from(document.querySelectorAll('.jp-NotebookPanel .cm-content'))"
+                        ".some(e=>e.innerText.includes(" + json.dumps(value)+"))")
+                await wait_for(visible, 18)
+            (root / f"ack-{i}").touch()
+    finally:
+        if task:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
 
 
 async def main(c):
@@ -199,7 +267,10 @@ async def main(c):
                 peers = []
                 ids = []
                 for name in ("analysis.ipynb", "clone.ipynb"):
-                    if name == "clone.ipynb":
+                    # A second direct Contents GET intentionally revokes the original
+                    # proof. Only the first client seeds this already-open clone.
+                    second = c.get("collaborate") and root.name == "chrome-1"
+                    if name == "clone.ipynb" and not second:
                         response = web.get(
                             c["url"] + "/api/contents/" + name, headers=auth, timeout=5
                         )
@@ -242,6 +313,9 @@ async def main(c):
                 async def marker(name):
                     return (root / name).exists()
 
+                if c.get("collaborate"):
+                    await collaborate(root, cdp, peers[0])
+                    return
                 await wait_for(lambda: marker("edit"), 180)
 
                 async def churn():
@@ -379,7 +453,9 @@ async def _await_marker(process: Process, path: Path, deadline: float = 80) -> N
             await anyio.sleep(0.05)
 
 
-async def _open_frontend(info: SessionInfo, token: str, markers: Path) -> Process:
+async def _open_frontend(
+    info: SessionInfo, token: str, markers: Path, *, collaborate: bool = False
+) -> Process:
     # diff-guard-ok: fixed test worker, exact selected interpreter, secret only via stdin.
     process = await anyio.open_process(
         [info.python, "-I", "-c", _FRONTEND],
@@ -390,7 +466,10 @@ async def _open_frontend(info: SessionInfo, token: str, markers: Path) -> Proces
     )
     assert process.stdin is not None
     await process.stdin.send(
-        json.dumps({"url": info.url, "token": token, "markers": str(markers)}).encode() + b"\n"
+        json.dumps(
+            {"url": info.url, "token": token, "markers": str(markers), "collaborate": collaborate}
+        ).encode()
+        + b"\n"
     )
     await process.stdin.aclose()
     return process
@@ -1055,7 +1134,7 @@ async def _check_inflight_reads(
     _ = await anyio.Path(markers / "edit").write_text("go", encoding="utf-8")
     await _await_marker(frontend, markers / "edited", 20)
     cases: list[tuple[str, dict[str, JsonValue]]] = [
-        ("read_cell", {"cell_index": 0, "include_outputs": True}),
+        ("read_cell", {"cell_index": 0, "include_outputs": True, "for_edit": False}),
         ("read_notebook", {"notebook_name": "analysis", "start_index": 0, "limit": 1}),
     ]
     for count, (name, args) in enumerate(cases, 1):
@@ -1085,3 +1164,357 @@ async def _check_inflight_reads(
     _ = await anyio.Path(markers / "done").write_text("go", encoding="utf-8")
     with anyio.fail_after(20):
         assert await frontend.wait() == 0
+
+
+class _Browser:
+    """One graphical RTC frontend with a private browser profile and independent commands."""
+
+    def __init__(self, root: Path, process: Process) -> None:
+        self.root: Path = root
+        self.process: Process = process
+        self.count: int = 0
+
+    async def send(self, command: str, value: str = "") -> None:
+        i = self.count
+        self.count += 1
+        pending = anyio.Path(self.root / "pending")
+        _ = await pending.write_text(json.dumps([command, value]))
+        _ = await pending.rename(self.root / f"command-{i}")
+        await _await_marker(self.process, self.root / f"ack-{i}", 30)
+
+    async def close(self) -> None:
+        await anyio.Path(self.root / "done").touch()
+        with anyio.move_on_after(10):
+            _ = await self.process.wait()
+        if self.process.returncode is None:
+            os.killpg(self.process.pid, signal.SIGTERM)
+            with anyio.move_on_after(5):
+                _ = await self.process.wait()
+        if self.process.returncode is None:
+            os.killpg(self.process.pid, signal.SIGKILL)
+            _ = await self.process.wait()
+        await self.process.aclose()
+
+
+async def _snapshot(session: ClientSession, index: int | None = 0) -> dict[str, JsonValue]:
+    response = (
+        await session.call_tool("read_notebook", {"notebook_name": "analysis", "for_edit": True})
+        if index is None
+        else await session.call_tool("read_cell", {"cell_index": index, "for_edit": True})
+    )
+    assert not response.isError, text(response)
+    assert response.structuredContent
+    assert response.structuredContent["revision"]
+    return cast("dict[str,JsonValue]", response.structuredContent)
+
+
+async def _check_conflicts(session: ClientSession, browsers: list[_Browser], path: Path) -> None:
+    first, second = browsers
+    await first.send("hold")
+    before = await _snapshot(session)
+    other = await _snapshot(session, 1)
+    await first.send("edit", "print('browser-one')")
+    await second.send("see", "browser-one")
+    assert "browser-one" not in await anyio.Path(path).read_text()
+    stale = await session.call_tool(
+        "overwrite_cell_source",
+        {"cell_index": 0, "cell_source": "lost", "expected_revision": before["revision"]},
+    )
+    assert stale.isError, text(stale)
+    assert "EDIT_CONFLICT" in text(stale), text(stale)
+    denied = await session.call_tool(
+        "overwrite_cell_source", {"cell_index": 0, "cell_source": "lost"}
+    )
+    assert denied.isError, text(denied)
+    assert "EDIT_CONFLICT" in text(denied)
+    op = {
+        "cell_index": 1,
+        "old_string": "auxiliary",
+        "new_string": "codex-edit",
+        "expected_revision": other["revision"],
+        "operation_id": str(uuid.uuid4()),
+    }
+    changed = await session.call_tool("edit_cell_source", op)
+    assert not changed.isError, text(changed)
+    assert await session.call_tool("edit_cell_source", op) == changed
+    await first.send("see", "codex-edit")
+    await second.send("see", "codex-edit")
+    assert "browser-one" in json.dumps(await _snapshot(session))
+    await second.send("edit", "print('browser-two')")
+    await first.send("see", "browser-two")
+    await first.send("release")
+    assert "browser-two" in json.dumps(await _snapshot(session))
+
+
+async def _check_publication(
+    session: ClientSession, browsers: list[_Browser], project: Path
+) -> None:
+    marker, release = project / "executing", project / "release"
+    code = "\n".join(
+        [
+            "import pathlib, time",
+            f"with open({str(marker)!r}, 'a') as log: log.write('run')",
+            "for _ in range(500):",
+            f"    if pathlib.Path({str(release)!r}).exists(): break",
+            "    time.sleep(.05)",
+            "print('must-not-attach')",
+        ]
+    )
+    change = await session.call_tool(
+        "overwrite_cell_source",
+        {
+            "cell_index": 0,
+            "cell_source": code,
+            "expected_revision": (await _snapshot(session))["revision"],
+        },
+    )
+    assert not change.isError, text(change)
+    await browsers[1].send("see", "must-not-attach")
+    run = {
+        "cell_index": 0,
+        "expected_revision": (await _snapshot(session))["revision"],
+        "operation_id": str(uuid.uuid4()),
+    }
+    replies: list[CallToolResult] = []
+
+    async def execute() -> None:
+        replies.append(await session.call_tool("execute_cell", run))
+
+    async with anyio.create_task_group() as group:
+        _ = group.start_soon(execute)
+        try:
+            with anyio.fail_after(35):
+                while not await anyio.Path(marker).exists():
+                    assert not replies, text(replies[0]) if replies else ""
+                    await anyio.sleep(0.05)
+            await browsers[1].send("move")
+            await browsers[0].send("position", "codex-edit")
+            await browsers[1].send("see", "must-not-attach")
+        finally:
+            await anyio.Path(release).touch()
+    (answer,) = replies
+    assert answer.isError, text(answer)
+    assert "OUTPUT_CONFLICT" in text(answer), text(answer)
+    assert "must-not-attach" in text(answer)
+    assert await session.call_tool("execute_cell", run) == answer
+    assert await anyio.Path(marker).read_text() == "run"
+    layout = await _snapshot(session, None)
+    cells = cast("list[dict[str,JsonValue]]", layout["cells"])
+    assert [c["id"] for c in cells[:2]] == ["extra-id", "same-cloned-id"]
+    for index in (0, 1):
+        actual = await _snapshot(session, index)
+        assert not cast("list[dict[str,JsonValue]]", actual["cells"])[0]["outputs"]
+
+
+async def _apply_revision(
+    session: ClientSession,
+    tool: str,
+    index: int | None,
+    **args: JsonValue,
+) -> CallToolResult:
+    snapshot = await _snapshot(session, index)
+    if index is not None:
+        args["cell_index"] = index
+    args["expected_revision"] = snapshot["revision"]
+    answer = await session.call_tool(tool, args)
+    assert not answer.isError, text(answer)
+    return answer
+
+
+async def _check_structure(session: ClientSession, browsers: list[_Browser]) -> None:
+    # A successful, image-producing run must also round-trip its output by ID.
+    source = "\n".join(
+        [
+            "from IPython.display import Image, JSON, display",
+            "import base64",
+            "if 'second_run' in globals(): display(JSON({'value': 2**64-1}))",
+            "second_run = True",
+            "print('fresh-result')",
+            f"display(Image(data=base64.b64decode({_tiny_png()!r})))",
+        ]
+    )
+    old = await _snapshot(session, None)
+    wrong_scope = await session.call_tool(
+        "insert_execute_code_cell",
+        {
+            "cell_index": 0,
+            "cell_source": "print('wrong scope')",
+            "expected_revision": (await _snapshot(session))["revision"],
+        },
+    )
+    assert wrong_scope.isError
+    assert "EDIT_CONFLICT" in text(wrong_scope)
+    assert (await _snapshot(session, None))["cells"] == old["cells"]
+    _ = await _apply_revision(
+        session, "insert_cell", None, cell_index=0, cell_source=source, cell_type="code"
+    )
+    stale = await session.call_tool(
+        "delete_cell", {"cell_indices": [0], "expected_revision": old["revision"]}
+    )
+    assert stale.isError
+    assert "EDIT_CONFLICT" in text(stale)
+    run = await _apply_revision(session, "execute_cell", 0)
+    assert "OUTPUT_APPLIED" in text(run)
+    assert _tiny_png() not in text(run)
+    assert any(isinstance(i, ImageContent) and i.data == _tiny_png() for i in run.content)
+    first = await _snapshot(session)
+    outputs = cast("list[dict[str,JsonValue]]", first["cells"])[0]["outputs"]
+    assert isinstance(outputs, list)
+    assert any(isinstance(o, dict) and o.get("text") == "fresh-result\n" for o in outputs)
+    assert any(
+        isinstance(o, dict)
+        and isinstance(data := o.get("data"), dict)
+        and data.get("image/png") == _tiny_png()
+        for o in outputs
+    )
+    hidden = await session.call_tool(
+        "read_cell", {"for_edit": True, "cell_index": 0, "include_outputs": False}
+    )
+    assert not hidden.isError
+    assert '"outputs"' not in text(hidden)
+    assert '"outputs"' not in json.dumps(await _snapshot(session, None))
+    for browser in browsers:
+        await browser.send("outputs", "0")
+    # A value beyond Yjs's exact integer range must not partially replace
+    # existing output. The original kernel result is still available to Codex.
+    rejected = await session.call_tool(
+        "execute_cell", {"cell_index": 0, "expected_revision": first["revision"]}
+    )
+    assert rejected.isError
+    assert "OUTPUT_CONFLICT" in text(rejected)
+    assert str(2**64 - 1) in json.dumps(rejected.structuredContent)
+    assert (await _snapshot(session))["cells"] == first["cells"]
+    _ = await _apply_revision(session, "move_cell", None, source_index=0, target_index=1)
+    moved = await _snapshot(session, 1)
+    assert moved["cells"] == first["cells"]
+    await browsers[0].send("position", "codex-edit")
+    for browser in browsers:
+        await browser.send("outputs", "1")
+    _ = await _apply_revision(session, "clear_cell_output", 1)
+    for browser in browsers:
+        await browser.send("cleared", "1")
+    cleared = await _snapshot(session, 1)
+    assert not cast("list[dict[str,JsonValue]]", cleared["cells"])[0]["outputs"]
+    deleted = await _apply_revision(session, "delete_cell", None, cell_indices=[1])
+    assert (deleted.structuredContent or {})["sources"] == [source]
+    combined = await _apply_revision(
+        session, "insert_execute_code_cell", None, cell_index=-1, cell_source="print(671*2)"
+    )
+    assert "OUTPUT_APPLIED" in text(combined)
+    assert "1342" in text(combined)
+    deleted = await _apply_revision(
+        session, "delete_cell", None, cell_indices=[5], include_source=False
+    )
+    assert "671" not in text(deleted)
+
+
+async def _check_old_target(session: ClientSession, revision: JsonValue) -> None:
+    blocked = await session.call_tool(
+        "overwrite_cell_source",
+        {"cell_index": 0, "cell_source": "wrong-target", "expected_revision": revision},
+    )
+    assert blocked.isError
+    assert "wrong-target" not in text(blocked)
+
+
+async def _check_clone(session: ClientSession) -> None:
+    original = await _snapshot(session)
+    stamp = original["revision"]
+    selected = await session.call_tool(
+        "use_notebook", {"notebook_name": "clone", "notebook_path": "clone.ipynb"}
+    )
+    assert not selected.isError, text(selected)
+    await _check_old_target(session, stamp)
+    clone = await _snapshot(session)
+    assert "c1-clone-only" in json.dumps(clone)
+    for snapshot in (original, clone):
+        assert cast("list[dict[str,JsonValue]]", snapshot["cells"])[0]["id"] == "same-cloned-id"
+    selected = await session.call_tool(
+        "use_notebook", {"notebook_name": "analysis", "notebook_path": "analysis.ipynb"}
+    )
+    assert not selected.isError, text(selected)
+
+
+async def _check_restart(session: ClientSession) -> None:
+    before = (await _snapshot(session))["revision"]
+    restarted = await session.call_tool("restart_notebook", {"notebook_name": "analysis"})
+    assert not restarted.isError, text(restarted)
+    await _check_old_target(session, before)
+    selected = await session.call_tool(
+        "use_notebook", {"notebook_name": "analysis", "notebook_path": "analysis.ipynb"}
+    )
+    assert not selected.isError, text(selected)
+    await _check_old_target(session, before)
+    assert "codex-edit" in json.dumps(await _snapshot(session))
+
+
+@pytest.mark.integration
+@pytest.mark.anyio
+async def test_two_live_browsers_reject_stale_cells_and_misdirected_outputs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    python = os.environ.get("JUPYTER_LIVE_TEST_PYTHON")
+    if python is None:
+        pytest.skip("Select the locked Jupyter analysis environment.")
+    project = tmp_path / "project"
+    for directory in (project, tmp_path / "home"):
+        await anyio.Path(directory).mkdir()
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    original = project / "analysis.ipynb"
+    await run_sync(_make_notebook, original, "print('c1-real-output')")
+    await run_sync(_make_notebook, project / "clone.ipynb", "print('c1-clone-only')")
+    browsers: list[_Browser] = []
+    info: SessionInfo | None = None
+    try:
+        async with (
+            stdio_client(params_for(project)) as (reader, writer),
+            ClientSession(reader, writer, read_timeout_seconds=timedelta(seconds=120)) as session,
+        ):
+            _ = await session.initialize()
+            started = await session.call_tool(
+                "start_session",
+                {"project": str(project), "python_path": python, "auto_reconnect": True},
+            )
+            assert not started.isError, text(started)
+            info = SessionInfo.model_validate_json(text(started))
+            token = await anyio.Path(info.token_file).read_text(encoding="utf-8")
+            async with create_client(info.url, token) as http:
+                ui = await http.post(
+                    "/api/sessions",
+                    json={
+                        "path": original.name,
+                        "name": original.name,
+                        "type": "notebook",
+                        "kernel": {"id": info.kernel_id},
+                    },
+                )
+                _ = ui.raise_for_status()
+                for n in range(2):
+                    root = tmp_path / f"chrome-{n}"
+                    await anyio.Path(root).mkdir()
+                    worker = await _open_frontend(info, token, root, collaborate=True)
+                    browsers.append(_Browser(root, worker))
+                    await _await_marker(worker, root / "ready")
+                opened = await session.call_tool(
+                    "use_notebook", {"notebook_name": "analysis", "notebook_path": original.name}
+                )
+                assert not opened.isError, text(opened)
+                await _check_clone(session)
+                await _check_conflicts(session, browsers, original)
+                await _check_publication(session, browsers, project)
+                await _check_structure(session, browsers)
+                await _check_restart(session)
+                previous = (await _snapshot(session))["revision"]
+                change = await http.patch(
+                    "/api/contents/analysis.ipynb", json={"path": "renamed.ipynb"}
+                )
+                _ = change.raise_for_status()
+                await _check_old_target(session, previous)
+                await browsers[0].send("see", "codex-edit")
+    finally:
+        for browser in browsers:
+            await browser.close()
+        if info is not None:
+            await stop_saved_session(Path(info.state_dir))
