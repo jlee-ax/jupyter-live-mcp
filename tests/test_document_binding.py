@@ -636,3 +636,78 @@ async def test_ambiguous_selection_never_recovers_or_targets_wrong_document(
             finally:
                 doc.clear()
                 await runtime.detach()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("failure", ["generation", "restart"])
+async def test_restored_selection_is_withdrawn_when_proof_is_lost(  # noqa: PLR0915
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    monkeypatch.setattr("jupyter_live_mcp.runtime.kernel_generation", fake_generation)
+    monkeypatch.setattr("jupyter_live_mcp.runtime.document_profile_supported", _supported)
+    monkeypatch.setattr(BackendConnection, "ready", BackendConnection.document_observer_ready)
+    root = tmp_path / "state"
+    with peer() as fixture:
+        original, env = selected(root, fixture)
+        info = original.model_copy(update={"document_profile": DOCUMENT_PROFILE})
+        write_session(Path(info.state_dir), info)
+        path = anyio.Path(root / PATH)
+        _ = await path.write_text("original", encoding="utf-8")
+        runtime = SessionManager(root)
+        assert await runtime.attach(Path(info.state_dir), root, env) == info
+        async with anyio.create_task_group() as tasks:
+            backend = BackendConnection(tasks)
+            backend._epoch = 2  # pyright: ignore[reportPrivateUsage]
+            backend.tools = [Tool(name="insert_cell", inputSchema={"type": "object"})]
+            controller = Controller(backend, runtime)
+            controller._selection_confirmed = True  # pyright: ignore[reportPrivateUsage]
+            controller._reconnections = 1  # pyright: ignore[reportPrivateUsage]
+            doc = controller._documents  # pyright: ignore[reportPrivateUsage]
+            file_id = str(uuid.uuid4())
+            sent: list[str] = []
+
+            async def selection(name: str) -> _Selection:
+                return _Selection(
+                    name=name, exists=True, path=PATH, current=ALIAS, kernel_id=info.kernel_id
+                )
+
+            async def adapter(body: dict[str, JsonValue]) -> object:
+                assert body["op"] in {"bind", "inspect"}
+                value = {"file_id": file_id, "path": PATH}
+                if body["op"] == "bind":
+                    value["handle"] = HANDLE
+                return value
+
+            async def fail() -> None:
+                message = "Transient fixture failure."
+                raise SessionRuntimeError(message)
+
+            async def send(name: str, _args: dict[str, JsonValue]) -> CallToolResult:
+                sent.append(name)
+                await fail()
+                return CallToolResult(content=[])
+
+            monkeypatch.setattr(doc, "_selection", selection)
+            monkeypatch.setattr(doc, "_request", adapter)
+            monkeypatch.setattr(backend, "call", send)
+            try:
+                await doc.selected(await doc.prepare(ALIAS, PATH), tool_error=False)
+                doc.adopt(backend)
+                assert doc.restored_intact
+                controller._restored_authority = True  # pyright: ignore[reportPrivateUsage]
+                assert "insert_cell" in {tool.name for tool in controller.tools()}
+                with monkeypatch.context() as transient:
+                    if failure == "generation":
+                        transient.setattr(runtime, "ensure_generation", fail)
+                    operation = "read_cell" if failure == "generation" else "restart_notebook"
+                    with pytest.raises(SessionRuntimeError, match="Transient fixture"):
+                        _ = await controller.call(operation, {})
+                _ = await path.rename(root / "previous")
+                _ = await path.write_text("replacement", encoding="utf-8")
+                assert "insert_cell" not in {tool.name for tool in controller.tools()}
+                with pytest.raises(SessionRuntimeError, match="Select a notebook explicitly"):
+                    _ = await controller.call("insert_cell", {})
+                assert sent == ([] if failure == "generation" else ["restart_notebook"])
+            finally:
+                doc.clear()
+                await runtime.detach()

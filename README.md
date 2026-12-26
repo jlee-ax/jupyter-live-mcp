@@ -43,6 +43,7 @@ flowchart TB
     subgraph PrivateState["Private local state"]
         State["Saved registry, token, config<br/>Kernel connection file / lease"]
         Ledger["Bounded SQLite receipt ledger<br/>UUID, generation, UID, result"]
+        Operations["Opt-in notebook operations<br/>UUID / state / bounded response"]
         Owner["Optional document owner fence<br/>Capability / process lock / actual lease"]
     end
     subgraph AnalysisEnv["Selected Python environment"]
@@ -74,6 +75,7 @@ flowchart TB
     Documents <-->|"Verified existing-room metadata / read only"| Profile
     Documents -->|"Same native generation"| Probe
     Documents -->|"Fence uncertain bound candidates"| Owner
+    Controller <-->|"Claim / record / recover"| Operations
     Controller <-->|"Explicit tracked submit / read"| Receipts
     Receipts <-->|"Durable evidence"| Ledger
     Receipts <-->|"Explicit POST / known UID GET"| Server
@@ -145,11 +147,20 @@ jupyter-live-mcp stop --state-dir /path/to/session
 
 Use the `state_dir` value returned by `sessions` for `--state-dir`.
 
-## Automatic backend reconnection
+## Automatic backend reconnection and notebook results
 
 Set `auto_reconnect=true` on `start_session` or `attach_session` to enable automatic recovery for that connection. The default is `false`. Automatic reconnection requires the verified managed document adapter. Its worker limits the upstream connection wrapper to one attempt. Other backends may retry internally. When the nested process exits, the controller drains existing calls, verifies ownership, checks Python provenance and confirms the same idle kernel generation. Before exposing restored selections it checks file identity, live rooms, the current alias and the kernel. A failed check never triggers a mutation or execution retry. Inspect `notebook_rebind` and `transport_reconnections` in `session_info`. If the state is `selection_required`, select the notebook explicitly with `use_notebook`. Reconnect explicitly to a saved session after the outer controller exits.
 
 Automatic document recovery excludes empty names, names that trim to `null` and names beginning with `[` or `{` after leading whitespace. This includes some ordinary names because upstream tools can interpret the same text differently.
+
+On POSIX each of the 17 notebook tools accepts an optional unique UUID in `operation_id`. Without it calls use the ordinary route. The controller records a claim before dispatch. An identical request in the same session and kernel generation can recover the stored response by reusing its ID. A different request with that ID is rejected. Calls run serially per session. The following lookups also work while execution is in progress.
+
+- Use `read_execution_receipt(state_dir, operation_id, kind="notebook")` for a single result.
+- Use `list_execution_receipts(state_dir, kind="notebook")` for summaries without outputs. Omitting `kind` selects tracked snippet receipts.
+
+`RUNNING` is the last durable claim before dispatch. `RETURNED` and `ERROR` describe the MCP reply. Even an error may have side effects. Lost replies or cancellation leave `UNKNOWN`. A new verified owner marks interrupted `RUNNING` claims as `UNKNOWN`. The controller never repeats uncertain work.
+
+The private POSIX session store accepts up to 256 operations with a 256 KiB limit each for request and retained reply. Oversize responses and responses containing the session token set `output_omitted`. Notebook outputs and cell text can contain sensitive data. Choose deliberately when to retain them.
 
 ## Optional tracked execution receipts
 
@@ -181,8 +192,8 @@ The management/receipt tools remain discoverable before selection, after detach 
 | `stop_session` | None | Explicitly stop the current session |
 | `recover_receipt_storage` | `state_dir` | Explicit local recovery after an interrupted write, while exclusively detached |
 | `submit_tracked_code` | `operation_id`, `code` | Opt in to a single tracked snippet in the selected verified idle kernel |
-| `read_execution_receipt` | `state_dir`, `operation_id` | Pure local read of last durable evidence |
-| `list_execution_receipts` | `state_dir` | Pure local summary list |
+| `read_execution_receipt` | `state_dir`, `operation_id`, `kind` (optional) | Pure local read of last durable evidence |
+| `list_execution_receipts` | `state_dir`, `kind` (optional) | Pure local summary list |
 | `reconcile_execution` | `operation_id` | Observe the known queue request in a selected verified idle session |
 | `reconcile_saved_execution` | `state_dir`, `project`, `python_path`, `operation_id` | Observe a saved UID under temporary exclusive ownership without attaching the notebook backend |
 

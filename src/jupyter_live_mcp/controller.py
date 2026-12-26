@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from typing import TYPE_CHECKING, Final
 
@@ -26,6 +27,7 @@ from jupyter_live_mcp.kernel_identity import KernelBusyError
 from jupyter_live_mcp.notebooks import create_notebook
 from jupyter_live_mcp.runtime_models import SessionRuntimeError
 from jupyter_live_mcp.session_registry import SessionLease
+from jupyter_live_mcp.tool_journal import ToolJournal, recorded_call, with_operation_id
 from jupyter_live_mcp.tool_models import (
     AttachInput,
     CreateInput,
@@ -33,10 +35,11 @@ from jupyter_live_mcp.tool_models import (
     NotebookInput,
     ProjectInput,
     PythonInput,
+    ReceiptListing,
+    ReceiptLookup,
     StartInput,
     TrackedListInput,
     TrackedOperationInput,
-    TrackedReceiptInput,
     TrackedSavedInput,
     TrackedSubmitInput,
 )
@@ -173,16 +176,16 @@ def management_tools(working_dir: Path | None = None) -> list[Tool]:
         (
             "read_execution_receipt",
             (
-                "Read a local tracked receipt in an explicit managed session directory; "
-                "no token or network. The state is last durable evidence, not live status."
+                "Read a private result in a managed session directory. Set kind=notebook for "
+                "an operation_id supplied to a notebook tool. State is last durable evidence."
             ),
-            TrackedReceiptInput,
+            ReceiptLookup,
             True,
         ),
         (
             "list_execution_receipts",
-            "List bounded local tracked receipt summaries; no outputs, token or network.",
-            TrackedListInput,
+            "List local receipt summaries. Set kind=notebook for notebook operations.",
+            ReceiptListing,
             True,
         ),
         (
@@ -434,17 +437,25 @@ class Controller:
         tools = management_tools(self._working_dir)
         if self._notebook_ready():
             allowed = UNBOUND_TOOLS if self._unbound else NOTEBOOK_TOOLS
-            tools.extend(tool for tool in self.backend.tools if tool.name in allowed)
+            tools.extend(
+                with_operation_id(tool) for tool in self.backend.tools if tool.name in allowed
+            )
         elif (
             self._selection_confirmed
             and self.runtime.info is not None
             and self.backend.transport_lost
         ):
-            tools.extend(self._documents.recovery_tools())
+            tools.extend(with_operation_id(tool) for tool in self._documents.recovery_tools())
         return tools
 
     async def call(self, name: str, args: dict[str, JsonValue]) -> CallToolResult:
         """Serialize shared operations and settle any inventory-changing result."""
+        if (
+            name in {"read_execution_receipt", "list_execution_receipts"}
+            and args.get("kind") == "notebook"
+        ):
+            # This read-only snapshot must remain available while a kernel is busy.
+            return await self._execution(name, args)
         explicit = name in {"start_session", "attach_session", "detach_session", "stop_session"}
         admission = self.backend, self.backend.epoch, self.runtime.info
         settle = explicit
@@ -554,9 +565,14 @@ class Controller:
                         "reconcile_saved_execution",
                         "recover_receipt_storage",
                     }
-                    else self._live_call
+                    else self._admit_notebook
                 )
                 return await operation(name, args)
+
+    async def _admit_notebook(self, name: str, args: dict[str, JsonValue]) -> CallToolResult:
+        if name in NOTEBOOK_TOOLS and "operation_id" in args:
+            return await recorded_call(self.runtime, self._live_call, name, args)
+        return await self._live_call(name, args)
 
     async def _live_call(self, name: str, args: dict[str, JsonValue]) -> CallToolResult:
         answer = await self._notebook(name, args)
@@ -602,22 +618,29 @@ class Controller:
                     finally:
                         lease.close()
                     return result({"status": "storage_recovered", "operations": count})
-                case "read_execution_receipt":
-                    receipt = TrackedReceiptInput.model_validate(args)
-                    state = self.runtime.receipt_state(
-                        self._path(receipt.state_dir, expand_user=True)
-                    )
-                    return result(await run_sync(ExecutionLedger(state).read, receipt.operation_id))
                 case _:
-                    listing = TrackedListInput.model_validate(args)
-                    state = self.runtime.receipt_state(
-                        self._path(listing.state_dir, expand_user=True)
-                    )
-                    return result(await run_sync(ExecutionLedger(state).list))
+                    return await self._read_receipts(name, args)
         except ValidationError:
             # Input may include notebook code or sensitive local path; never echo validation values.
             message = "Invalid tracked execution arguments."
             raise SessionRuntimeError(message) from None
+
+    async def _read_receipts(self, name: str, args: dict[str, JsonValue]) -> CallToolResult:
+        request = (
+            ReceiptLookup.model_validate(args)
+            if name == "read_execution_receipt"
+            else ReceiptListing.model_validate(args)
+        )
+        state = self.runtime.receipt_state(self._path(request.state_dir, expand_user=True))
+        if request.kind == "notebook":
+            journal = ToolJournal(state)
+            if isinstance(request, ReceiptLookup):
+                return result(await run_sync(journal.read, request.operation_id))
+            return result(await run_sync(journal.summaries))
+        ledger = ExecutionLedger(state)
+        if isinstance(request, ReceiptLookup):
+            return result(await run_sync(ledger.read, request.operation_id))
+        return result(await run_sync(ledger.list))
 
     async def _continuity(self, name: str, args: dict[str, JsonValue]) -> CallToolResult:
         if name == "attach_session":
@@ -741,6 +764,8 @@ class Controller:
         try:
             await self._start_backend(info)
             await self.runtime.ensure_generation()
+            if os.name == "posix":
+                await run_sync(ToolJournal(Path(info.state_dir)).recover)
             self._confirm(request)
             success = True
         finally:
