@@ -17,6 +17,7 @@ from mcp.types import CallToolResult, TextContent, Tool, ToolAnnotations
 from pydantic import BaseModel, JsonValue, ValidationError
 
 from jupyter_live_mcp.backend import BackendTransportLostError, reply_tool
+from jupyter_live_mcp.collaboration import Collaboration, revision_schema, supports_revisions
 from jupyter_live_mcp.document_profile import DOCUMENT_PROFILE
 from jupyter_live_mcp.document_recovery import DocumentRecovery
 from jupyter_live_mcp.environments import (
@@ -241,6 +242,7 @@ class Controller:
         self.runtime: SessionManager = runtime
         self._tracked: TrackedExecutions = TrackedExecutions(runtime)
         self._documents: DocumentRecovery = DocumentRecovery(runtime, backend)
+        self._collaboration: Collaboration = Collaboration(self._documents, runtime)
         self._lock: anyio.Lock = anyio.Lock()
         self._working_dir: Path = connection_working_dir.get() or Path.cwd()
         self._journal_warning: str | None = None
@@ -415,6 +417,7 @@ class Controller:
 
     def _confirm(self, request: StartInput) -> None:
         self._set_reconnect(request)
+        self._collaboration.active = False
         self._restart_proof = None
         self._receipt_recovery = None
         self._receipt_recovery_epoch = None
@@ -492,9 +495,11 @@ class Controller:
         tools = management_tools(self._working_dir)
         if self._notebook_ready():
             allowed = UNBOUND_TOOLS if self._unbound else NOTEBOOK_TOOLS
-            tools.extend(
-                with_operation_id(tool) for tool in self.backend.tools if tool.name in allowed
-            )
+            supported = supports_revisions(self.backend)
+            for tool in self.backend.tools:
+                if tool.name in allowed:
+                    public = with_operation_id(tool)
+                    tools.append(revision_schema(public) if supported else public)
         elif (
             self._selection_confirmed
             and self.runtime.info is not None
@@ -651,9 +656,14 @@ class Controller:
     async def _admit_notebook(self, name: str, args: dict[str, JsonValue]) -> CallToolResult:
         # Capture before any journal or generation await. Both can outlive
         # the original backend even when it was healthy at admission.
+        if name in {"read_cell", "read_notebook"} and args.get("for_edit") is False:
+            args = args.copy()
+            del args["for_edit"]
         read = None
         if (
             name in {"read_cell", "read_notebook"}
+            and "for_edit" not in args
+            and "expected_revision" not in args
             and self._selection_confirmed
             and not self._unbound
         ):
@@ -1032,11 +1042,17 @@ print('JUPYTER_LIVE_KERNEL_VERIFIED')
             message = "Select an environment and call start_session before notebook operations."
             raise RuntimeError(message)
         if self.backend.transport_lost:
+            if "for_edit" in args or "expected_revision" in args:
+                message = "A live verified connection is required for collaborative edits."
+                raise SessionRuntimeError(message)
             return await self._read_retired(name, args)
         if name == "use_notebook":
             self._require_activation()
         await self._ensure_notebook_generation(name)
         forwarded = args.copy()
+        result = await self._collaboration.dispatch(self.backend, name, forwarded)
+        if result is not None:
+            return result
         if name in {"use_notebook", "execute_code"}:
             self._bind_kernel(forwarded, info.kernel_id)
         if name == "use_notebook":

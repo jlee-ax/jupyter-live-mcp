@@ -19,7 +19,7 @@ import httpx2
 from anyio.to_thread import run_sync
 from mcp.shared.exceptions import McpError
 from mcp.types import CallToolResult, ImageContent, TextContent
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, TypeAdapter, ValidationError
 
 from jupyter_live_mcp.document_profile import (
     DOCUMENT_CHILD_TOOL,
@@ -48,6 +48,7 @@ _MAX_BINDINGS: Final = 32
 _MAX_REPLY: Final = 4 * 1024 * 1024
 _DOCUMENT_DEADLINE: Final = 2.0
 _MAX_REQUEST: Final = 16 * 1024
+_MAX_EDIT: Final = 512 * 1024
 _MAX_PORT: Final = 65535
 _READ_TOOLS: Final = frozenset({"read_notebook", "read_cell"})
 
@@ -424,14 +425,42 @@ class DocumentRecovery:
             else []
         )
 
-    async def _request(self, body: dict[str, JsonValue]) -> object:
+    async def edit_request(
+        self, action: str, alias: JsonValue, args: dict[str, JsonValue]
+    ) -> dict[str, JsonValue]:
+        """Require the original live selection, including its private path and lease."""
+        name = self._current if alias is None else alias
+        binding = self._bound.get(name) if isinstance(name, str) else None
+        if not binding or self._current != name:
+            message = "Select the open live notebook explicitly with use_notebook before editing."
+            raise SessionRuntimeError(message)
+        prepared = binding.prepared
+        selected = await self._selection(prepared.name)
+        if not self._selection_matches(prepared, selected) or not await self._healthy(prepared):
+            message = "The selected notebook changed. Select it again before editing."
+            raise SessionRuntimeError(message)
+        await self._runtime.ensure_generation()
+        if not self._current_owner(prepared) or not self._backend.ready:
+            message = "The active notebook connection changed."
+            raise SessionRuntimeError(message)
+        reply = await self._request(
+            {"op": action, "handle": binding.reply.handle, "path": prepared.path, "args": args},
+            editing=True,
+        )
+        data = TypeAdapter(dict[str, JsonValue]).validate_python(reply, strict=True)
+        if action in {"execute_cell", "insert_execute_code_cell"}:
+            data["alias"] = prepared.name
+        return data
+
+    async def _request(self, body: dict[str, JsonValue], *, editing: bool = False) -> object:
         info, owner = self._runtime.info, self._runtime.document_owner
         if (
             info is None
             or info.document_profile != DOCUMENT_PROFILE
             or not owner
             or not _fixed_loopback(info.url)
-            or len(json.dumps(body, ensure_ascii=False).encode("utf-8")) > _MAX_REQUEST
+            or len(json.dumps(body, ensure_ascii=False).encode("utf-8"))
+            > (_MAX_EDIT if editing else _MAX_REQUEST)
         ):
             msg = "Document continuity is not available for this runtime."
             raise SessionRuntimeError(msg)
@@ -443,7 +472,7 @@ class DocumentRecovery:
                     _private_client(info.url, self._runtime.token) as client,
                     client.stream(
                         "POST",
-                        DOCUMENT_ROUTE,
+                        DOCUMENT_ROUTE + ("/edits" if editing else ""),
                         json=body,
                         headers={DOCUMENT_OWNER_HEADER: owner, "Accept-Encoding": "identity"},
                     ) as response,
@@ -474,7 +503,11 @@ class DocumentRecovery:
                     raise SessionRuntimeError(msg)
                 return _bounded_document_json(bytes(data))
         except (httpx2.HTTPError, ValueError, TimeoutError):
-            msg = "Document continuity is unverified; no repair or execution was attempted."
+            msg = (
+                "Edit outcome is UNKNOWN. Inspect the live notebook before continuing."
+                if editing
+                else "Document continuity is unverified; no repair or execution was attempted."
+            )
             raise SessionRuntimeError(msg) from None
 
     async def _discard(self, binding: _BoundDocument) -> None:
