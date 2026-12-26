@@ -701,6 +701,9 @@ class _Adapter:
         if operation == "bind":
             return self._bind(body, owner)
         handle = _string(body.get("handle"), 64)
+        if operation == "inspect" and set(body) == {"op", "handle"}:
+            _, path = self._selected(handle, owner)
+            return {"path": path, "file_id": self.bindings[handle].file_id}
         if operation == "revoke" and set(body) == {"op", "handle"}:
             _ = self.bindings.pop(handle, None)
             return {"revoked": True}

@@ -252,6 +252,7 @@ class DocumentRecovery:
         self._bound: dict[str, _BoundDocument] = {}
         self._current: str | None = None
         self._schemas: list[Tool] = []
+        self._restored: set[str] = set()
         self._manager_epoch: int = 0
         self._pending_manager: ManagerChange | None = None
 
@@ -267,6 +268,128 @@ class DocumentRecovery:
                 for binding in self._bound.values()
             )
         )
+
+    @property
+    def current_available(self) -> bool:
+        """Require an exact selected alias before implicit restored operations."""
+        return self._current is not None and self._current in self._bound
+
+    @staticmethod
+    def unambiguous(alias: str) -> bool:
+        """Match the pinned manager and FastMCP optional argument semantics."""
+        return bool(alias) and alias.strip() != "null" and not alias.lstrip().startswith(("[", "{"))
+
+    async def confirmed_target(self, alias: str, path: str) -> bool:
+        """Confirm a fresh explicit selection even without a retained browser room."""
+        info = self._runtime.info
+        if not self.unambiguous(alias) or info is None or not self._backend.document_observer_ready:
+            return False
+        actual = await self._selection(alias)
+        return (
+            actual.exists
+            and actual.current == alias
+            and actual.path == path
+            and actual.kernel_id == info.kernel_id
+            and self._backend.ready
+        )
+
+    async def _restore_identity(self, binding: _BoundDocument) -> None:
+        expected = binding.prepared
+        verified = await self._request({"op": "inspect", "handle": binding.reply.handle})
+        fd = expected.descriptor
+        if (
+            fd is None
+            or not self._current_owner(expected, retired=True)
+            or verified != {"path": expected.path, "file_id": binding.reply.file_id}
+            or not matching_identity(
+                Path(expected.info.project), expected.path, physical_id(os.fstat(fd))
+            )
+        ):
+            message = "The selected document changed during recovery."
+            raise SessionRuntimeError(message)
+
+    async def restore(self, staged: BackendConnection) -> None:
+        """Stage verified aliases without executing code or opening a notebook by path."""
+        if not self._bound:
+            return
+        if not self.current_available or not staged.document_observer_ready:
+            message = "The original current notebook cannot be established."
+            raise SessionRuntimeError(message)
+        # Reestablish the current alias last, independently inspecting each
+        # original open descriptor and live server binding on both sides.
+        for alias in sorted(self._bound, key=lambda key: key == self._current):
+            binding = self._bound[alias]
+            await self._restore_identity(binding)
+            prepared = binding.prepared
+            response = await staged.call(
+                "_jupyter_live_restore_selection_v1",
+                {"name": alias, "path": prepared.path, "kernel_id": prepared.info.kernel_id},
+            )
+            selected = _Selection.model_validate(response.structuredContent)
+            if (
+                response.isError
+                or selected.name != alias
+                or not self._selection_matches(prepared, selected)
+            ):
+                message = "Could not confirm restored notebook identity."
+                raise SessionRuntimeError(message)
+        for binding in self._bound.values():
+            await self._restore_identity(binding)
+
+    async def recheck_restoration(self) -> None:
+        """Reinspect every room after generation verification, before publishing any tool."""
+        for binding in self._bound.values():
+            await self._restore_identity(binding)
+        self._check_paths(set(self._bound))
+
+    def _check_paths(self, names: set[str]) -> None:
+        for name in names:
+            binding = self._bound.get(name)
+            if binding is not None:
+                prepared = binding.prepared
+                fd = prepared.descriptor
+                if (
+                    fd is not None
+                    and prepared.owner == self._runtime.document_owner
+                    and prepared.info == self._runtime.info
+                    and matching_identity(
+                        Path(prepared.info.project), prepared.path, physical_id(os.fstat(fd))
+                    )
+                ):
+                    continue
+            message = "A restored notebook is no longer the original file."
+            raise SessionRuntimeError(message)
+
+    @property
+    def restored_intact(self) -> bool:
+        """Detect loss of previously restored authority even after clear()."""
+        return bool(self._restored) and self._restored.issubset(self._bound)
+
+    def confirm_reselection(self) -> bool:
+        """Scope recovery to the proof established by a fresh explicit selection."""
+        self._restored = set(self._bound)
+        return self.restored_intact
+
+    async def check_restored_paths(self) -> None:
+        """Fence implicit use of a replaced document after a transport swap."""
+        for name in self._restored:
+            binding = self._bound.get(name)
+            if binding is None:
+                message = "Restored notebook selection was withdrawn."
+                raise SessionRuntimeError(message)
+            reply = await self._request({"op": "inspect", "handle": binding.reply.handle})
+            if reply != {"path": binding.prepared.path, "file_id": binding.reply.file_id}:
+                message = "The restored notebook room changed."
+                raise SessionRuntimeError(message)
+        self._check_paths(self._restored)
+
+    def adopt(self, staged: BackendConnection) -> None:
+        """Commit the new epoch synchronously with the controller's transport swap."""
+        self._backend = staged
+        self._restored = set(self._bound)
+        for binding in self._bound.values():
+            binding.prepared.epoch = staged.epoch
+        self.remember_tools()
 
     def remember_tools(self) -> None:
         """Retain only exact authenticated ordinary read schemas, not mutations."""
@@ -368,6 +491,7 @@ class DocumentRecovery:
             () if pending is None else tuple(pending.bindings.values())
         )
         self._bound.clear()
+        self._restored.clear()
         self._current = None
         self._schemas = []
         for binding in bindings:
@@ -491,6 +615,8 @@ class DocumentRecovery:
                 retained.clear()
                 return
             self._bound.update(retained)
+            if change.operation == "unuse_notebook":
+                self._restored.intersection_update(self._bound)
             current = next(iter(observed_current)) if len(observed_current) == 1 else None
             self._current = current if current and current in self._bound else None
         except (RuntimeError, OSError, ValueError, McpError):
@@ -510,9 +636,7 @@ class DocumentRecovery:
             # The pinned manager routes an empty current name to "default".
             # FastMCP parses null, arrays and objects differently for optional
             # read_cell names than the required string accepted by use_notebook.
-            not name
-            or name.strip() == "null"
-            or name.lstrip().startswith(("[", "{"))
+            not self.unambiguous(name)
             or info is None
             or info.document_profile != DOCUMENT_PROFILE
             or not owner

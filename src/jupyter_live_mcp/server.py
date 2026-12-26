@@ -36,8 +36,7 @@ async def lifespan(_server: Server[Controller, None]) -> AsyncGenerator[Controll
             finally:
                 # Closing the MCP transport preserves the shared Jupyter process and kernel.
                 with anyio.CancelScope(shield=True):
-                    await backend.stop()
-                    await controller.close_documents()
+                    await controller.shutdown()
                 # Drain the lifecycle observer (including any bounded native
                 # worker) before releasing cooperative runtime ownership.
                 tasks.cancel_scope.cancel()
