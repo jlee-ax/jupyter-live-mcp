@@ -36,6 +36,11 @@ if TYPE_CHECKING:
         def id(self) -> str | None:
             """Return only cached identity."""
 
+        def execute(self, code: str, *, timeout: float) -> dict[str, JsonValue]:
+            """Run the immutable snapshot and return raw nbformat outputs."""
+            _ = code, timeout
+            raise NotImplementedError
+
     class _Manager(Protocol):
         def add_notebook(
             self, name: str, kernel: JupyterKernelClient, *, server_url: str, token: str, path: str
@@ -49,6 +54,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
     from mcp.server import FastMCP
+    from pydantic import JsonValue
 
     notebook_manager: _Manager
     mcp: FastMCP
@@ -61,6 +67,7 @@ else:
     from jupyter_mcp_server import server as upstream
     from jupyter_mcp_server.cli.cli import serve
     from jupyter_mcp_server.server import mcp, notebook_manager
+    from pydantic import JsonValue
 
 
 class SelectionEvidence(BaseModel):
@@ -111,6 +118,31 @@ def restore(name: str, path: str, kernel_id: str) -> SelectionEvidence:
     return selection(name)
 
 
+class SnapshotResult(BaseModel):
+    """Kernel reply kept separate from applying outputs to a shared document."""
+
+    execution_count: int
+    outputs: list[dict[str, JsonValue]]
+    status: str
+
+
+async def execute_snapshot(alias: str, kernel_id: str, source: str, seconds: int) -> SnapshotResult:
+    """Execute exactly the checked source, without any index-based notebook writes."""
+    kernel = notebook_manager.get_kernel(alias)
+    if (
+        type(kernel) is not JupyterKernelClient
+        or kernel.id != kernel_id
+        or notebook_manager.get_current_notebook() != alias
+    ):
+        message = "The selected kernel changed."
+        raise RuntimeError(message)
+
+    def run() -> SnapshotResult:
+        return SnapshotResult.model_validate(kernel.execute(source, timeout=seconds), strict=True)
+
+    return await anyio.to_thread.run_sync(run)
+
+
 def _install_final_replies() -> None:
     """Copy a completed tool answer over the private, request-scoped SDK channel."""
     server = mcp._mcp_server  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
@@ -158,6 +190,7 @@ def main() -> None:
         annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False),
     )(selection)
     _ = mcp.tool(name="_jupyter_live_restore_selection_v1")(restore)
+    _ = mcp.tool(name="_jupyter_live_execute_snapshot_v1")(execute_snapshot)
     _install_final_replies()
     serve()
 
