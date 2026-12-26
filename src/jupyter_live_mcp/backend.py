@@ -99,6 +99,11 @@ class BackendConnection:
         """A failed current epoch must not admit backend work."""
         return self._epoch != 0 and self._epoch == self._lost_epoch
 
+    @property
+    def ready(self) -> bool:
+        """Expose a tool surface only for the initialized, nonclosing live epoch."""
+        return self._session is not None and not self.transport_lost and not self._closing
+
     def failed_epoch(self, epoch: int) -> bool:
         """Only the same failed epoch is eligible for lifecycle retirement."""
         return self.transport_lost and self._epoch == epoch
@@ -227,6 +232,9 @@ class BackendConnection:
             raise RuntimeError(message)
         if session is None:
             message = "Select an environment and call start_session first."
+            raise RuntimeError(message)
+        if not any(tool.name == name for tool in self.tools):
+            message = "The active notebook backend does not advertise this operation."
             raise RuntimeError(message)
         epoch = self._epoch
         if not self._active:

@@ -36,7 +36,7 @@ from jupyter_live_mcp.daemon_control import (
     server_challenge,
 )
 from jupyter_live_mcp.environments import connection_working_dir
-from jupyter_live_mcp.server import server
+from jupyter_live_mcp.server import create_server
 from jupyter_live_mcp.session_registry import SessionLease
 
 IDLE_SECONDS = 900.0
@@ -190,7 +190,8 @@ class Daemon:
     async def _serve_connection(
         self, stream: anyio.abc.SocketStream, buffered: BufferedByteReceiveStream
     ) -> None:
-        """Adapt newline-delimited bytes to the existing official SDK server."""
+        """Adapt one authenticated relay to its own official SDK server."""
+        server = create_server()
         incoming_send, incoming = anyio.create_memory_object_stream[SessionMessage | Exception](0)
         outgoing, outgoing_receive = anyio.create_memory_object_stream[SessionMessage](0)
 
