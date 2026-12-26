@@ -1,5 +1,5 @@
 # Copyright (c) 2026 jlee-ax
-"""Private existing-room read adapter in the pinned managed Jupyter interpreter.
+"""Private existing-room adapter in the pinned managed Jupyter interpreter.
 
 The controller loads these exact shipped bytes, not a package installed into
 the selected environment. Only the inspected optional runtime boundary below
@@ -10,7 +10,7 @@ a document/kernel WebSocket.
 from __future__ import annotations
 
 # Exact pinned DocumentRoom private fields are the audited existing-room route;
-# no get_room/start_room, document mutation or general private API access.
+# only explicit revision-checked edits may mutate an existing room.
 # ruff: noqa: SLF001
 # pyright: reportPrivateUsage=false
 import atexit
@@ -49,6 +49,7 @@ if TYPE_CHECKING:
         Map,
         Text,
         YDocExtension,
+        _CellEvent,
         authenticated,
         authorized,
         format_TSV,
@@ -487,6 +488,316 @@ def _read_cell(
     return result
 
 
+_MAX_REVISIONS = 64
+_MAX_EDIT = 512 * 1024
+
+
+class _ConflictError(RuntimeError):
+    """A condition failed before the first write."""
+
+
+class _Revision:
+    """Watch one cell or the entire layout, including edits followed by undo."""
+
+    def __init__(self, handle: str, cells: Array, index: int | None) -> None:
+        self.handle: str = handle
+        self.index: int | None = index
+        self.dirty: bool = False
+        self.cells: Array = cells
+        self.fingerprint: bytes = _fingerprint(cells, index)
+        self.output_only: bool = False
+        self._subscription: object = cells.observe_deep(self._changed)
+
+    def _changed(self, events: list[_CellEvent]) -> None:
+        # Array events have an empty path. Never follow a stale numeric index.
+        if self.index is None or any(not e.path or e.path[0] == self.index for e in events):
+            self.dirty = True
+
+    def close(self) -> None:
+        self.cells.unobserve(self._subscription)
+
+
+def _source_text(value: object) -> str:
+    if not isinstance(value, str) or len(value.encode()) > _MAX_EDIT:
+        raise _ConflictError
+    return value
+
+
+def _index(value: object, count: int) -> int:
+    return _int(value, count - 1)
+
+
+def _target(cells: Array, index: int) -> Map:
+    cell = cells[index]
+    if not isinstance(cell, Map) or cell.get("execution_state") not in (None, "idle"):
+        raise _ConflictError
+    return cell
+
+
+def _inspect_cells(cells: Array, index: int | None) -> list[JsonValue]:
+    if len(cells) > _MAX_CELLS:
+        raise _ConflictError
+    ids: set[str] = set()
+    budget = _Budget()
+    result: list[JsonValue] = []
+    for i in range(len(cells)):
+        cell = cells[i]
+        if not isinstance(cell, Map):
+            raise _ConflictError
+        identity = _string(cell.get("id"), 64)
+        if identity in ids:
+            raise _ConflictError
+        ids.add(identity)
+        if index is not None and index != i:
+            continue
+        value = budget.copy(_target(cells, i))
+        if not isinstance(value, dict) or not isinstance(value.get("source"), str):
+            raise _ConflictError
+        result.append(value)
+    return result
+
+
+def _fingerprint(cells: Array, index: int | None) -> bytes:
+    # Independently recheck ID, source, outputs and metadata at the write boundary.
+    raw = json.dumps(_inspect_cells(cells, index), sort_keys=True, allow_nan=False)
+    return hashlib.sha256(raw.encode()).digest()
+
+
+def _change_source(cell: Map, action: str, args: dict[str, object]) -> None:
+    text = cell.get("source")
+    if not isinstance(text, Text) or len(text) > _MAX_EDIT:
+        raise _ConflictError
+    current = str(text)
+    if action == "overwrite_cell_source":
+        updated = _source_text(args.get("cell_source"))
+    else:
+        old = _string(args.get("old_string"), _MAX_EDIT)
+        new = _source_text(args.get("new_string"))
+        count = current.count(old)
+        if not count or (count != 1 and not _bool(args.get("replace_all", False))):
+            raise _ConflictError
+        if len(current) + count * (len(new) - len(old)) > _MAX_EDIT:
+            raise _ConflictError
+        updated = _source_text(current.replace(old, new))
+    if current != updated:
+        with text.doc.transaction():
+            text.clear()
+            if updated:
+                text.insert(0, updated)
+
+
+_MAX_SAFE_INTEGER = 2**53 - 1
+
+
+def _check_output(value: JsonValue) -> None:
+    # An overflow while integrating a nested map is not rolled back by
+    # pycrdt. Validate before clearing any previously displayed outputs.
+    if isinstance(value, dict):
+        for child in value.values():
+            _check_output(child)
+    elif isinstance(value, list):
+        for child in value:
+            _check_output(child)
+    elif isinstance(value, int) and abs(value) > _MAX_SAFE_INTEGER:
+        raise _ConflictError
+
+
+def _clear_or_publish(cell: Map, action: str, args: dict[str, object]) -> None:
+    if cell.get("cell_type") != "code":
+        raise _ConflictError
+    values: list[Map] = []
+    count: int | None = None
+    if action == "publish":
+        count = _int(args.get("execution_count"), _MAX_SAFE_INTEGER)
+        raw = _Budget().copy(args.get("outputs"))
+        _check_output(raw)
+        if not isinstance(raw, list):
+            raise _ConflictError
+        for item in raw:
+            if not isinstance(item, dict):
+                raise _ConflictError
+            output: dict[str, object] = dict(item)
+            kind = output.get("output_type")
+            if kind == "stream":
+                output["text"] = Text(_source_text(output.get("text")))
+            elif kind not in {"execute_result", "display_data", "error"}:
+                raise _ConflictError
+            values.append(Map(output))
+    # Open JupyterLab clients hold the actual shared output array. Replacing
+    # the map entry would detach their listeners until the document reopens.
+    outputs = cell.get("outputs")
+    if not isinstance(outputs, Array):
+        raise _ConflictError
+    with cell.doc.transaction():
+        outputs.clear()
+        if values:
+            outputs.extend(values)
+        cell["execution_count"] = count
+
+
+def _delete_cells(cells: Array, args: dict[str, object]) -> dict[str, JsonValue]:
+    supplied = args.get("cell_indices")
+    if not isinstance(supplied, list):
+        raise _ConflictError
+    raw = cast("list[object]", supplied)
+    if not raw or len(raw) > len(cells):
+        raise _ConflictError
+    indices = sorted({_index(i, len(cells)) for i in raw}, reverse=True)
+    if len(indices) != len(raw):
+        raise _ConflictError
+    result: dict[str, JsonValue] = {"deleted": list(reversed(indices))}
+    if _bool(args.get("include_source", True)):
+        budget = _Budget()
+        result["sources"] = [
+            budget.copy(_target(cells, i).get("source")) for i in reversed(indices)
+        ]
+    with cells.doc.transaction():
+        for index in indices:
+            del cells[index]
+    return result
+
+
+def _change_structure(
+    room: DocumentRoom, action: str, args: dict[str, object]
+) -> dict[str, JsonValue]:
+    doc = room._document
+    cells = doc.ycells
+    if action == "delete_cell":
+        return _delete_cells(cells, args)
+    if action == "move_cell":
+        start = _index(args.get("source_index"), len(cells))
+        end = _index(args.get("target_index"), len(cells))
+        value = _Budget().copy(_target(cells, start))
+        if not isinstance(value, dict):
+            raise _ConflictError
+        if start != end:
+            moved = doc.create_ycell(value)
+            with cells.doc.transaction():
+                del cells[start]
+                cells.insert(end, moved)
+        return {"cell_id": value["id"], "cell_index": end}
+    if action not in {"insert_cell", "insert_execute_code_cell"} or len(cells) >= _MAX_CELLS:
+        raise _ConflictError
+    where = args.get("cell_index")
+    pos = len(cells) if where == -1 and type(where) is int else _int(where, len(cells))
+    kind = "code" if action == "insert_execute_code_cell" else _string(args.get("cell_type"))
+    if kind not in {"code", "markdown"}:
+        raise _ConflictError
+    data: dict[str, JsonValue] = {
+        "id": secrets.token_hex(16),
+        "cell_type": kind,
+        "metadata": {},
+        "source": _source_text(args.get("cell_source")),
+    }
+    if kind == "code":
+        data.update(outputs=[], execution_count=None)
+    cells.insert(pos, doc.create_ycell(data))
+    return {"cell_id": data["id"], "cell_index": pos}
+
+
+def _snapshot_cells(cells: Array, index: int | None, args: dict[str, object]) -> list[JsonValue]:
+    # The proof covers the full contents, including suppressed outputs. Only
+    # the caller's projection may enter the reply and operation journal.
+    if index is None and (_int(args.get("start_index", 0)) or _int(args.get("limit", 0))):
+        raise _ConflictError
+    include = index is not None and _bool(args.get("include_outputs", True))
+    brief = index is None and args.get("response_format", "brief") == "brief"
+    snapshot = _inspect_cells(cells, index)
+    for item in snapshot:
+        if not isinstance(item, dict) or not isinstance(source := item.get("source"), str):
+            raise _ConflictError
+        if not include:
+            _ = item.pop("outputs", None)
+        if brief:
+            item["source"] = source.partition("\n")[0]
+    return snapshot
+
+
+class _Revisions:
+    """Bounded watches owned by existing verified room bindings."""
+
+    def __init__(self) -> None:
+        self._live: dict[str, _Revision] = {}
+
+    def prune(self, bindings: dict[str, _Binding]) -> None:
+        for token, rev in tuple(self._live.items()):
+            if rev.dirty or rev.handle not in bindings:
+                self._live.pop(token).close()
+
+    def _issue(self, handle: str, cells: Array, index: int | None, *, output: bool = False) -> str:
+        if len(self._live) >= _MAX_REVISIONS:
+            self._live.pop(next(iter(self._live))).close()
+        token = secrets.token_hex(16)
+        rev = _Revision(handle, cells, index)
+        rev.output_only = output
+        self._live[token] = rev
+        return token
+
+    def _claim(self, handle: str, cells: Array, action: str, args: dict[str, object]) -> int | None:
+        token = _string(args.get("expected_revision"), 32)
+        rev = self._live.get(token)
+        layout = action in {"insert_cell", "delete_cell", "move_cell", "insert_execute_code_cell"}
+        if (
+            rev is None
+            or layout != (rev.index is None)
+            or rev.dirty
+            or rev.handle != handle
+            or rev.cells is not cells
+            or rev.output_only != (action == "publish")
+            or rev.fingerprint != _fingerprint(cells, rev.index)
+        ):
+            raise _ConflictError
+        self._live.pop(token).close()
+        return rev.index
+
+    def apply(
+        self,
+        room: DocumentRoom,
+        handle: str,
+        action: str,
+        args: dict[str, object],
+    ) -> dict[str, JsonValue]:
+        """Check and apply synchronously on the room event loop, without an await."""
+        cells = room._document.ycells
+        if action == "peers":
+            return {"shared": bool(room.clients)}
+        if action in {"read_cell", "read_notebook"}:
+            index = _index(args.get("cell_index"), len(cells)) if action == "read_cell" else None
+            snapshot = _snapshot_cells(cells, index, args)
+            return {
+                "cells": snapshot,
+                "cell_index": index,
+                "revision": self._issue(handle, cells, index),
+            }
+        index = self._claim(handle, cells, action, args)
+        if index is None:
+            result = _change_structure(room, action, args)
+            if action != "insert_execute_code_cell":
+                return result
+            index = _index(result["cell_index"], len(cells))
+        elif _index(args.get("cell_index"), len(cells)) != index:
+            raise _ConflictError
+        cell = _target(cells, index)
+        identity = _string(cell.get("id"), 64)
+        if action in {"edit_cell_source", "overwrite_cell_source"}:
+            _change_source(cell, action, args)
+        elif action in {"clear_cell_output", "publish"}:
+            _clear_or_publish(cell, action, args)
+        elif action in {"execute_cell", "insert_execute_code_cell"}:
+            if cell.get("cell_type") != "code":
+                raise _ConflictError
+            source = _Budget().copy(cell.get("source"))
+            return {
+                "cell_id": identity,
+                "cell_index": index,
+                "source": _source_text(source),
+                "revision": self._issue(handle, cells, index, output=True),
+            }
+        else:
+            raise _ConflictError
+        return {"cell_id": identity, "cell_index": index}
+
+
 class _Adapter:
     def __init__(self, app: _App) -> None:
         self.app: _App = app
@@ -496,6 +807,7 @@ class _Adapter:
         )
         self.owner_digest: str | None = None
         self.bindings: dict[str, _Binding] = {}
+        self.revisions: _Revisions = _Revisions()
 
     def _manager(self) -> ArbitraryFileIdManager:
         if not self.authority.mapping_available:
@@ -628,6 +940,7 @@ class _Adapter:
         digest = hashlib.sha256(original).hexdigest()
         if digest != self.owner_digest:
             self.bindings.clear()
+            self.revisions.prune(self.bindings)
             self.owner_digest = digest
         state = cast(
             "dict[str, object]",
@@ -659,6 +972,8 @@ class _Adapter:
         for handle, binding in tuple(self.bindings.items()):
             if binding.proof.revoked:
                 _ = self.bindings.pop(handle, None)
+
+        self.revisions.prune(self.bindings)
 
     def _bind(self, body: dict[str, object], owner: _Owner) -> dict[str, JsonValue]:
         self._purge_revoked()
@@ -696,6 +1011,18 @@ class _Adapter:
             raise _UnavailableError
         return room, path
 
+    def edit(self, body: dict[str, object], owner: _Owner) -> dict[str, JsonValue]:
+        if set(body) != {"op", "handle", "path", "args"} or not isinstance(body["args"], dict):
+            raise _ConflictError
+        self._purge_revoked()
+        handle = _string(body["handle"], 64)
+        room, path = self._selected(handle, owner)
+        if path != body["path"]:
+            raise _ConflictError
+        return self.revisions.apply(
+            room, handle, _string(body["op"], 64), cast("dict[str, object]", body["args"])
+        )
+
     def request(self, body: dict[str, object], owner: _Owner) -> dict[str, JsonValue]:
         operation = body.get("op")
         if operation == "bind":
@@ -706,6 +1033,7 @@ class _Adapter:
             return {"path": path, "file_id": self.bindings[handle].file_id}
         if operation == "revoke" and set(body) == {"op", "handle"}:
             _ = self.bindings.pop(handle, None)
+            self.revisions.prune(self.bindings)
             return {"revoked": True}
         if operation == "read_notebook" and set(body) == {
             "op",
@@ -755,6 +1083,7 @@ class _Adapter:
 
     def close(self) -> None:
         self.bindings.clear()
+        self.revisions.prune(self.bindings)
         self.authority.close()
 
 
@@ -771,17 +1100,22 @@ class _Handler(APIHandler):
         try:
             capability = self.request.headers.get(_OWNER_HEADER, "")
             owner = state.owner(capability)
-            if len(self.request.body) > _MAX_REQUEST:
+            editing = type(self) is _EditHandler
+            if len(self.request.body) > (_MAX_EDIT if editing else _MAX_REQUEST):
                 raise _UnavailableError
             supplied = cast("object", json.loads(self.request.body, object_pairs_hook=_object))
             if not isinstance(supplied, dict):
                 raise _UnavailableError
             body = cast("dict[str, object]", supplied)
-            response = state.request(body, owner)
+            response: dict[str, JsonValue] = (
+                state.edit(body, owner) if editing else state.request(body, owner)
+            )
             if state.owner(capability) != owner:
                 raise _UnavailableError
             if len(json.dumps(response, ensure_ascii=False).encode()) > _MAX_RESPONSE:
                 raise _UnavailableError
+        except _ConflictError:
+            response = {"conflict": True}
         except (
             RuntimeError,
             OSError,
@@ -793,6 +1127,10 @@ class _Handler(APIHandler):
         ):
             raise HTTPError(409, "Document continuity is unverified") from None
         self.finish(response)
+
+
+class _EditHandler(_Handler):
+    """Only this explicitly registered route accepts revision-checked writes."""
 
 
 def _load_jupyter_server_extension(serverapp: _App) -> None:  # pyright: ignore[reportUnusedFunction]
@@ -810,7 +1148,13 @@ def _load_jupyter_server_extension(serverapp: _App) -> None:  # pyright: ignore[
     serverapp.event_logger.add_modifier(schema_id=_EVENT_SCHEMA, modifier=adapter.event)
     serverapp.event_logger.add_listener(schema_id=_EVENT_SCHEMA, listener=adapter.observe)
     base = _string(serverapp.web_app.settings.get("base_url"))
-    serverapp.web_app.add_handlers(".*$", [(url_path_join(base, _ROUTE), _Handler)])
+    serverapp.web_app.add_handlers(
+        ".*$",
+        [
+            (url_path_join(base, _ROUTE), _Handler),
+            (url_path_join(base, _ROUTE, "edits"), _EditHandler),
+        ],
+    )
     _ = atexit.register(adapter.close)
 
 
