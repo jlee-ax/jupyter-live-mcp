@@ -38,6 +38,7 @@ from jupyter_live_mcp.daemon_control import (
 from jupyter_live_mcp.environments import connection_working_dir
 from jupyter_live_mcp.server import create_server
 from jupyter_live_mcp.session_registry import SessionLease
+from jupyter_live_mcp.shared_sessions import SessionPool
 
 IDLE_SECONDS = 900.0
 MAX_FRAME = 64 * 1024 * 1024
@@ -61,6 +62,7 @@ class Daemon:
         self.accepting: bool = True
         self.lock: anyio.Lock = anyio.Lock()
         self.shutdown: anyio.Event = anyio.Event()
+        self.sessions: SessionPool = SessionPool()
         self.capacity: anyio.Semaphore = anyio.Semaphore(MAX_CLIENTS)
 
     def reply(self, *, ok: bool, code: Code) -> HelloReply:
@@ -77,6 +79,7 @@ class Daemon:
         """Never shut down a daemon while an authenticated connection is active."""
         while True:
             await anyio.sleep(min(1.0, self.idle_seconds))
+            await self.sessions.expire(self.idle_seconds)
             async with self.lock:
                 if self.active == 0 and anyio.current_time() - self.last_idle >= self.idle_seconds:
                     self.accepting = False
@@ -191,7 +194,7 @@ class Daemon:
         self, stream: anyio.abc.SocketStream, buffered: BufferedByteReceiveStream
     ) -> None:
         """Adapt one authenticated relay to its own official SDK server."""
-        server = create_server()
+        server = create_server(self.sessions)
         incoming_send, incoming = anyio.create_memory_object_stream[SessionMessage | Exception](0)
         outgoing, outgoing_receive = anyio.create_memory_object_stream[SessionMessage](0)
 
@@ -257,11 +260,15 @@ async def run_daemon(epoch: str) -> None:
             token = secrets.token_urlsafe(32)
             daemon = Daemon(endpoint, token)
             publish_endpoint(home, endpoint, token)
-            async with anyio.create_task_group() as tasks:
-                _ = tasks.start_soon(listener.serve, daemon.handle)
-                _ = tasks.start_soon(daemon.idle_monitor)
-                await daemon.shutdown.wait()
-                tasks.cancel_scope.cancel()
+            try:
+                async with anyio.create_task_group() as tasks:
+                    _ = tasks.start_soon(listener.serve, daemon.handle)
+                    _ = tasks.start_soon(daemon.idle_monitor)
+                    await daemon.shutdown.wait()
+                    tasks.cancel_scope.cancel()
+            finally:
+                with anyio.CancelScope(shield=True):
+                    await daemon.sessions.expire(0)
     finally:
         try:
             clear_endpoint(home, epoch)

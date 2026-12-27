@@ -30,13 +30,14 @@ codex mcp add jupyterLive -- jupyter-live-mcp serve
 ```mermaid
 flowchart TB
     User["User"]
-    subgraph Host["Codex host"]
-        Codex["MCP client"]
+    subgraph Host["Codex hosts"]
+        Codex["Desktop plugin / CLI<br/>Independent MCP connections"]
         Browser["JupyterLab browsers<br/>Independent RTC clients"]
     end
     subgraph ToolEnv["uv-managed tool environment"]
         Relay["Optional authenticated relay / daemon<br/>Private endpoint / capability<br/>Preloaded imports"]
         Controller["MCP Server / Controller per connection<br/>Own tool cache / bounded notifier<br/>Environment, session, notebook routing"]
+        Pool["Opt-in shared session<br/>One lease per verified kernel<br/>FIFO per session"]
         Supervisor["Backend loss supervisor<br/>Fence, drain, verify optional reconnect"]
         Receipts["Opt-in receipt state machine<br/>Known UID / UNKNOWN"]
         Documents["Bound document candidates<br/>Typed alias / owner / backend epoch"]
@@ -46,13 +47,14 @@ flowchart TB
         State["Saved registry, token, config<br/>Kernel connection file / lease"]
         Ledger["Bounded SQLite receipt ledger<br/>UUID, generation, UID, result"]
         Operations["Opt-in notebook operations<br/>UUID / result / UNKNOWN"]
-        Owner["Optional document owner fence<br/>Capability / process lock / actual lease"]
+        Queue["Private code queue<br/>Order / UUID / request fingerprint<br/>State / bounded result"]
+        Owner["Document owner lock<br/>Additional lock per shared host"]
     end
     subgraph AnalysisEnv["Selected Python environment"]
-        Backend["Datalayer MCP backend<br/>Selection / snapshot execution"]
+        Backend["Datalayer MCP backend per host<br/>Selection / snapshot execution"]
         Server["JupyterLab / Jupyter Server<br/>Authenticated loopback"]
         Probe["Signed native generation<br/>Receipt-only control probe"]
-        Profile["Optional managed source profile<br/>Physical source / file ID / YDoc room<br/>Fault latch; existing room only"]
+        Profile["Optional managed source profile<br/>Physical source / file ID / YDoc room<br/>Existing verified room only"]
         Kernel["Python kernel"]
     end
     Project["Project .ipynb files"]
@@ -63,6 +65,10 @@ flowchart TB
     Codex <-->|"Optional MCP / stdio"| Relay
     Relay <-->|"Per-connection MCP / notifications"| Controller
     Codex -->|"Clean URL / token-file path"| Browser
+    Controller <-->|"Shared start or attach"| Pool
+    Pool <-->|"Verified session lease"| State
+    Pool <-->|"Admit / cancel / claim / settle"| Queue
+    Controller -->|"Read queued results"| Queue
 
     Controller <-->|"MCP / stdio<br/>Tools or checked source"| Backend
     Backend -.->|"Optional completed reply copy<br/>Same request, no replay"| Controller
@@ -87,7 +93,7 @@ flowchart TB
     State -->|"Kernel connection metadata"| Probe
     Probe <-->|"Signed ZeroMQ, no new WS"| Kernel
 
-    Controller <-->|"Selection / lease"| State
+    Controller <-->|"Exclusive selection / lease"| State
     Server <-->|"Config / token / connection"| State
     Controller -->|"Managed profile setup / fencing"| Owner
     Owner -->|"Private owner verification"| Profile
@@ -125,7 +131,7 @@ flowchart TB
 
 ## 선택형 상시 컨트롤러
 
-선택형 컨트롤러 데몬은 MCP 연결 사이에 도구 환경을 미리 로드해 유지하며 POSIX 비공개 상태 디렉터리가 필요합니다. Linux 환경에서 검증합니다. 기본값은 기존의 직접 실행인 `serve`입니다. 새 MCP 등록에 상시 모드를 사용하려면 다음과 같이 설정합니다.
+선택형 컨트롤러 데몬은 MCP 연결 사이에 도구 환경을 미리 로드해 유지하며 POSIX 비공개 상태 디렉터리가 필요합니다. 기본값은 기존의 직접 실행인 `serve`입니다. 새 MCP 등록에 상시 모드를 사용하려면 다음과 같이 설정합니다.
 
 ```sh
 codex mcp add jupyterLive -- jupyter-live-mcp serve --persistent
@@ -133,7 +139,31 @@ jupyter-live-mcp daemon-status
 jupyter-live-mcp stop-daemon
 ```
 
-릴레이와 데몬은 비공개 인증값 자체를 전송하지 않고 루프백에서 상호 인증한 뒤 프로젝트 및 MCP 데이터를 교환합니다. 동일한 도구 인터프리터·소스 버전·상속된 도구 환경(셸 내부 상태 변수 제외)에서만 데몬을 재사용합니다. 각 연결은 릴레이의 작업 디렉터리를 사용하며 데몬 프로세스 전체의 작업 디렉터리는 변경하지 않습니다. 도구 환경이나 코드 버전이 달라지면 직접 `serve`를 실행하거나 연결이 없는 데몬을 명시적으로 종료한 뒤 재연결해야 합니다. `stop-daemon`은 연결된 클라이언트가 있으면 종료를 거부하며, 데몬 자체는 15분간 연결이 없으면 자동 종료됩니다. 어느 경우에도 Jupyter 서버나 커널은 종료되지 않습니다. 재연결 시에는 기존과 같이 검증된 세션을 명시적으로 선택해야 합니다. 데몬은 도구 모듈을 미리 로드하며 SDK Server나 도구 검증 캐시를 공유하지 않습니다. 인증된 릴레이마다 독립적인 Server, 컨트롤러, 검증 캐시와 알림 작업을 생성하며 MCP 백엔드 수명도 각 연결에 따릅니다. 미리 로드하는 기능 자체는 실행 중인 일반 요청을 영속적으로 보존하지 않습니다. 선택형 실행 영수증은 별도의 기능입니다. Windows에서는 기존 직접 `serve`를 사용합니다.
+릴레이와 데몬은 비공개 인증값 자체를 전송하지 않고 루프백에서 상호 인증한 뒤 프로젝트 및 MCP 데이터를 교환합니다. 동일한 도구 인터프리터·소스 버전·상속된 도구 환경(셸 내부 상태 변수 제외)에서만 데몬을 재사용합니다. 각 연결은 릴레이의 작업 디렉터리를 사용하며 데몬 프로세스 전체의 작업 디렉터리는 변경하지 않습니다. 도구 환경이나 코드 버전이 달라지면 직접 `serve`를 실행하거나 연결이 없는 데몬을 명시적으로 종료한 뒤 재연결해야 합니다. `stop-daemon`은 연결된 클라이언트가 있으면 종료를 거부하며, 데몬 자체는 15분간 연결이 없으면 자동 종료됩니다. 어느 경우에도 Jupyter 서버나 커널은 종료되지 않습니다. 재연결 시에는 기존과 같이 검증된 세션을 명시적으로 선택해야 합니다. Windows에서는 직접 실행하는 `serve`를 사용하세요.
+
+### 여러 호스트에서 같은 커널 사용하기
+
+공유한 호스트는 **변수, 파일, 실행 결과**를 함께 사용합니다. 같은 작업을 맡겨도 되는 클라이언트끼리만 연결하세요. 각 호스트는 노트북 별칭과 문서 연결, 도구 목록, 알림을 따로 관리합니다. 세션의 배타적 잠금은 데몬 하나가 보유합니다. 기본값은 단독 연결입니다.
+
+1. 두 클라이언트를 같은 도구 환경에서 `serve --persistent`로 등록합니다. 사용자가 프로젝트와 Python을 고르면 첫 클라이언트에서 `start_session(project=…, python_path=…, shared=true)`를 호출합니다. 반환된 `state_dir`를 보관하세요.
+2. 다른 클라이언트에서 `attach_session(state_dir=…, project=…, python_path=…, shared=true)`를 호출합니다. 프로젝트, 인터프리터, 환경과 실제 커널 세대가 일치해야 합니다. `session_info`의 구조화된 응답에서 `shared`와 접속 수 `attached_hosts`를 확인하고 도구 목록을 갱신하세요.
+3. **각 호스트에서** `use_notebook`으로 문서를 선택하고 첫 편집부터 위의 셀 버전 확인 절차를 따릅니다. 공유 세션에서는 읽을 때도 커널 세대를 확인합니다. 확인에 실패하면 다시 선택해야 할 수 있습니다. 한 호스트가 종료돼도 다른 호스트의 문서 연결은 유지됩니다.
+4. 작업에서 나갈 때는 `detach_session`을 사용합니다. 세션 종료와 커널 재시작은 마지막 한 호스트만 할 수 있습니다. 연결이 갑자기 끊기면 데몬이 마지막 잠금을 최대 15분간 보유할 수 있습니다. 마지막 호스트가 명시적으로 연결을 해제하면 바로 반환합니다. 돌아올 때는 다시 `shared=true`로 연결합니다. 데몬이 재시작해도 같은 커널이 살아 있으면 검증 후 연결할 수 있습니다. 사라진 커널 메모리는 복구할 수 없습니다.
+
+### 커널 코드 실행을 예약하고 결과 회수하기
+
+같은 세션의 작업은 한 번에 하나씩 처리합니다. 다른 세션은 병렬로 실행할 수 있습니다. 대기 순서는 `queue_execution`에서만 저장합니다. 셀을 변경하거나 노트북에 출력을 반영하려면 기존 노트북 도구를 사용하세요.
+
+| 할 일 | 호출과 결과 |
+| --- | --- |
+| 접수 | 새 UUID를 만들고 선택한 공유 세션에서 `queue_execution(operation_id=…, code=…)`를 호출합니다. ID, 원래 입력과 `state_dir`를 보관하세요. 첫 응답의 `WAITING`은 접수가 기록됐다는 뜻입니다. |
+| 진행 확인 | `list_execution_receipts(state_dir=…, kind="queued")`로 접수 순서를 봅니다. 개별 결과는 `read_execution_receipt(state_dir=…, operation_id=…, kind="queued")`로 읽습니다. 연결이 종료된 뒤에도 비공개 로컬 기록을 조회할 수 있습니다. |
+| 취소 | `cancel_queued_execution(operation_id=…)`을 호출하고 반환 상태를 확인하세요. `WAITING`과 `PAUSED`만 `CANCELLED`로 바뀝니다. 실행 중인 커널은 중단하지 않습니다. |
+| 중단 후 재개 | 먼저 기존 기록을 확인합니다. 새 소유자가 공유 세션을 검증하고 연결하면 이전의 미결 `RUNNING`은 `UNKNOWN`, 전송하지 않은 작업은 `PAUSED`가 됩니다. 가장 앞선 일시 정지 작업부터 **기존 ID와 같은 코드**로 다시 접수하거나 취소하세요. |
+
+`RUNNING`부터는 실행이 이미 이뤄졌을 수 있습니다. `RETURNED`와 `ERROR`는 도구 응답 상태입니다. Python 오류는 응답 본문에서도 확인하세요. `UNKNOWN`이면 실제 효과가 있었을 수 있습니다. 전송 이후 동일 요청을 다시 접수하면 기존 기록을 반환합니다. 도구나 세션, ID를 바꾸면 별개 요청으로 처리돼 작업이 중복될 수 있습니다.
+
+대기열은 별도의 비공개 SQLite 파일에 요청 지문, 순서와 제한된 결과를 기록합니다. 대기 중인 소스 원문은 저장하지 않으므로 미전송 작업을 재개하려면 원래 입력을 보관하세요. 세션당 최대 256건을 접수합니다. 인코딩한 요청과 보관 가능한 응답은 각각 최대 256 KiB입니다. 출력에는 민감한 내용이 포함될 수 있습니다. 응답이 한도를 넘거나 세션 인증값을 포함하면 `output_omitted`를 확인하세요.
 
 ## Python 환경
 
@@ -201,7 +231,7 @@ POSIX에서는 노트북 도구 17개에서 각각 고유한 UUID를 `operation_
 
 ## 환경·세션·영수증 관리 도구
 
-환경 선택 전, 연결 해제 후 또는 백엔드 장애 시에도 관리·영수증 도구는 목록에 남습니다. 일반 노트북 도구는 선택한 환경과 정상 백엔드가 검증될 때 제공합니다. 확인된 전송 장애가 감지되면 기존 호출을 정리하는 중에도 노트북 도구를 즉시 제외합니다. 정확한 장애 연결 종료 이후 기존 검증 후보가 남을 때만 기존 두 읽기 도구를 조건부로 유지하며, 마지막 후보가 철회되면 이 두 도구도 제외합니다. 기존 목록 캐시로 호출하더라도 사용할 수 없는 노트북 작업은 거부합니다. 명시적인 세션 작업 또는 자동 백엔드 정리로 실제 도구 목록의 변경이 확인되면 해당 초기화된 MCP 연결에만 표준 `notifications/tools/list_changed` 알림을 예약합니다. 평가된 도구 목록의 지문을 두 방식 모두 계산할 수 없으면 다음에 목록을 검증했을 때 정확히 무엇이 바뀌었는지 단정하지 않고 보수적인 갱신 알림을 한 번 예약합니다. 다른 연결에 전파하지 않습니다. 명시적인 세션 작업 또는 실제 제공 목록을 변경한 장애 이후 읽기 작업은 소유권 잠금을 해제한 뒤 관련 목록 갱신 처리가 끝나야 정상 응답이나 오류를 반환합니다. 자동 장애 감지는 독립적으로 알림을 예약하며, 같은 연결 안에서 도구 목록의 평가부터 반환까지 순차화해, 알림 대기가 뒤늦게 끝난 오래된 목록이 최신 SDK 검증 캐시를 덮어쓰지 않도록 합니다. 도구 목록을 평가할 때도 해당 평가에서 새로 예약된 목록 갱신 알림만 반환 전에 처리하며 SDK 검증 캐시의 신규 조회에도 적용됩니다. 동시에 진행 중인 앞선 목록 평가가 없다면 변경되지 않은 목록과 일반적인 캐시 조회에는 알림을 위한 추가 대기가 없습니다. 각 알림 전송은 제한된 시간 동안 수행하고 재시도하지 않습니다. 취소된 요청이나 그 이후의 독립적인 장애까지 그 응답 순서로 보장하지는 않습니다. 알림 전송 과정에서는 노트북 작업을 다시 실행하거나 새 백엔드를 시작하지 않습니다. 호스트 연결 종료, 전송 시간 초과 또는 클라이언트가 알림을 처리하지 않는 경우 전달이나 UI 갱신을 보장하지 않습니다. 필요하면 목록을 명시적으로 갱신합니다. 새 연결에서는 기존 세션을 명시적으로 검증해 연결해야 하며, 연결 실패를 새 세션 생성으로 바꾸지 않습니다.
+환경 선택 전, 연결 해제 후 또는 백엔드 장애 시에도 관리·영수증 도구는 목록에 남습니다. 일반 노트북 도구는 선택한 환경과 정상 백엔드가 검증될 때 제공합니다. 확인된 전송 장애가 감지되면 기존 호출을 정리하는 중에도 노트북 도구를 즉시 제외합니다. 정확한 장애 연결 종료 이후 기존 검증 후보가 남을 때만 기존 두 읽기 도구를 조건부로 유지하며, 마지막 후보가 철회되면 이 두 도구도 제외합니다. 기존 목록 캐시로 호출하더라도 사용할 수 없는 노트북 작업은 거부합니다. 명시적인 세션 작업 또는 자동 백엔드 정리로 실제 도구 목록의 변경이 확인되면 해당 초기화된 MCP 연결에만 표준 `notifications/tools/list_changed` 알림을 예약합니다. 평가된 도구 목록의 지문을 두 방식 모두 계산할 수 없으면 다음에 목록을 검증했을 때 정확히 무엇이 바뀌었는지 단정하지 않고 보수적인 갱신 알림을 한 번 예약합니다. 다른 연결에 전파하지 않습니다. 명시적인 세션 작업 또는 실제 제공 목록을 변경한 장애 이후 읽기 작업은 소유권 잠금을 해제한 뒤 관련 목록 갱신 처리가 끝나야 정상 응답이나 오류를 반환합니다. 자동 장애 감지는 독립적으로 알림을 예약하며, 같은 연결 안에서 도구 목록의 평가부터 반환까지 순차화해, 알림 대기가 뒤늦게 끝난 오래된 목록이 최신 SDK 검증 캐시를 덮어쓰지 않도록 합니다. 도구 목록을 평가할 때도 해당 평가에서 새로 예약된 목록 갱신 알림만 반환 전에 처리하며 SDK 검증 캐시의 신규 조회에도 적용됩니다. 동시에 진행 중인 앞선 목록 평가가 없다면 변경되지 않은 목록과 일반적인 캐시 조회에는 알림을 위한 추가 대기가 없습니다. 각 알림 전송은 제한된 시간 동안 수행하고 재시도하지 않습니다. 취소된 요청이나 그 이후의 독립적인 장애까지 그 응답 순서로 보장하지는 않습니다. 알림 전송 과정에서는 노트북 작업을 다시 실행하거나 새 백엔드를 시작하지 않습니다. 호스트 연결 종료, 전송 시간 초과 또는 클라이언트가 알림을 처리하지 않는 경우 전달이나 UI 갱신을 보장하지 않습니다. 필요하면 목록을 명시적으로 갱신합니다. 새 연결에서는 기존 세션을 명시적으로 검증해 연결해야 하며, 연결 실패를 새 세션 생성으로 바꾸지 않습니다. 대기열 접수와 취소는 공유 세션에서만 제공합니다.
 
 | 도구 | 입력 | 기능 |
 | --- | --- | --- |
@@ -209,20 +239,22 @@ POSIX에서는 노트북 도구 17개에서 각각 고유한 UUID를 `operation_
 | `inspect_environment` | `python_path` | 환경·의존성 검사 |
 | `create_environment` | `base_python`, `target_path` | 가상환경 생성 |
 | `install_dependencies` | `python_path` | 의존성 설치 |
-| `start_session` | `project`, `python_path`, `auto_reconnect` (선택) | 세션 시작 |
+| `start_session` | `project`, `python_path`, `shared`, `auto_reconnect` (선택) | 세션 시작 |
 | `session_info` | 없음 | 실행 환경·커널·접속 정보 조회 |
 | `list_preserved_sessions` | 없음 | 저장 세션 메타데이터 조회(실행 여부 미확인) |
-| `attach_session` | `state_dir`, `project`, `python_path`, `auto_reconnect` (선택) | 검증된 기존 커널 세대에 재연결 |
+| `attach_session` | `state_dir`, `project`, `python_path`, `shared`, `auto_reconnect` (선택) | 검증된 기존 커널 세대에 재연결 |
 | `detach_session` | 없음 | Jupyter를 유지하며 컨트롤러 연결 해제 |
 | `stop_session` | 없음 | 현재 세션 명시적 종료 |
 | `recover_receipt_storage` | `state_dir` | 쓰기 중단 후 분리된 저장소에서 배타적으로 수행하는 로컬 복구 |
+| `queue_execution` | `operation_id`, `code` | 공유 세션에서 코드 실행을 예약하거나 동일 요청의 기존 기록 확인 |
+| `cancel_queued_execution` | `operation_id` | 공유 세션에서 미전송 작업만 취소 |
 | `submit_tracked_code` | `operation_id`, `code` | 검증된 유휴 커널에서 선택형 영수증과 함께 코드 한 번 제출 |
 | `read_execution_receipt` | `state_dir`, `operation_id`, `kind` (선택) | 마지막 영속 기록을 순수 로컬 조회 |
 | `list_execution_receipts` | `state_dir`, `kind` (선택) | 순수 로컬 요약 목록 조회 |
 | `reconcile_execution` | `operation_id` | 선택된 검증 유휴 세션에서 알려진 큐 실행 관측 |
 | `reconcile_saved_execution` | `state_dir`, `project`, `python_path`, `operation_id` | 임시 배타적 소유권으로 노트북 백엔드 접속 없이 저장 UID 관측 |
 
-이 16개 관리·영수증 도구는 항상 목록에 나타나지만 각 작업에는 해당 상태와 사용자 승인이 필요합니다. 백엔드 연결 시 허용된 노트북 도구는 최대 17개입니다: `list_files`, `list_kernels`, `list_notebooks`, `use_notebook`, `unuse_notebook`, `read_notebook`, `insert_cell`, `overwrite_cell_source`, `edit_cell_source`, `execute_cell`, `insert_execute_code_cell`, `read_cell`, `delete_cell`, `clear_cell_output`, `move_cell`, `execute_code`, `restart_notebook`. 읽기 전용 5개는 `list_files`, `list_kernels`, `list_notebooks`, `read_notebook`, `read_cell`이며, 변경·실행에는 별도의 커널 세대 확인이 적용됩니다. 재시작은 사용자 요청 시에만 수행합니다.
+위 표에서 대기열 전용 두 도구를 제외한 관리·영수증 도구 16개는 항상 표시됩니다. 각 작업에는 해당 상태와 사용자 승인이 필요합니다. 공유 세션에 연결하면 `cancel_queued_execution`이 추가되고, `execute_code`를 사용할 수 있을 때 `queue_execution`이 표시됩니다. 백엔드가 제공하는 노트북 도구는 다음 17개까지입니다. `list_files`, `list_kernels`, `list_notebooks`, `use_notebook`, `unuse_notebook`, `read_notebook`, `insert_cell`, `overwrite_cell_source`, `edit_cell_source`, `execute_cell`, `insert_execute_code_cell`, `read_cell`, `delete_cell`, `clear_cell_output`, `move_cell`, `execute_code`, `restart_notebook`. 읽기 전용 5개는 `list_files`, `list_kernels`, `list_notebooks`, `read_notebook`, `read_cell`이며, 변경·실행에는 별도의 커널 세대 확인이 적용됩니다. 재시작은 사용자 요청 시에만 수행합니다.
 
 ## 개발 및 검증
 

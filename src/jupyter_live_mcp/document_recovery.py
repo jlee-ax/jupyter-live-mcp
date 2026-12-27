@@ -6,7 +6,9 @@ from __future__ import annotations
 import base64
 import binascii
 import json
+import logging
 import os
+import secrets
 from dataclasses import dataclass, field
 from http import HTTPStatus
 from pathlib import Path
@@ -26,6 +28,9 @@ from jupyter_live_mcp.document_profile import (
     DOCUMENT_OWNER_HEADER,
     DOCUMENT_PROFILE,
     DOCUMENT_ROUTE,
+    DocumentOwner,
+    new_document_owner,
+    revoke_document_owner,
 )
 from jupyter_live_mcp.document_provenance import (
     matching_identity,
@@ -258,8 +263,12 @@ def _read_content(raw: object) -> _ReadReply:
 class DocumentRecovery:
     """Keep read continuity scoped to the existing serialized selected owner."""
 
-    def __init__(self, runtime: SessionManager, backend: BackendConnection) -> None:
+    def __init__(
+        self, runtime: SessionManager, backend: BackendConnection, *, shared: bool = False
+    ) -> None:
         """Use the controller's lifetime and actual backend, never a new owner."""
+        self._shared: bool = shared
+        self._host: tuple[Path, DocumentOwner] | None = None
         self._runtime: SessionManager = runtime
         self._backend: BackendConnection = backend
         self._bound: dict[str, _BoundDocument] = {}
@@ -452,6 +461,22 @@ class DocumentRecovery:
             data["alias"] = prepared.name
         return data
 
+    def _capability(self, info: SessionInfo, parent: str) -> str:
+        # A scoped request also needs a live child lock. Older adapters will
+        # reject the combined value instead of silently issuing unscoped handles.
+        if not self._shared:
+            return parent
+        if self._host is None:
+            path = Path(info.state_dir) / ("document-host-" + secrets.token_hex(12))
+            path.mkdir(mode=0o700)
+            try:
+                self._host = path, new_document_owner(path)
+            except BaseException:
+                path.rmdir()
+                raise
+        path, owner = self._host
+        return ".".join((parent, path.name.removeprefix("document-host-"), owner.capability))
+
     async def _request(self, body: dict[str, JsonValue], *, editing: bool = False) -> object:
         info, owner = self._runtime.info, self._runtime.document_owner
         if (
@@ -474,7 +499,10 @@ class DocumentRecovery:
                         "POST",
                         DOCUMENT_ROUTE + ("/edits" if editing else ""),
                         json=body,
-                        headers={DOCUMENT_OWNER_HEADER: owner, "Accept-Encoding": "identity"},
+                        headers={
+                            DOCUMENT_OWNER_HEADER: self._capability(info, owner),
+                            "Accept-Encoding": "identity",
+                        },
                     ) as response,
                 ):
                     if response.status_code == HTTPStatus.CONFLICT:
@@ -550,7 +578,22 @@ class DocumentRecovery:
         for binding in bindings:
             binding.prepared.close()
         # One local capability transition, not N fallible server round trips.
-        if expected_owner is None or self._runtime.document_owner == expected_owner:
+        if self._shared:
+            if self._host is not None:
+                path, owner = self._host
+                self._host = None
+                try:
+                    revoke_document_owner(path, owner)
+                    path.rmdir()
+                except (OSError, SessionRuntimeError):
+                    if owner.descriptor is not None:
+                        # No proof of retirement. Do not admit another child.
+                        self._host = path, owner
+                        raise
+                    logging.getLogger(__name__).warning(
+                        "Host document lock released. Left unexpected directory contents intact."
+                    )
+        elif expected_owner is None or self._runtime.document_owner == expected_owner:
             self._runtime.revoke_document_capability(rotate=rotate)
 
     def suspend_manager(self, name: str, args: dict[str, JsonValue]) -> ManagerChange | None:

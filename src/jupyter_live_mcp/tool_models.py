@@ -39,6 +39,14 @@ class CreateInput(ToolInput):
 class StartInput(PythonInput):
     """Bind a user's interpreter choice to a project."""
 
+    shared: bool = Field(
+        default=False,
+        strict=True,
+        description=(
+            "Opt in to one verified session shared by multiple persistent relays. "
+            "Requires serve --persistent. Each attachment selects its own notebooks."
+        ),
+    )
     auto_reconnect: bool = Field(
         default=False,
         strict=True,
@@ -97,10 +105,10 @@ class TrackedListInput(ToolInput):
 class ReceiptLookup(TrackedReceiptInput):
     """Select a queue receipt or a notebook tool result."""
 
-    kind: Literal["snippet", "notebook"] = "snippet"
+    kind: Literal["snippet", "notebook", "queued"] = "snippet"
 
 
 class ReceiptListing(TrackedListInput):
     """Select the receipt collection without retrieving any outputs."""
 
-    kind: Literal["snippet", "notebook"] = "snippet"
+    kind: Literal["snippet", "notebook", "queued"] = "snippet"
