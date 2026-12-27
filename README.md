@@ -25,12 +25,14 @@ codex mcp add jupyterLive -- jupyter-live-mcp serve
 
 The controller runs in a dedicated tool environment managed by `uv`; JupyterLab, the notebook backend and kernel use the explicitly selected Python interpreter. Session selection and authenticated loopback access are separate from notebook operations. Each direct or authenticated relay connection has its own MCP Server instance, validation cache and controller. The supervisor retires a failed backend and can restore transport to the same verified kernel when enabled. A bounded sender notifies that host of tool inventory changes. Tracked snippet receipts are opt-in and stored separately from ordinary notebook execution. The optional managed document profile and typed selection observer retain a bounded candidate for ordinary read continuity after an exact backend retirement. Automatic restoration requires a fresh check of the original live document. `session_info` exposes a clean nonsecret URL and token-file path, not the credential; the host opens the browser when supported, not the MCP server.
 
+If a verified read loses its reply, the controller can finish that same call with one fresh read after rechecking the live document and kernel. When automatic reconnection or an operation ID is enabled, the managed worker can also send a private copy of a completed reply on the same MCP connection. Recovering a reply never runs the operation again. If neither reply arrives, edits and executions remain unconfirmed.
+
 ```mermaid
 flowchart TB
     User["User"]
     subgraph Host["Codex host"]
         Codex["MCP client"]
-        Browser["JupyterLab browser<br/>Host credential workflow"]
+        Browser["JupyterLab browsers<br/>Independent RTC clients"]
     end
     subgraph ToolEnv["uv-managed tool environment"]
         Relay["Optional authenticated relay / daemon<br/>Private endpoint / capability<br/>Preloaded imports"]
@@ -43,11 +45,11 @@ flowchart TB
     subgraph PrivateState["Private local state"]
         State["Saved registry, token, config<br/>Kernel connection file / lease"]
         Ledger["Bounded SQLite receipt ledger<br/>UUID, generation, UID, result"]
-        Operations["Opt-in notebook operations<br/>UUID / state / bounded response"]
+        Operations["Opt-in notebook operations<br/>UUID / result / UNKNOWN"]
         Owner["Optional document owner fence<br/>Capability / process lock / actual lease"]
     end
     subgraph AnalysisEnv["Selected Python environment"]
-        Backend["Datalayer MCP backend<br/>Optional verified selection adapter"]
+        Backend["Datalayer MCP backend<br/>Selection / snapshot execution"]
         Server["JupyterLab / Jupyter Server<br/>Authenticated loopback"]
         Probe["Signed native generation<br/>Receipt-only control probe"]
         Profile["Optional managed source profile<br/>Physical source / file ID / YDoc room<br/>Fault latch; existing room only"]
@@ -62,7 +64,8 @@ flowchart TB
     Relay <-->|"Per-connection MCP / notifications"| Controller
     Codex -->|"Clean URL / token-file path"| Browser
 
-    Controller <-->|"MCP / stdio"| Backend
+    Controller <-->|"MCP / stdio<br/>Tools or checked source"| Backend
+    Backend -.->|"Optional completed reply copy<br/>Same request, no replay"| Controller
     Controller <-->|"Start / stop / verified REST"| Server
     Browser <-->|"Independent HTTP / WS"| Server
     Backend <-->|"Authenticated HTTP / WS"| Server
@@ -70,9 +73,10 @@ flowchart TB
     Supervisor -->|"Retire / notify / opt-in reconnect"| Controller
     Supervisor -->|"Known UID observation only"| Receipts
     Supervisor -->|"Exact drained and closed epoch"| Documents
-    Controller <-->|"Explicit selection / ordinary bounded reads"| Documents
+    Controller <-->|"Select / verify / one fresh read"| Documents
     Documents <-->|"Confirm or restore verified aliases"| Backend
-    Documents <-->|"Verified existing-room metadata / read only"| Profile
+    Documents <-->|"Read recovery only"| Profile
+    Documents <-->|"Check revision / edit<br/>Publish outputs on match"| Profile
     Documents -->|"Same native generation"| Probe
     Documents -->|"Fence uncertain bound candidates"| Owner
     Controller <-->|"Claim / record / recover"| Operations
@@ -103,6 +107,21 @@ On a compatible managed POSIX runtime, startup can activate a verified private d
 An ordinary successful explicit notebook selection can establish a bounded candidate for later `read_notebook` and `read_cell` calls. The private typed observer confirms the actual cached alias, path, current pointer and selected kernel; normal upstream success text alone is not proof. Ordinary operations that may change the manager's current alias or cached kernel withhold affected candidates before forwarding and restore only previously verified evidence after an exact healthy typed postcondition. A surviving original kernel alone does not establish the current alias. Explicit restart, detach or stop invalidates old document authority.
 
 By default, on nested transport failure, all notebook admission is fenced until the exact failed child and accepted calls are fully retired. If a previously proved candidate remains, only the existing two ordinary read schemas become conditionally available on that same outer connection. Each request independently checks the selected owner, original physical identity, existing live room and unchanged idle kernel generation, before and after one bounded local read. It does not open a room, read a replacement disk document, open a new frontend, create a backend or kernel, replay execution or send input. A known busy generation check returns an unavailable result without trying a private read; after idle, the candidate may be verified again. A refused or ambiguous document proof is withdrawn, with the unaffected candidate retained only when its existing authority survives. There is no new public repair tool. The first synchronous SQLite mapping BUSY wait can still delay the server's RTC or receipt path even when the bounded document client has stopped waiting; no hard total server-latency guarantee is claimed.
+
+### Editing alongside JupyterLab
+
+Open the notebook in JupyterLab, then select it in Codex with `use_notebook`. The managed session must expose `for_edit` and verify the current live document and kernel. Read first and pass the returned `revision` as `expected_revision` on the next request.
+
+| Operation | Read first |
+| --- | --- |
+| Edit or overwrite source, clear output, or `execute_cell` | Use `read_cell(cell_index=0, for_edit=true)` for the target cell. With `include_outputs=false`, the check still covers the omitted outputs. |
+| Insert, delete, move, or `insert_execute_code_cell` | Use `read_notebook(notebook_name="analysis", for_edit=true, response_format="detailed")` for the whole layout. Omit pagination. This read excludes outputs. |
+
+At the point of change, the server checks the document, cell ID, position and contents. Edits to another cell can proceed independently. Structural changes require the full layout to match. Moving a cell or undoing an edit can invalidate an earlier revision. Revisions are single-use and the server holds up to 64 in memory. On `EDIT_CONFLICT`, read again and compare the user's changes. After a rename, switch to a clone or kernel restart, reselect the notebook and obtain a fresh revision.
+
+The worker executes the checked source once. The server checks the target again before applying the result. `OUTPUT_APPLIED` confirms publication. `OUTPUT_CONFLICT` means the target changed or the output could not be represented safely. `OUTPUT_UNVERIFIED` means publication could not be confirmed. Both errors retain the kernel result. When `executed=true`, avoid repeating the code to repair an output issue. If the outcome is `UNKNOWN`, inspect the kernel and notebook first.
+
+Once a revision is used or the controller detects a shared room before a write, subsequent cell changes and executions on this connection need a revision. If an ordinary `execute_cell` first detects sharing, it captures the current cell for that run. Use explicit revisions from the start of a collaboration. Checks cover changes that have reached the server. Unsent keystrokes, external kernel actions and ordinary unguarded calls remain outside that guarantee. Revision-based runs require non-streaming execution.
 
 ## Optional persistent controller
 
@@ -136,7 +155,7 @@ Dependencies are checked in the selected environment. Environment creation and p
 
 Jupyter, its kernels, and private saved session state remain after the MCP connection closes. Reconnection is explicit: call `list_preserved_sessions`, then `attach_session` with the selected state directory, project and Python interpreter. Attachment verifies the saved project, interpreter and package-version fingerprint, authenticated kernel ID and native kernel-process generation. It does not start a replacement on failure, interrupt a busy kernel, or restore a dead or restarted kernel's memory. Older records without a verified generation cannot be attached.
 
-Use `use_notebook` to select an existing notebook after attachment. Generation is checked before notebook mutations and execution; independent JupyterLab clients are not fenced, so their concurrent actions can still change the state. The package fingerprint is not a complete reproducibility snapshot. Generation verification uses the selected interpreter and the managed private kernel connection file for a signed loopback ZeroMQ request. It does not open another Jupyter Server WebSocket frontend or consume the existing browser's offline message buffer. If the private connection identity cannot be verified, the operation fails rather than falling back to a new frontend. The backend child is kept on the selected local Jupyter route instead of inheriting external runtime or document IDs or proxy routes. These checks are not a lock against an external client restarting the kernel between verification and execution.
+Use `use_notebook` to select an existing notebook after attachment. Generation is checked before notebook changes and execution. Other JupyterLab clients remain active, so use the cell revision checks above for concurrent editing. The package fingerprint is not a complete reproducibility snapshot. Generation verification uses the selected interpreter and the managed private kernel connection file for a signed loopback ZeroMQ request. It does not open another Jupyter Server WebSocket frontend or consume the existing browser's offline message buffer. If the private connection identity cannot be verified, the operation fails rather than falling back to a new frontend. The backend child is kept on the selected local Jupyter route instead of inheriting external runtime or document IDs or proxy routes. These checks are not a lock against an external client restarting the kernel between verification and execution.
 
 Use `detach_session` to release the controller without stopping Jupyter. Use `stop_session` to explicitly stop the selected runtime before changing environments. The standalone CLI lists readable saved metadata whose token marker exists (not proven health) and stops a selected detached session with authenticated loopback shutdown and status polling; its token is removed only after shutdown is confirmed.
 
