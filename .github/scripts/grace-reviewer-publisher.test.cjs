@@ -965,3 +965,68 @@ test('primary complete first page: even empty Link is not an absence of paginati
     {message:'REVIEWER_LIST_INCOMPLETE_TOKEN_REPOSITORIES'});
   assert.ok(revoked(f));assert.equal(f.posts.length,0);
 });
+
+function releaseReview(mode='routine'){
+  const f=fixture({packet:{mode}});
+  const evidence=require('./grace-release.test.cjs').releaseFixture();
+  f.pr.changed_files=C.RELEASE.count;
+  f.pr.body=evidence.pr.body.replace(evidence.newTree.sha,T).replace(evidence.manifest,C.RELEASE.manifest);
+  evidence.newTree.sha=T;
+  const fallback=f.get;
+  f.get=async path=>{
+    const sub=path.slice(ROOT.length);
+    if(sub==='/git/commits/'+B)return structuredClone(evidence.baseCommit);
+    if(sub==='/git/trees/'+evidence.oldTree.sha+'?recursive=1')return structuredClone(evidence.oldTree);
+    if(sub==='/git/trees/'+T+'?recursive=1')return structuredClone(evidence.newTree);
+    for(const [file,sha] of Object.entries(C.RELEASE.previous))
+      if(sub==='/contents/'+file+'?ref='+B)return {type:'file',sha};
+    return fallback(path);
+  };
+  return {f,evidence};
+}
+test('reviewer: exact release proof permits just the pinned package transition',async()=>{
+  const {f}=releaseReview();
+  assert.equal((await R.publish(f.ctx)).result,'PUBLISHED');
+  assert.equal(f.posts.length,1);
+  assert.ok(revoked(f));
+});
+for(const [label,mutate,error] of [
+  ['receipt changed',({f})=>f.pr.body=f.pr.body.replace(C.RELEASE.manifest,'4'.repeat(64)),'RELEASE_CANDIDATE_CHANGED'],
+  ['extra files',({f})=>f.pr.changed_files++,'CI_DEFINITION_OR_LOCK_CHANGED'],
+  ['stale parent',({evidence})=>evidence.baseCommit.parents[0].sha='1'.repeat(40),'RELEASE_BASE_INVALID'],
+  ['unreviewed blob',({evidence})=>evidence.newTree.tree.find(t=>t.path==='CHANGELOG.md').sha='8'.repeat(40),'MANIFEST_MISMATCH'],
+  ['missing checks',({f})=>f.runs[0].conclusion='failure',null],
+])test('reviewer: release rejects '+label+' before key access',async()=>{
+  const s=releaseReview();
+  mutate(s);
+  await assert.rejects(R.publish(s.f.ctx),error?{message:error}:undefined);
+  assert.equal(s.f.keyReads,0);
+  assert.equal(s.f.posts.length,0);
+});
+test('reviewer: setup mode cannot cross the two protected pin sets',async()=>{
+  const {f}=releaseReview('setup');
+  await check(f,'CI_DEFINITION_OR_LOCK_CHANGED');
+  assert.equal(f.keyReads,0);
+});
+test('reviewer: only recursive immutable tree GETs are added to the publisher',async()=>{
+  let calls=0;
+  const request=R.makeRequest(async()=>{calls++;return new Response('{}',{status:200});},()=> 'TEST_PHASE');
+  const prefix=ROOT+'/git/trees/';
+  await request('GET',prefix+T+'?recursive=1',creds.jwt);
+  for(const path of ['main?recursive=1',T,T+'?recursive=0',T+'?recursive=1&page=1'])
+    await assert.rejects(request('GET',prefix+path,creds.jwt),/REVIEWER_ROUTE_DENIED/);
+  await assert.rejects(request('POST',prefix+T+'?recursive=1',creds.jwt),/REVIEWER_ROUTE_DENIED/);
+  assert.equal(calls,1);
+});
+test('reviewer: unchanged legacy pair continues after an unrelated merge',async()=>{
+  const f=fixture({packet:{mode:'routine'}}),fallback=f.get;
+  f.pr.changed_files=1;
+  f.get=async path=>{
+    for(const [name,sha] of Object.entries(C.RELEASE.previous)){
+      if([B,H].some(ref=>path===ROOT+'/contents/'+name+'?ref='+ref))return {type:'file',sha};
+    }
+    return fallback(path);
+  };
+  assert.equal((await R.publish(f.ctx)).result,'PUBLISHED');
+  assert.equal(f.posts.length,1);
+});

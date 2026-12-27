@@ -8,6 +8,33 @@ This controller is adapted from the verified Memory Agent implementation at `216
 
 The dedicated [control issue #6](https://github.com/jlee-ax/jupyter-live-mcp/issues/6), immutable ID 7238728226, accepts only owner-created exact commands. No secrets or credentials belong in issue commands, source or artifacts. Routine candidates may add or modify regular Python files in `src/jupyter_live_mcp/` or `tests/test_*.py` (including subdirectories), and may modify only the two existing root files `README.md` and `README.ko.md` for genuine documentation/architecture corrections. No arbitrary Markdown, deletion, rename, symlink, executable, config, instructions, workflows, dependency locks or control-policy changes. Maximum 10 changed files, 256 KiB each, 512 KiB total; READMEs are independently limited to 64 KiB each and valid UTF-8 text. For README changes, the immutable candidate tree proof checks both documents including an unchanged counterpart, rejects ambiguous/unsupported flowchart markup, and requires exactly one identical Mermaid architecture block in both languages. The trusted Node test also checks the actual checkout. No renderer or candidate code runs inside the privileged controller. Immutable base and candidate tree proof includes actual pinned CI definition, uv lock, integration requirements input and hash lock, pyproject and validator workflow.
 
+## One reviewed release transition
+
+The fourth product candidate has a dedicated, exact transition in the trusted
+validator. The [release fixture](../.github/scripts/grace-release.test.cjs)
+lists the reviewed paths, old and new Git blobs, and new byte lengths. The
+validator pins the SHA-256 of the sorted manifest, the exact count and total
+size, and a second SHA-256 over the outgoing ordered JSON pairs of path and
+canonical base64 contents. Only that delta can update the two package inputs
+and the listed root documents together. No general limit, file mode or
+workflow exception applies. The README checks and per-file limits still apply.
+
+First review and merge the owner-authorized setup separately. It keeps both
+package files unchanged so the existing trusted publisher can review it.
+Rebuild the product tree on the verified setup squash and verify the same
+manifest. The setup squash must have only the pinned prior main as parent.
+The issue command must bind the actual setup commit and rebuilt tree. A
+different main or product delta expires the transition and requires a fresh
+setup review. Unrelated routine changes can continue with the complete
+protected pin set unchanged on both sides.
+
+The maintainer and reviewer independently check the immutable trees for
+this transition. Routine creation still runs through issue #6. Require
+the three genuine checks, independent approval on the exact candidate,
+separate explicit owner approval, protected squash and post-main checks.
+Once merged, the new package pair is pinned. Routine work cannot change
+either package input or roll back the transition.
+
 ## Creation
 
 After independent review and tests on an exact staged tree, the owner-facing controller can prepare the immutable tree through its authorized connector. It does not create the actual commit/branch/PR. Use a fresh 128-bit nonce and title in canonical unpadded base64url on issue #6:

@@ -89,11 +89,12 @@ function checkBotAuthor(commit, cmd, candidate) {
   checkCommitAttribution(commit);
   requireEvidence(commit.commit?.tree?.sha === candidate.tree, 'HEAD_CANDIDATE_TREE_MISMATCH');
 }
-function checkSafeFiles(files) {
-  const { permitted, isReadmePath } = require('./grace-candidate-gate.cjs');
+function checkSafeFiles(files, manifest) {
+  const { permitted, isReadmePath, releaseExtra, constants: { RELEASE } } = require('./grace-approval-gate.cjs');
   const seen = new Set();
   for (const file of files) {
-    requireEvidence(permitted(file.filename) && !seen.has(file.filename)
+    const extra = manifest === RELEASE.manifest && file.status === 'modified' && releaseExtra(file.filename);
+    requireEvidence((permitted(file.filename) || extra) && !seen.has(file.filename)
       && ['added','modified'].includes(file.status) && file.previous_filename === undefined
       && (!isReadmePath(file.filename) || file.status === 'modified'),
     'CANDIDATE_PATH_OUTSIDE_SCOPE');
@@ -106,7 +107,8 @@ async function verifyCandidateTreeProof(get, cmd, candidate, files) {
     manifest: candidate.manifest });
   const changes = Array.isArray(proof) ? proof : proof?.changes;
   requireEvidence(Array.isArray(changes) && changes.length === files.length
-    && changes.every(([path, previous]) => files.some(f => f.filename === path
+    && changes.every(([path, previous, next]) => files.some(f => f.filename === path
+      && (candidate.manifest !== C.RELEASE.manifest || f.sha === next)
       && f.status === (previous === null ? 'added' : 'modified'))),
   'CANDIDATE_COMPARISON_TREE_MISMATCH');
 }

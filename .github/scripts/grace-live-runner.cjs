@@ -121,6 +121,8 @@ function jwtForApp(key, now=Date.now) {
 function checkGraphqlRequest(body) {
   const input=body?.variables?.input;
   const additions=input?.fileChanges?.additions;
+  const {releaseExtra,constants:{RELEASE}}=require('./grace-approval-gate.cjs');
+  const release=Array.isArray(additions)&&additions.length===RELEASE.count;
   const isExact=exactKeys;
   requireLive(isExact(body,['query','variables'])&&body.query===CREATE_COMMIT &&
     isExact(body.variables,['input'])&&isExact(input,['branch','expectedHeadOid','clientMutationId','fileChanges','message']) &&
@@ -128,12 +130,12 @@ function checkGraphqlRequest(body) {
     isBranch(input.branch.branchName)&&input.clientMutationId===input.branch.branchName.slice(16) &&
     isSha(input.expectedHeadOid)&&isExact(input.message,['headline','body'])&&isHeadline(input.message.headline)&&
     input.message.body===OWNER_COAUTHOR &&
-    isExact(input.fileChanges,['additions'])&&Array.isArray(additions)&&additions.length>0&&additions.length<=10,
+    isExact(input.fileChanges,['additions'])&&Array.isArray(additions)&&additions.length>0&&(release||additions.length<=10),
   'LIVE_GRAPHQL_SCOPE_INVALID');
   const {permitted,isReadmePath,readmeText,architectureBlock,checkReadmePair}=require('./grace-candidate-gate.cjs');
   const seen=new Set(),readmes=new Map();let total=0;
   for(const a of additions){
-    requireLive(isExact(a,['path','contents'])&&permitted(a.path)&&!seen.has(a.path)&&
+    requireLive(isExact(a,['path','contents'])&&(permitted(a.path)||(release&&releaseExtra(a.path)))&&!seen.has(a.path)&&
       typeof a.contents==='string'&&a.contents.length<=4*Math.ceil(256*1024/3)&&/^[A-Za-z0-9+/=]*$/.test(a.contents),
     'LIVE_GRAPHQL_FILE_INVALID');
     const bytes=Buffer.from(a.contents,'base64');
@@ -144,7 +146,14 @@ function checkGraphqlRequest(body) {
     }
     total+=bytes.length;seen.add(a.path);
   }
-  requireLive(total<=512*1024,'LIVE_GRAPHQL_TOTAL_SIZE_INVALID');
+  requireLive(release?total===RELEASE.bytes:total<=512*1024,'LIVE_GRAPHQL_TOTAL_SIZE_INVALID');
+  if (release) {
+    // Bind the outgoing ordered path/base64 pairs independently of the
+    // old/new tree manifest checked before reserving the branch.
+    const payload=JSON.stringify(additions.map(a=>[a.path,a.contents]));
+    requireLive(crypto.createHash('sha256').update(payload).digest('hex')===RELEASE.payload,
+      'LIVE_GRAPHQL_RELEASE_PAYLOAD_INVALID');
+  }
   if (readmes.size===2) {
     try { checkReadmePair(readmes.get('README.md'),readmes.get('README.ko.md')); }
     catch { throw new LiveError('LIVE_GRAPHQL_README_INVALID'); }
@@ -456,10 +465,11 @@ async function reconcileMerge({ctx,receipt,submission,get,sleep,gates}) {
   throw new LiveError(committedSha?'LIVE_MERGE_COMMITTED_MAIN_UNCONFIRMED':
     accepted?'LIVE_MERGE_ACCEPTED_UNCONFIRMED':'LIVE_MERGE_OUTCOME_UNCONFIRMED');
 }
-// A merge invocation can re-use only content-addressed blob bytes that it has
+// Merge and the pinned release creation can re-use only content-addressed blob bytes that it has
 // verified independently against their Git object SHA. No PR, owner, review,
 // workflow/check, tree listing, signature, or branch response is cached.
 function verifiedBlobReads(get){
+  const {RELEASE}=require('./grace-approval-gate.cjs').constants;
   const bytesByPath=new Map();let total=0;
   return async path=>{
     const match=typeof path==='string'&&path.match(/^\/repos\/jlee-ax\/jupyter-live-mcp\/git\/blobs\/([a-f0-9]{40})$/);
@@ -472,7 +482,7 @@ function verifiedBlobReads(get){
       const canonical=response.content.replace(/[\r\n]/g,''),bytes=Buffer.from(canonical,'base64');
       if(bytes.length===response.size&&bytes.toString('base64')===canonical&&
         crypto.createHash('sha1').update(Buffer.concat([Buffer.from('blob '+bytes.length+'\0'),bytes])).digest('hex')===match[1]&&
-        bytesByPath.size<12&&total+bytes.length<=1024*1024){
+        bytesByPath.size<RELEASE.count+2&&total+bytes.length<=Math.max(1024*1024,RELEASE.bytes+128*1024)){
         bytesByPath.set(path,{sha:match[1],size:bytes.length,encoding:"base64",content:canonical});total+=bytes.length;
       }
     }
@@ -483,7 +493,9 @@ function verifiedBlobReads(get){
 }
 
 async function execute({env,event,get,request,keyProvider,now=Date.now,gates=nativeGates(),mintToken=mint,report=()=>{},sleep=delay}) {
-  const freshGet=action(event)==='merge'?verifiedBlobReads(get):get;
+  const {RELEASE}=require('./grace-approval-gate.cjs').constants;
+  const freshGet=action(event)==='merge'||event.comment.body.includes(' manifest='+RELEASE.manifest+' ')
+    ?verifiedBlobReads(get):get;
   const ctx={env,event,get:freshGet,now,gates,report};
   const initial=await preflight(ctx);
   // Fetch the key only AFTER every preflight check passes. No privilege on failed gates.
