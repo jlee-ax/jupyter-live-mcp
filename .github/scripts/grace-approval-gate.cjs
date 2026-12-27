@@ -2,6 +2,7 @@
 
 // Evidence validator only. This module cannot mint tokens or merge PRs.
 const fs = require('node:fs');
+const { createHash } = require('node:crypto');
 
 const REPO = 'jlee-ax/jupyter-live-mcp';
 const REPO_ID = 1412646681;
@@ -46,11 +47,11 @@ const VALIDATOR_STEPS = [
 ];
 const PROTECTED_BLOBS = Object.freeze({
   ".github/workflows/ci.yml": "c6b91e0f27002ecd84fe9e6fe5e28c886c5d67b7",
-  "uv.lock": "a948450ec67747fe5f1b418670953f5a5b168562",
+  "uv.lock": "ada5026bff52f54135a887e0920959fdfc5b961e",
   "ci/integration-requirements.in": "d6458a2294ea63ffee432b0d23e1ae434b95a6fa",
   "ci/test_integration_inventory.py": "8062645b354e9964ecdd5e062627e9554ebf28b5",
   "ci/integration-requirements.txt": "4ea4a1fe8fffdeeaf510a4d4f29c97078a87ab3f",
-  "pyproject.toml": "c29f8856baba7aadcea1cfebebccfbfe511e7cff",
+  "pyproject.toml": "f4214b41cb09946c01db8e1a41b24a74a91b333b",
   ".github/workflows/grace-approval-validator-tests.yml": "29166fe7a5d962be2769d34ae7bbac4a31cb0732"
 });
 const VALIDATOR_FILENAME = VALIDATOR_PATH.split('/').pop();
@@ -59,6 +60,111 @@ const VALIDATOR_FILENAME = VALIDATOR_PATH.split('/').pop();
 class GateError extends Error {}
 function requireEvidence(condition, code) {
   if (!condition) throw new GateError(code);
+}
+
+// Shared with the single-file standalone validator and the publisher,
+// where the candidate loader is intentionally unavailable.
+const MAX_BLOB = 256 * 1024, MAX_TOTAL = 512 * 1024;
+const README_PATHS = Object.freeze(['README.md', 'README.ko.md']);
+const MAX_README = 64 * 1024;
+const sha = s => typeof s === 'string' && s.length === 40 && SHA.test(s);
+const digest = (algorithm, bytes) => createHash(algorithm).update(bytes).digest('hex');
+const check = requireEvidence;
+
+// The future setup squash is the product base. Its SHA is bound at dispatch.
+const RELEASE = Object.freeze({
+  beforeSetup: 'b555f47b27f4f3cc575002d161f16c10b6045aee',
+  manifest: '5daf04a88d7f372143c9a08ec38c3a0f0f9c0bef45909d5275a6f99a1d4f33d8',
+  payload: 'b541cd9be680123a3793972ee4b2ede0388af2c765278998f3e4c2c529b778c2',
+  count: 33,
+  bytes: 925527,
+  extra: Object.freeze(['CHANGELOG.ko.md', 'CHANGELOG.md', 'VERIFICATION.ko.md', 'VERIFICATION.md', 'pyproject.toml', 'uv.lock']),
+  previous: Object.freeze({
+    ...PROTECTED_BLOBS,
+    'uv.lock': 'a948450ec67747fe5f1b418670953f5a5b168562',
+    'pyproject.toml': 'c29f8856baba7aadcea1cfebebccfbfe511e7cff',
+  }),
+});
+// An ordinary candidate must keep the complete base pin set unchanged.
+// Select the set by the lock, then verify every file on both sides.
+function pinsForBase(lock) {
+  return lock === RELEASE.previous['uv.lock'] ? RELEASE.previous : PROTECTED_BLOBS;
+}
+function releaseExtra(path) {
+  return RELEASE.extra.includes(path);
+}
+function treeEntries(result, expected) {
+  check(result?.sha === expected && result.truncated === false && Array.isArray(result.tree)
+    && result.tree.length > 0 && result.tree.length <= 1000, 'TREE_INCOMPLETE');
+  const all = new Map(), folded = new Set(), files = new Map();
+  for (const entry of result.tree) {
+    const path = entry?.path;
+    check(typeof path === 'string' && path.length <= 240 && path.split('/').every(p =>
+      p.length > 0 && p.length <= 100 && p !== '.' && p !== '..' && p.toLowerCase() !== '.git'
+      && !/[^A-Za-z0-9._-]/.test(p) && !p.endsWith('.')) && !folded.has(path.toLowerCase()) && sha(entry.sha), 'TREE_ENTRY_INVALID');
+    check((entry.type === 'tree' && entry.mode === '040000') ||
+      (entry.type === 'blob' && entry.mode === '100644' && Number.isSafeInteger(entry.size) && entry.size >= 0), 'TREE_MODE_INVALID');
+    all.set(path, entry); folded.add(path.toLowerCase());
+    if (entry.type === 'blob') files.set(path, entry);
+  }
+  const parents = new Set();
+  for (const path of all.keys()) {
+    const slash = path.lastIndexOf('/');
+    if (slash >= 0) {
+      const parent = path.slice(0, slash);
+      check(all.get(parent)?.type === 'tree', 'TREE_TOPOLOGY_INVALID');
+      parents.add(parent);
+    }
+  }
+  for (const [path, entry] of all) if (entry.type === 'tree') check(parents.has(path), 'EMPTY_TREE_INVALID');
+  return files;
+}
+function isReadmePath(path) {
+  return README_PATHS.includes(path);
+}
+function permitted(path) {
+  return typeof path === 'string' && !/[\r\n]/.test(path)
+    && (isReadmePath(path) || /^(?:src\/jupyter_live_mcp\/(?:[A-Za-z0-9_-]+\/)*[A-Za-z0-9_-]+\.py|tests\/(?:[A-Za-z0-9_-]+\/)*test_[A-Za-z0-9_-]+\.py)$/.test(path));
+}
+function changesFor(oldFiles, newFiles, release) {
+  const changes = [];
+  for (const path of oldFiles.keys()) check(newFiles.has(path), 'DELETE_NOT_ALLOWED');
+  for (const [path, entry] of newFiles) {
+    const previous = oldFiles.get(path);
+    if (previous?.sha === entry.sha) { check(previous.size === entry.size, 'TREE_BLOB_SIZE_MISMATCH'); continue; }
+    check((permitted(path) || (release && previous && releaseExtra(path))) && entry.size <= MAX_BLOB, 'CHANGE_NOT_ALLOWED');
+    if (isReadmePath(path)) check(previous && entry.size > 0 && entry.size <= MAX_README, 'README_CHANGE_NOT_ALLOWED');
+    changes.push([path, previous?.sha ?? null, entry.sha, '100644']);
+  }
+  check(release ? changes.length === RELEASE.count : changes.length > 0 && changes.length <= 10, 'CHANGE_COUNT_INVALID');
+  const size = changes.reduce((total, change) => total + newFiles.get(change[0]).size, 0);
+  check(release ? size === RELEASE.bytes : size <= MAX_TOTAL, 'TOTAL_SIZE_EXCEEDED');
+  return changes.sort((a,b) => a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0);
+}
+async function readCandidateProof({ get, base, tree, manifest }) {
+  check(sha(base) && sha(tree) && typeof manifest === 'string' && manifest.length === 64
+    && /^[a-f0-9]{64}$/.test(manifest), 'TREE_COMMAND_INVALID');
+  const read = path => get(ROOT + path);
+  const cmd = { base, tree, manifest };
+  const commit = await read('/git/commits/' + cmd.base);
+  check(commit?.sha === cmd.base && sha(commit.tree?.sha) && commit.tree.sha !== cmd.tree, 'BASE_TREE_INVALID');
+  const oldFiles = treeEntries(await read('/git/trees/' + commit.tree.sha + '?recursive=1'), commit.tree.sha);
+  const newFiles = treeEntries(await read('/git/trees/' + cmd.tree + '?recursive=1'), cmd.tree);
+  const release = manifest === RELEASE.manifest;
+  const before = pinsForBase(oldFiles.get('uv.lock')?.sha);
+  if (release) {
+    check(before === RELEASE.previous && Array.isArray(commit.parents)
+      && commit.parents.length === 1 && commit.parents[0].sha === RELEASE.beforeSetup,
+      'RELEASE_BASE_INVALID');
+  }
+  const after = release ? PROTECTED_BLOBS : before;
+  for (const [path, expected] of Object.entries(after)) {
+    check(oldFiles.get(path)?.sha===before[path] && newFiles.get(path)?.sha===expected,
+      'PROTECTED_BASE_OR_CANDIDATE_BLOB_CHANGED');
+  }
+  const changes = changesFor(oldFiles, newFiles, release);
+  check(digest('sha256', Buffer.from(JSON.stringify(changes), 'utf8')) === cmd.manifest, 'MANIFEST_MISMATCH');
+  return { changes, oldFiles, newFiles };
 }
 
 function parseCommand(body, verb = 'validate') {
@@ -116,7 +222,7 @@ function checkBranch(branch, sha, name) {
   requireEvidence(branch?.name === name && branch.commit?.sha === sha, 'BRANCH_SHA_MISMATCH');
 }
 
-function checkChanges(comparison, pr, cmd, merge) {
+function checkChanges(comparison, pr, cmd, merge, release) {
   // Immutable SHA comparison, not the mutable PR-number files endpoint.
   requireEvidence(comparison?.base_commit?.sha === cmd.base
     && comparison.merge_base_commit?.sha === cmd.base && comparison.status === 'ahead'
@@ -126,18 +232,12 @@ function checkChanges(comparison, pr, cmd, merge) {
   'COMPARISON_TUPLE_MISMATCH');
   const files = comparison.files;
   requireEvidence(Array.isArray(files) && Number.isSafeInteger(pr.changed_files)
-    && pr.changed_files > 0 && pr.changed_files <= (merge ? 100 : 10)
+    && pr.changed_files > 0 && (release || pr.changed_files <= (merge ? 100 : 10))
     && files.length === pr.changed_files, 'CHANGED_FILES_INCOMPLETE');
-  // Conservative boundary: no workflow/controller/config changes in routine gate.
-  // This validator also runs as a standalone trusted file. Do not require a
-  // companion module for the read-only path predicate.
-  const isReadmePath = path => path === 'README.md' || path === 'README.ko.md';
-  const permitted = path => typeof path === 'string' && !/[\r\n]/.test(path)
-    && (isReadmePath(path) || /^(?:src\/jupyter_live_mcp\/(?:[A-Za-z0-9_-]+\/)*[A-Za-z0-9_-]+\.py|tests\/(?:[A-Za-z0-9_-]+\/)*test_[A-Za-z0-9_-]+\.py)$/.test(path));
   const blocked = path => typeof path !== 'string' || !path || (!merge && /[\r\n]/.test(path))
     || path === '.github' || path.startsWith('.github/')
     || path === 'docs/grace-maintainer-gate.md'
-    || (!merge && !permitted(path));
+    || (!merge && !permitted(path) && !(release && releaseExtra(path)));
   for (const file of files) {
     requireEvidence(!blocked(file.filename)
       && (file.status !== 'renamed' || (typeof file.previous_filename === 'string'
@@ -235,9 +335,16 @@ async function validate({ env, event, get, now = Date.now, verb = 'validate' }) 
   // the complete response contains one commit. Keep the explicit no-Link
   // guard on the unpaged route; the existing exact body and tree checks follow.
   const comparison = await read('/compare/' + cmd.base + '...' + cmd.head);
-  checkChanges(comparison, pr, cmd, merge);
+  const release = !merge && pr.changed_files === RELEASE.count;
+  checkChanges(comparison, pr, cmd, merge, release);
+  if (release) {
+    const { changes } = await readCandidateProof({ get, base: cmd.base, tree: commit.tree?.sha, manifest: RELEASE.manifest });
+    requireEvidence(changes.every(([path, previous, next]) => comparison.files.some(file =>
+      file.filename === path && file.sha === next && file.status === (previous === null ? 'added' : 'modified'))),
+    'RELEASE_COMPARISON_MISMATCH');
+  }
   if (merge) {
-    mergeChecks.checkSafeFiles(comparison.files);
+    mergeChecks.checkSafeFiles(comparison.files, candidate.manifest);
     requireEvidence(commit.tree?.sha === candidate.tree, 'HEAD_CANDIDATE_TREE_MISMATCH');
     mergeChecks.checkBotAuthor(await read('/commits/' + cmd.head), cmd, candidate);
     await mergeChecks.verifyCandidateTreeProof(get, cmd, candidate, comparison.files);
@@ -245,17 +352,24 @@ async function validate({ env, event, get, now = Date.now, verb = 'validate' }) 
     synthetic = await mergeChecks.verifySynthetic(read, pr, cmd, candidate.tree);
     await mergeChecks.checkRules(read);
   }
+  let pins = PROTECTED_BLOBS;
   for (const sha of [cmd.base, cmd.head]) {
     const ci = await read('/contents/' + CI_PATH + '?ref=' + sha);
     requireEvidence(ci?.type === 'file' && ci.sha === CI_BLOB, 'CI_DEFINITION_CHANGED');
     if (!merge) {
       // The standalone read-only lane also binds the actual reviewed lock/config
       // definitions. The full path/mode/manifest proof remains mandatory for live.
-      for (const [path,expected] of Object.entries(PROTECTED_BLOBS)) {
+      const files = new Map([[CI_PATH, ci.sha]]);
+      for (const path of Object.keys(PROTECTED_BLOBS)) {
         if (path===CI_PATH) continue;
         const pinned=await read('/contents/'+path+'?ref='+sha);
-        requireEvidence(pinned?.type==='file'&&pinned.sha===expected,'PROTECTED_DEFINITION_CHANGED');
+        requireEvidence(pinned?.type==='file','PROTECTED_DEFINITION_CHANGED');
+        files.set(path, pinned.sha);
       }
+      if (sha === cmd.base) pins = release ? RELEASE.previous : pinsForBase(files.get('uv.lock'));
+      else if (release) pins = PROTECTED_BLOBS;
+      requireEvidence(Object.entries(pins).every(([path, expected]) => files.get(path) === expected),
+        'PROTECTED_DEFINITION_CHANGED');
     }
     if (merge) {
       const validator = await read('/contents/' + VALIDATOR_PATH + '?ref=' + sha);
@@ -369,6 +483,7 @@ async function main() {
 }
 
 module.exports = { validate, parseCommand, makeGithubGet, isImmutableComparePath, isCompareApiPath, GateError, requireEvidence, NOT_MERGED,
+  readCandidateProof, pinsForBase, releaseExtra, permitted, isReadmePath,
   checkPR, checkBranch, checkCIRun, checkCIJobs, validatorIdentity,
-  constants: { ROOT, REPO_ID, OWNER_ID, CI_ID, CI_PATH, CI_BLOB, JOBS, STEPS, TTL_MS, VALIDATOR_ID, VALIDATOR_PATH, VALIDATOR_BLOB, VALIDATOR_JOBS, VALIDATOR_STEPS, PROTECTED_BLOBS, VALIDATOR_FILENAME } };
+  constants: { RELEASE, MAX_BLOB, MAX_README, README_PATHS, ROOT, REPO_ID, OWNER_ID, CI_ID, CI_PATH, CI_BLOB, JOBS, STEPS, TTL_MS, VALIDATOR_ID, VALIDATOR_PATH, VALIDATOR_BLOB, VALIDATOR_JOBS, VALIDATOR_STEPS, PROTECTED_BLOBS, VALIDATOR_FILENAME } };
 if (require.main === module) main();

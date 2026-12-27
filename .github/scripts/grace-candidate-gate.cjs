@@ -4,10 +4,9 @@ const { TextDecoder } = require('node:util');
 const REPO = 'jlee-ax/jupyter-live-mcp';
 const ROOT = '/repos/' + REPO;
 const OWNER = 298689536, REPO_ID = 1412646681, ISSUE_ID = 7238728226, ISSUE = 6;
-const TTL = 15 * 60 * 1000, MAX_BLOB = 256 * 1024, MAX_TOTAL = 512 * 1024;
-const README_PATHS = Object.freeze(['README.md', 'README.ko.md']);
-const MAX_README = 64 * 1024;
-const sha = s => typeof s === 'string' && s.length === 40 && /^[a-f0-9]{40}$/.test(s);
+const TTL = 15 * 60 * 1000;
+const { readCandidateProof, permitted, isReadmePath,
+  constants: { README_PATHS, MAX_README, MAX_BLOB } } = require('./grace-approval-gate.cjs');
 const digest = (algorithm, bytes) => createHash(algorithm).update(bytes).digest('hex');
 const check = (condition, code) => { if (!condition) throw new Error(code); };
 function parse(body) {
@@ -52,39 +51,6 @@ function eventOK(env, event, now) {
   check(env.GITHUB_SHA === command.base, 'BASE_MISMATCH');
   commentOK(event.comment, event.comment, now);
   return command;
-}
-function treeEntries(result, expected) {
-  check(result?.sha === expected && result.truncated === false && Array.isArray(result.tree)
-    && result.tree.length > 0 && result.tree.length <= 1000, 'TREE_INCOMPLETE');
-  const all = new Map(), folded = new Set(), files = new Map();
-  for (const entry of result.tree) {
-    const path = entry?.path;
-    check(typeof path === 'string' && path.length <= 240 && path.split('/').every(p =>
-      p.length > 0 && p.length <= 100 && p !== '.' && p !== '..' && p.toLowerCase() !== '.git'
-      && !/[^A-Za-z0-9._-]/.test(p) && !p.endsWith('.')) && !folded.has(path.toLowerCase()) && sha(entry.sha), 'TREE_ENTRY_INVALID');
-    check((entry.type === 'tree' && entry.mode === '040000') ||
-      (entry.type === 'blob' && entry.mode === '100644' && Number.isSafeInteger(entry.size) && entry.size >= 0), 'TREE_MODE_INVALID');
-    all.set(path, entry); folded.add(path.toLowerCase());
-    if (entry.type === 'blob') files.set(path, entry);
-  }
-  const parents = new Set();
-  for (const path of all.keys()) {
-    const slash = path.lastIndexOf('/');
-    if (slash >= 0) {
-      const parent = path.slice(0, slash);
-      check(all.get(parent)?.type === 'tree', 'TREE_TOPOLOGY_INVALID');
-      parents.add(parent);
-    }
-  }
-  for (const [path, entry] of all) if (entry.type === 'tree') check(parents.has(path), 'EMPTY_TREE_INVALID');
-  return files;
-}
-function isReadmePath(path) {
-  return README_PATHS.includes(path);
-}
-function permitted(path) {
-  return typeof path === 'string' && !/[\r\n]/.test(path)
-    && (isReadmePath(path) || /^(?:src\/jupyter_live_mcp\/(?:[A-Za-z0-9_-]+\/)*[A-Za-z0-9_-]+\.py|tests\/(?:[A-Za-z0-9_-]+\/)*test_[A-Za-z0-9_-]+\.py)$/.test(path));
 }
 // Only existing root READMEs are added to routine scope. The manifest and
 // blob SHA still bind the original bytes; normalized LF is for diagram parity.
@@ -149,20 +115,6 @@ function architectureBlock(text) {
 function checkReadmePair(english, korean) {
   check(architectureBlock(readmeText(english)) === architectureBlock(readmeText(korean)), 'README_DIAGRAM_PARITY_MISMATCH');
 }
-function changesFor(oldFiles, newFiles) {
-  const changes = [];
-  for (const path of oldFiles.keys()) check(newFiles.has(path), 'DELETE_NOT_ALLOWED');
-  for (const [path, entry] of newFiles) {
-    const previous = oldFiles.get(path);
-    if (previous?.sha === entry.sha) { check(previous.size === entry.size, 'TREE_BLOB_SIZE_MISMATCH'); continue; }
-    check(permitted(path) && entry.size <= MAX_BLOB, 'CHANGE_NOT_ALLOWED');
-    if (isReadmePath(path)) check(previous && entry.size > 0 && entry.size <= MAX_README, 'README_CHANGE_NOT_ALLOWED');
-    changes.push([path, previous?.sha ?? null, entry.sha, '100644']);
-  }
-  check(changes.length > 0 && changes.length <= 10, 'CHANGE_COUNT_INVALID');
-  check(changes.reduce((total, change) => total + newFiles.get(change[0]).size, 0) <= MAX_TOTAL, 'TOTAL_SIZE_EXCEEDED');
-  return changes.sort((a,b) => a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0);
-}
 function blobOK(blob, entry) {
   check(blob?.sha === entry.sha && blob.size === entry.size && blob.encoding === 'base64'
     && typeof blob.content === 'string' && blob.content.length <= MAX_BLOB * 2
@@ -183,21 +135,8 @@ async function verifyCandidateContext({ env, event, get, now = Date.now }) {
   return cmd;
 }
 async function readCandidateTree({ get, base, tree, manifest }) {
-  check(sha(base) && sha(tree) && typeof manifest === 'string' && manifest.length === 64
-    && /^[a-f0-9]{64}$/.test(manifest), 'TREE_COMMAND_INVALID');
+  const { changes, oldFiles, newFiles } = await readCandidateProof({ get, base, tree, manifest });
   const read = path => get(ROOT + path);
-  const cmd = { base, tree, manifest };
-  const commit = await read('/git/commits/' + cmd.base);
-  check(commit?.sha === cmd.base && sha(commit.tree?.sha) && commit.tree.sha !== cmd.tree, 'BASE_TREE_INVALID');
-  const oldFiles = treeEntries(await read('/git/trees/' + commit.tree.sha + '?recursive=1'), commit.tree.sha);
-  const newFiles = treeEntries(await read('/git/trees/' + cmd.tree + '?recursive=1'), cmd.tree);
-  const {PROTECTED_BLOBS}=require('./grace-approval-gate.cjs').constants;
-  for (const [path, expected] of Object.entries(PROTECTED_BLOBS)) {
-    check(oldFiles.get(path)?.sha===expected && newFiles.get(path)?.sha===expected,
-      'PROTECTED_BASE_OR_CANDIDATE_BLOB_CHANGED');
-  }
-  const changes = changesFor(oldFiles, newFiles);
-  check(digest('sha256', Buffer.from(JSON.stringify(changes), 'utf8')) === cmd.manifest, 'MANIFEST_MISMATCH');
   const additions = [], docs = new Map();
   for (const [path, , newSha] of changes) {
     const contents = blobOK(await read('/git/blobs/' + newSha), newFiles.get(path));

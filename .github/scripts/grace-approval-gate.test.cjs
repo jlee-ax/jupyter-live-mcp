@@ -789,3 +789,4 @@ require("./grace-candidate-gate.test.cjs");
 require("./grace-live-runner.test.cjs");
 require("./grace-readme-policy.test.cjs");
 require("./grace-reviewer-publisher.test.cjs");
+require("./grace-release.test.cjs");
