@@ -32,6 +32,7 @@ from jupyter_live_mcp.kernel_identity import KernelBusyError
 from jupyter_live_mcp.notebooks import create_notebook
 from jupyter_live_mcp.runtime_models import SessionRuntimeError
 from jupyter_live_mcp.session_registry import SessionLease
+from jupyter_live_mcp.shared_sessions import QueuedJournal, Submission
 from jupyter_live_mcp.tool_journal import ToolJournal, recorded_call, with_operation_id
 from jupyter_live_mcp.tool_models import (
     AttachInput,
@@ -185,14 +186,14 @@ def management_tools(working_dir: Path | None = None) -> list[Tool]:
             "read_execution_receipt",
             (
                 "Read a private result in a managed session directory. Set kind=notebook for "
-                "an operation_id supplied to a notebook tool. State is last durable evidence."
+                "an operation_id supplied to a notebook tool. Use kind=queued for queue_execution."
             ),
             ReceiptLookup,
             True,
         ),
         (
             "list_execution_receipts",
-            "List local receipt summaries. Set kind=notebook for notebook operations.",
+            "List local receipt summaries. Use kind=queued for queued code.",
             ReceiptListing,
             True,
         ),
@@ -236,14 +237,21 @@ def management_tools(working_dir: Path | None = None) -> list[Tool]:
 class Controller:
     """Own selection and backend state; serialize lifecycle changes and tool calls."""
 
-    def __init__(self, backend: BackendConnection, runtime: SessionManager) -> None:
+    def __init__(
+        self,
+        backend: BackendConnection,
+        runtime: SessionManager,
+        *,
+        owner_lock: anyio.Lock | None = None,
+    ) -> None:
         """Bind the backend and owned runtime to a serialized controller."""
         self.backend: BackendConnection = backend
         self.runtime: SessionManager = runtime
         self._tracked: TrackedExecutions = TrackedExecutions(runtime)
-        self._documents: DocumentRecovery = DocumentRecovery(runtime, backend)
+        self._shared: bool = owner_lock is not None
+        self._documents: DocumentRecovery = DocumentRecovery(runtime, backend, shared=self._shared)
         self._collaboration: Collaboration = Collaboration(self._documents, runtime)
-        self._lock: anyio.Lock = anyio.Lock()
+        self._lock: anyio.Lock = owner_lock or anyio.Lock()
         self._working_dir: Path = connection_working_dir.get() or Path.cwd()
         self._journal_warning: str | None = None
         self._receipt_recovery: str | None = None
@@ -482,6 +490,14 @@ class Controller:
             and info.environment_fingerprint is not None
         )
 
+    def can_queue(self) -> bool:
+        """Use the current host inventory for both discovery and admission."""
+        return (
+            self._shared
+            and self._notebook_ready()
+            and any(tool.name == "execute_code" for tool in self.backend.tools)
+        )
+
     def _require_activation(self) -> None:
         # Creation contacts Contents before our normal backend dispatch fence.
         if not self._notebook_ready() or not any(
@@ -510,9 +526,9 @@ class Controller:
 
     async def call(self, name: str, args: dict[str, JsonValue]) -> CallToolResult:
         """Serialize shared operations and settle any inventory-changing result."""
-        if (
-            name in {"read_execution_receipt", "list_execution_receipts"}
-            and args.get("kind") == "notebook"
+        if name in {"read_execution_receipt", "list_execution_receipts"} and args.get("kind") in (
+            "notebook",
+            "queued",
         ):
             # This read-only snapshot must remain available while a kernel is busy.
             return await self._execution(name, args)
@@ -563,6 +579,9 @@ class Controller:
             "install_dependencies",
         }:
             return await self._environment(name, args)
+        if name in {"start_session", "attach_session"} and args.get("shared") is True:
+            message = "Shared sessions require serve --persistent and a detached host."
+            raise SessionRuntimeError(message)
         match name:
             case "start_session":
                 return await self._start(StartInput.model_validate(args))
@@ -772,6 +791,11 @@ class Controller:
             else ReceiptListing.model_validate(args)
         )
         state = self.runtime.receipt_state(self._path(request.state_dir, expand_user=True))
+        if request.kind == "queued":
+            queue = QueuedJournal(state)
+            if isinstance(request, ReceiptLookup):
+                return result(await run_sync(queue.lookup, request.operation_id))
+            return result(await run_sync(queue.ordered))
         if request.kind == "notebook":
             journal = ToolJournal(state)
             if isinstance(request, ReceiptLookup):
@@ -920,6 +944,84 @@ class Controller:
                     await self.runtime.detach()
         return result(info)
 
+    async def open_shared(self, request: StartInput) -> SessionInfo:
+        """Bind a fresh host worker; only the initial owner may recover interrupted claims."""
+        async with self._lock:
+            if isinstance(request, AttachInput):
+                if self.runtime.info is None:
+                    _ = await self._attach(request)
+                else:
+                    await self._join_owner(request)
+            else:
+                _ = await self._start(request)
+            info = self.runtime.info
+            if info is None:
+                message = "Shared session activation did not complete."
+                raise SessionRuntimeError(message)
+            # Multiple independently selected writers must never fall back to blind edits.
+            self._collaboration.active = True
+            return info
+
+    async def _join_owner(self, request: AttachInput) -> None:
+        info = await self.runtime.tracked_context()
+        state = self.runtime.receipt_state(self._path(request.state_dir, expand_user=True))
+        project = await run_sync(lambda: self._path(request.project).resolve(strict=True))
+        env = await run_sync(inspect_environment, self._path(request.python_path, expand_user=True))
+        if (
+            str(state) != info.state_dir
+            or str(project) != info.project
+            or not env.ready
+            or env.python != info.python
+            or env.fingerprint != info.environment_fingerprint
+            or not await run_sync(lambda: Path(env.prefix).resolve() == Path(info.prefix).resolve())
+        ):
+            message = "Shared project or Python environment provenance does not match."
+            raise SessionRuntimeError(message)
+        await self.runtime.ensure_generation()
+        await self._start_backend(info)
+        await self.runtime.ensure_generation()
+        if await self.runtime.tracked_context() != info:
+            message = "Session identity changed during attachment."
+            raise SessionRuntimeError(message)
+        self._confirm(request)
+
+    async def execute_queued(self, job: Submission) -> None:
+        """Dispatch only the originally admitted, still verified shared kernel request."""
+        async with self._lock:
+            try:
+                if (
+                    self._closing
+                    or self.backend is not job.backend
+                    or self.backend.epoch != job.epoch
+                    or not self.can_queue()
+                    or await self.runtime.tracked_context() != job.info
+                ):
+                    return
+                await self._ensure_notebook_generation("execute_code")
+                if not await run_sync(job.journal.begin, job.intent):
+                    return
+                response = None
+                try:
+                    if await self.runtime.tracked_context() == job.info:
+                        response = await self._live_call(
+                            "execute_code", {"code": job.request.code}, read=None, recover=True
+                        )
+                finally:
+                    with anyio.CancelScope(shield=True):
+                        await run_sync(job.journal.finish, job.intent, response, self.runtime.token)
+            finally:
+                self.tool_changes.observe()
+
+    async def release_shared(self) -> None:
+        """Drain one logical attachment without revoking a sibling's live documents."""
+        self._closing = True
+        async with self._lock:
+            self._selection_confirmed = False
+            try:
+                await self.backend.stop()
+            finally:
+                self._documents.clear()
+
     async def _start_backend(self, info: SessionInfo) -> None:
         self.backend.select_document_observer(
             info,
@@ -963,14 +1065,14 @@ print('JUPYTER_LIVE_KERNEL_VERIFIED')
         if self._unbound and name not in UNBOUND_TOOLS:
             message = "Select a notebook explicitly after transport recovery."
             raise SessionRuntimeError(message)
-        if name in READ_ONLY_NOTEBOOK_TOOLS and not self._reconnections:
+        if name in READ_ONLY_NOTEBOOK_TOOLS and not (self._reconnections or self._shared):
             return
         await self._check_generation(
             check_paths=bool(self._reconnections and name not in UNBOUND_TOOLS)
         )
 
     def _invalidate_selection(self) -> None:
-        if self._reconnections:
+        if self._reconnections or self._shared:
             # An explicitly confirmed manager selection need not have a live
             # document room. A restart still invalidates its implicit target.
             self._unbound = True

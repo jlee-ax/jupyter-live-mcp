@@ -30,13 +30,14 @@ If a verified read loses its reply, the controller can finish that same call wit
 ```mermaid
 flowchart TB
     User["User"]
-    subgraph Host["Codex host"]
-        Codex["MCP client"]
+    subgraph Host["Codex hosts"]
+        Codex["Desktop plugin / CLI<br/>Independent MCP connections"]
         Browser["JupyterLab browsers<br/>Independent RTC clients"]
     end
     subgraph ToolEnv["uv-managed tool environment"]
         Relay["Optional authenticated relay / daemon<br/>Private endpoint / capability<br/>Preloaded imports"]
         Controller["MCP Server / Controller per connection<br/>Own tool cache / bounded notifier<br/>Environment, session, notebook routing"]
+        Pool["Opt-in shared session<br/>One lease per verified kernel<br/>FIFO per session"]
         Supervisor["Backend loss supervisor<br/>Fence, drain, verify optional reconnect"]
         Receipts["Opt-in receipt state machine<br/>Known UID / UNKNOWN"]
         Documents["Bound document candidates<br/>Typed alias / owner / backend epoch"]
@@ -46,13 +47,14 @@ flowchart TB
         State["Saved registry, token, config<br/>Kernel connection file / lease"]
         Ledger["Bounded SQLite receipt ledger<br/>UUID, generation, UID, result"]
         Operations["Opt-in notebook operations<br/>UUID / result / UNKNOWN"]
-        Owner["Optional document owner fence<br/>Capability / process lock / actual lease"]
+        Queue["Private code queue<br/>Order / UUID / request fingerprint<br/>State / bounded result"]
+        Owner["Document owner lock<br/>Additional lock per shared host"]
     end
     subgraph AnalysisEnv["Selected Python environment"]
-        Backend["Datalayer MCP backend<br/>Selection / snapshot execution"]
+        Backend["Datalayer MCP backend per host<br/>Selection / snapshot execution"]
         Server["JupyterLab / Jupyter Server<br/>Authenticated loopback"]
         Probe["Signed native generation<br/>Receipt-only control probe"]
-        Profile["Optional managed source profile<br/>Physical source / file ID / YDoc room<br/>Fault latch; existing room only"]
+        Profile["Optional managed source profile<br/>Physical source / file ID / YDoc room<br/>Existing verified room only"]
         Kernel["Python kernel"]
     end
     Project["Project .ipynb files"]
@@ -63,6 +65,10 @@ flowchart TB
     Codex <-->|"Optional MCP / stdio"| Relay
     Relay <-->|"Per-connection MCP / notifications"| Controller
     Codex -->|"Clean URL / token-file path"| Browser
+    Controller <-->|"Shared start or attach"| Pool
+    Pool <-->|"Verified session lease"| State
+    Pool <-->|"Admit / cancel / claim / settle"| Queue
+    Controller -->|"Read queued results"| Queue
 
     Controller <-->|"MCP / stdio<br/>Tools or checked source"| Backend
     Backend -.->|"Optional completed reply copy<br/>Same request, no replay"| Controller
@@ -87,7 +93,7 @@ flowchart TB
     State -->|"Kernel connection metadata"| Probe
     Probe <-->|"Signed ZeroMQ, no new WS"| Kernel
 
-    Controller <-->|"Selection / lease"| State
+    Controller <-->|"Exclusive selection / lease"| State
     Server <-->|"Config / token / connection"| State
     Controller -->|"Managed profile setup / fencing"| Owner
     Owner -->|"Private owner verification"| Profile
@@ -125,7 +131,7 @@ Once a revision is used or the controller detects a shared room before a write, 
 
 ## Optional persistent controller
 
-The opt-in controller daemon preloads the tool environment across MCP connections and requires POSIX-private state. It is verified through Linux tests. Direct `serve` remains the default. To choose persistent mode for a new MCP registration, use:
+The opt-in controller daemon preloads the tool environment across MCP connections and requires POSIX-private state. Direct `serve` remains the default. To choose persistent mode for a new MCP registration, use:
 
 ```sh
 codex mcp add jupyterLive -- jupyter-live-mcp serve --persistent
@@ -133,7 +139,31 @@ jupyter-live-mcp daemon-status
 jupyter-live-mcp stop-daemon
 ```
 
-The relay and daemon mutually authenticate over loopback before exchanging project or MCP data, without sending the private capability itself. Reuse requires the same tool interpreter, source version and inherited tool environment (shell bookkeeping is excluded). The relay passes its own working directory to each independent connection; the daemon does not change process-wide working directory. A changed tool environment or code version requires direct `serve` or an explicit idle daemon stop before reconnecting. `stop-daemon` refuses while clients are connected; the daemon exits automatically after 15 minutes idle. Neither path stops Jupyter or its kernels. Explicit verified session attachment remains required after reconnect. The daemon preloads the tool imports, not a shared SDK Server or tool cache. Each authenticated relay creates an independent Server, controller, validation cache and notification sender; its backend remains connection-scoped. Preloading alone does not durably retain ordinary in-flight execution; opt-in tracked receipts are a separate mechanism. Windows continues to use direct `serve`.
+The relay and daemon mutually authenticate over loopback before exchanging project or MCP data, without sending the private capability itself. Reuse requires the same tool interpreter, source version and inherited tool environment (shell bookkeeping is excluded). The relay passes its own working directory to each independent connection; the daemon does not change process-wide working directory. A changed tool environment or code version requires direct `serve` or an explicit idle daemon stop before reconnecting. `stop-daemon` refuses while clients are connected; the daemon exits automatically after 15 minutes idle. Neither path stops Jupyter or its kernels. Explicit verified session attachment remains required after reconnect. Use direct `serve` on Windows.
+
+### Share one live kernel across hosts
+
+Use this mode only for clients you trust with the **same variables, files and results**. Each host has its own notebook aliases, document bindings, tool list and notifications. A single daemon owns the session lease. The default remains one exclusive controller.
+
+1. Register both clients with `serve --persistent` in the same tool environment. After the user selects a project and Python, call `start_session(project=…, python_path=…, shared=true)` on the first client. Keep its `state_dir`.
+2. On the other client, call `attach_session(state_dir=…, project=…, python_path=…, shared=true)`. The project, interpreter, environment and live kernel generation must match. Check `shared` and `attached_hosts` in the structured `session_info` result. Refresh the tool list.
+3. Select a notebook on **each** host with `use_notebook`. Use the cell revision workflow above from the first edit. Shared reads also verify the kernel generation. A failed check can require a fresh selection. Losing one host does not revoke another host's bindings.
+4. Use `detach_session` when leaving. Only the sole remaining host may stop or restart the session. After an unexpected disconnect the daemon can keep the last lease warm for up to 15 minutes. An explicit final detach releases it immediately. To return, attach again with `shared=true`. A new daemon can adopt the same verified running kernel. It cannot restore lost kernel memory.
+
+### Queue kernel code and recover a result
+
+A shared session orders work one turn at a time. Separate sessions can run in parallel. Only `queue_execution` creates a durable waiting position. Use ordinary notebook tools for cell changes and notebook outputs.
+
+| Action | Call or result |
+| --- | --- |
+| Submit | Generate a new UUID. Call `queue_execution(operation_id=…, code=…)` on the selected shared session. Keep the ID, original input and `state_dir`. The initial `WAITING` receipt records admission. |
+| Check progress | Use `list_execution_receipts(state_dir=…, kind="queued")` for submission order or `read_execution_receipt(state_dir=…, operation_id=…, kind="queued")` for one response. Both read private local records, including after disconnect. |
+| Cancel | Call `cancel_queued_execution(operation_id=…)`. Only `WAITING` or `PAUSED` can become `CANCELLED`. Check the returned state. The kernel is never interrupted. |
+| Continue after loss | Check the receipt first. After a fresh verified shared attachment, an abandoned `RUNNING` claim becomes `UNKNOWN` and unsent work becomes `PAUSED`. Resume the earliest paused job with the **same ID and code** or cancel it before resuming later jobs. |
+
+`RUNNING` records the point after which execution may have happened. `RETURNED` and `ERROR` retain the tool outcome. Inspect the response for Python errors. Treat `UNKNOWN` as a possible side effect. Repeating the same queued request returns existing evidence after dispatch. Switching tools, sessions or IDs creates a separate request and can repeat work.
+
+The queue stores a request fingerprint, sequence and bounded result in a separate private SQLite file. It stores no copy of pending source. Keep the input available to resume unsent work. Each session accepts up to 256 queue records. The encoded request and retained response are each limited to 256 KiB. Output can contain sensitive information. Check `output_omitted` when the response exceeds the limit or contains the session credential.
 
 ## Python environments
 
@@ -201,7 +231,7 @@ Receipts remain in the managed local session directory after explicit shutdown. 
 
 ## Environment, session and receipt tools
 
-The management/receipt tools remain discoverable before selection, after detach or degraded backend loss. Ordinary notebook tools require a verified selected environment and a healthy initialized backend. Proved transport loss fences them immediately while retirement drains accepted work. Only after an exact retirement, a previously established candidate can conditionally retain the two existing read schemas; all mutations and new execution stay unavailable. Losing the last candidate withdraws those read schemas. Calls for unavailable notebook operations are rejected, including calls using an old cached list. When an actual visible surface change is established after explicit lifecycle operations or autonomous retirement, the controller schedules the standard MCP `notifications/tools/list_changed` message to that same initialized host, not to other connections. If both fingerprints of an evaluated list are unavailable, its next valid observation schedules one conservative invalidation without asserting an exact change. For an explicit lifecycle operation or a degraded read that actually changes the visible inventory, the controller awaits settlement of the associated recorded invalidation before the normal result or error, outside the ownership lock; autonomous loss still schedules independently. Each connection serializes its list evaluations through handler return, so an older waiting list cannot overwrite a newer SDK validation cache. A list likewise settles only a newly scheduled invalidation from that evaluation before returning, including SDK validation cache fills. An uncontended unchanged list or ordinary cache hit does not add a notification wait; concurrent list evaluations are ordered within that connection. Each notification send is bounded and is not retried. A cancelled request or a later independent autonomous change is not ordered by that response barrier. The sender never replays a notebook operation or starts a backend. Delivery and host UI refresh are not guaranteed if the host closes, the send times out or the client ignores the notification. Refresh explicitly when needed. A new connection requires explicit verified attachment; failed attachment must not become a new session.
+The management/receipt tools remain discoverable before selection, after detach or degraded backend loss. Ordinary notebook tools require a verified selected environment and a healthy initialized backend. Proved transport loss fences them immediately while retirement drains accepted work. Only after an exact retirement, a previously established candidate can conditionally retain the two existing read schemas; all mutations and new execution stay unavailable. Losing the last candidate withdraws those read schemas. Calls for unavailable notebook operations are rejected, including calls using an old cached list. When an actual visible surface change is established after explicit lifecycle operations or autonomous retirement, the controller schedules the standard MCP `notifications/tools/list_changed` message to that same initialized host, not to other connections. If both fingerprints of an evaluated list are unavailable, its next valid observation schedules one conservative invalidation without asserting an exact change. For an explicit lifecycle operation or a degraded read that actually changes the visible inventory, the controller awaits settlement of the associated recorded invalidation before the normal result or error, outside the ownership lock; autonomous loss still schedules independently. Each connection serializes its list evaluations through handler return, so an older waiting list cannot overwrite a newer SDK validation cache. A list likewise settles only a newly scheduled invalidation from that evaluation before returning, including SDK validation cache fills. An uncontended unchanged list or ordinary cache hit does not add a notification wait; concurrent list evaluations are ordered within that connection. Each notification send is bounded and is not retried. A cancelled request or a later independent autonomous change is not ordered by that response barrier. The sender never replays a notebook operation or starts a backend. Delivery and host UI refresh are not guaranteed if the host closes, the send times out or the client ignores the notification. Refresh explicitly when needed. A new connection requires explicit verified attachment; failed attachment must not become a new session. Queue submission and cancellation require a shared session.
 
 | Tool | Input | Purpose |
 | --- | --- | --- |
@@ -209,20 +239,22 @@ The management/receipt tools remain discoverable before selection, after detach 
 | `inspect_environment` | `python_path` | Check the interpreter and dependencies |
 | `create_environment` | `base_python`, `target_path` | Create a virtual environment |
 | `install_dependencies` | `python_path` | Install required dependencies |
-| `start_session` | `project`, `python_path`, `auto_reconnect` (optional) | Start a session |
+| `start_session` | `project`, `python_path`, `shared`, `auto_reconnect` (optional) | Start a session |
 | `session_info` | None | Get environment, kernel, and connection details |
 | `list_preserved_sessions` | None | List saved session metadata (not a liveness check) |
-| `attach_session` | `state_dir`, `project`, `python_path`, `auto_reconnect` (optional) | Reattach a verified live kernel generation |
+| `attach_session` | `state_dir`, `project`, `python_path`, `shared`, `auto_reconnect` (optional) | Reattach a verified live kernel generation |
 | `detach_session` | None | Release the controller without stopping Jupyter |
 | `stop_session` | None | Explicitly stop the current session |
 | `recover_receipt_storage` | `state_dir` | Explicit local recovery after an interrupted write, while exclusively detached |
+| `queue_execution` | `operation_id`, `code` | Schedule kernel code or retrieve prior evidence in a shared session |
+| `cancel_queued_execution` | `operation_id` | Cancel unsent work in a shared session |
 | `submit_tracked_code` | `operation_id`, `code` | Opt in to a single tracked snippet in the selected verified idle kernel |
 | `read_execution_receipt` | `state_dir`, `operation_id`, `kind` (optional) | Pure local read of last durable evidence |
 | `list_execution_receipts` | `state_dir`, `kind` (optional) | Pure local summary list |
 | `reconcile_execution` | `operation_id` | Observe the known queue request in a selected verified idle session |
 | `reconcile_saved_execution` | `state_dir`, `project`, `python_path`, `operation_id` | Observe a saved UID under temporary exclusive ownership without attaching the notebook backend |
 
-These 16 management and receipt tools are always discoverable; their operations still require the matching state and user authorization. Connected backends expose up to 17 notebook tools from the allowlist: `list_files`, `list_kernels`, `list_notebooks`, `use_notebook`, `unuse_notebook`, `read_notebook`, `insert_cell`, `overwrite_cell_source`, `edit_cell_source`, `execute_cell`, `insert_execute_code_cell`, `read_cell`, `delete_cell`, `clear_cell_output`, `move_cell`, `execute_code`, and `restart_notebook`. The five read-only tools are `list_files`, `list_kernels`, `list_notebooks`, `read_notebook`, and `read_cell`; mutations and execution have separate generation checks. Restart remains user-requested only.
+The 16 management and receipt tools are always listed. Each action requires the matching state and user authorization. A shared attachment adds `cancel_queued_execution`. It also adds `queue_execution` when `execute_code` is available. Connected backends expose up to 17 notebook tools. These are `list_files`, `list_kernels`, `list_notebooks`, `use_notebook`, `unuse_notebook`, `read_notebook`, `insert_cell`, `overwrite_cell_source`, `edit_cell_source`, `execute_cell`, `insert_execute_code_cell`, `read_cell`, `delete_cell`, `clear_cell_output`, `move_cell`, `execute_code`, and `restart_notebook`. The five read-only tools are `list_files`, `list_kernels`, `list_notebooks`, `read_notebook`, and `read_cell`; mutations and execution have separate generation checks. Restart remains user-requested only.
 
 ## Development and verification
 

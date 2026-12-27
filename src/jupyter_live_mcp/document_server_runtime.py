@@ -104,6 +104,7 @@ _MAX_NODES = 32768
 _MAX_CHARS = 900_000
 _MAX_RESPONSE = 4 * 1024 * 1024
 _MAX_OWNER = 128
+_HOST_LENGTH = 24
 _MAX_REQUEST = 16 * 1024
 _MAX_MAPPED_PATH = 4096
 _REGISTRY_VERSION = 2
@@ -229,6 +230,8 @@ class _Owner:
     digest: str
     kernel_id: str
     generation: str
+    host: str = ""
+    host_digest: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -265,11 +268,34 @@ def _private_file(name: str, limit: int) -> bytes:
             for field in fields
         ):
             raise _UnavailableError
-        if name == "document-owner" and not owner_lock_held(fd, data):
+        if path.name == "document-owner" and not owner_lock_held(fd, data):
             raise _UnavailableError
         return data
     finally:
         os.close(fd)
+
+
+def _host_record(host: str) -> bytes:
+    if (
+        _state_directory is None
+        or len(host) != _HOST_LENGTH
+        or any(c not in "0123456789abcdef" for c in host)
+    ):
+        raise _UnavailableError
+    directory = "document-host-" + host
+    stamp = (_state_directory / directory).lstat()
+    if not stat.S_ISDIR(stamp.st_mode) or stamp.st_uid != os.getuid() or stamp.st_mode & 0o077:
+        raise _UnavailableError
+    return _private_file(directory + "/document-owner", _MAX_OWNER)
+
+
+def _host_retired(owner: _Owner) -> bool:
+    if not owner.host:
+        return False
+    try:
+        return hashlib.sha256(_host_record(owner.host)).hexdigest() != owner.host_digest
+    except (OSError, _UnavailableError, ValueError):
+        return True
 
 
 def _private_lease(pid: int) -> None:
@@ -934,9 +960,18 @@ class _Adapter:
             raise _UnavailableError
         original = _private_file("document-owner", 128)
         pid, secret = owner_record(original)
-        if not secrets.compare_digest(secret, capability):
+        parent, separator, scope = capability.partition(".")
+        if not secrets.compare_digest(secret, parent):
             raise _UnavailableError
         _private_lease(pid)
+        host = host_digest = ""
+        if separator:
+            host, _, child = scope.partition(".")
+            record = _host_record(host)
+            child_pid, child_secret = owner_record(record)
+            if child_pid != pid or not secrets.compare_digest(child_secret, child):
+                raise _UnavailableError
+            host_digest = hashlib.sha256(record).hexdigest()
         digest = hashlib.sha256(original).hexdigest()
         if digest != self.owner_digest:
             self.bindings.clear()
@@ -964,13 +999,13 @@ class _Adapter:
             or kernel not in manager
         ):
             raise _UnavailableError
-        return _Owner(digest, kernel, generation)
+        return _Owner(digest, kernel, generation, host, host_digest)
 
     def _purge_revoked(self) -> None:
         # A cleaned/replaced room must not be held alive by a stale handle.
         # The bounded room authority owns descriptor cleanup, not this map.
         for handle, binding in tuple(self.bindings.items()):
-            if binding.proof.revoked:
+            if binding.proof.revoked or _host_retired(binding.owner):
                 _ = self.bindings.pop(handle, None)
 
         self.revisions.prune(self.bindings)
@@ -1032,6 +1067,9 @@ class _Adapter:
             _, path = self._selected(handle, owner)
             return {"path": path, "file_id": self.bindings[handle].file_id}
         if operation == "revoke" and set(body) == {"op", "handle"}:
+            selected = self.bindings.get(handle)
+            if selected is not None and selected.owner != owner:
+                raise _UnavailableError
             _ = self.bindings.pop(handle, None)
             self.revisions.prune(self.bindings)
             return {"revoked": True}
