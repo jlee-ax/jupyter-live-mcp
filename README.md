@@ -1,4 +1,9 @@
-# Jupyter Live MCP
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/jupyter-live-mcp-dark.png">
+    <img src="docs/assets/jupyter-live-mcp-light.png" width="272" alt="Jupyter Live MCP">
+  </picture>
+</p>
 
 [English](README.md) | [한국어](README.ko.md)
 
