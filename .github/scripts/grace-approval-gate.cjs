@@ -73,11 +73,11 @@ const check = requireEvidence;
 
 // The future setup squash is the product base. Its SHA is bound at dispatch.
 const RELEASE = Object.freeze({
-  beforeSetup: 'b555f47b27f4f3cc575002d161f16c10b6045aee',
-  manifest: 'a424d58244416465e027fbc56eff363741e061dd4e14e30ff4a9604e1b215c60',
-  payload: '22493f1114e41ab563dfcd88815af0c0b42bb392ca7dca34a4a64a82c851d80c',
+  beforeSetup: 'ecea95e2ef426f8d61f41584cfba01349fcfead1',
+  manifest: 'b53dc9484faa795d7721b9cff11693d09dbe6d251666a6070bedbd743b137ecf',
+  payload: '7ee22ad9fdfff19063efd5e38c73f61499f93a5a26092a04f6e108474b65920e',
   count: 36,
-  bytes: 1033911,
+  bytes: 1038714,
   extra: Object.freeze(['CHANGELOG.ko.md', 'CHANGELOG.md', 'VERIFICATION.ko.md', 'VERIFICATION.md', 'pyproject.toml', 'uv.lock']),
   previous: Object.freeze({
     ...PROTECTED_BLOBS,
