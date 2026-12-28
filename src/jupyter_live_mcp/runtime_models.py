@@ -8,6 +8,16 @@ from pydantic import BaseModel, ConfigDict, Field
 REGISTRY_VERSION: Final = 2
 
 
+class BackendTarget(BaseModel):
+    """Non-secret launch data for an isolated, still inactive transport."""
+
+    model_config: ClassVar[ConfigDict] = ConfigDict(frozen=True)
+    project: str
+    python: str
+    state_dir: str
+    url: str
+
+
 class SessionInfo(BaseModel):
     """Public identity of a selected-environment Jupyter session."""
 

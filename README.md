@@ -19,7 +19,25 @@ uv tool install git+https://github.com/jlee-ax/jupyter-live-mcp@main
 codex mcp add jupyterLive -- jupyter-live-mcp serve
 ```
 
-`@main` installs the moving development source, not a new stable release.
+`@main` follows ongoing development. The controller, wheel and plugin still report `0.1.0` across multiple revisions. For a repeatable source selection, replace `main` after `@` with the full Git commit ID. Record the selected ID and keep the wheel and dependency versions for each build.
+
+### Check the installation
+
+Run `jupyter-live-mcp --help` in the environment used by your host. Then run `jupyter-live-mcp inspect "/path/to/python"` with the **analysis** interpreter, for example `.venv/bin/python` on macOS and Linux or `.venv\Scripts\python.exe` on Windows. Check `ready` and `missing_packages` against the [Python requirements](#python-environments). This checks the base environment. Optional features have additional requirements.
+
+- **Windows** — Use direct `serve` and ordinary notebook tools. Use explicit attachment to reconnect. Keep session files in a private user directory.
+- **macOS and Linux** — The daemon, shared queue, notebook operation IDs and tracked receipts require private POSIX state. Revision checks and `auto_reconnect=true` also require a verified managed document adapter on a compatible 64-bit runtime. Check for `for_edit` on `read_cell` after selection. If it is absent, avoid concurrent edits.
+
+Only run trusted code. The kernel has your account's file permissions. Keep session directories, token files and saved outputs out of shared projects and logs.
+
+### Upgrade or roll back the CLI
+
+1. Save your notebooks. Record the previous source ID and analysis environment. Let running work finish and check outstanding results. Investigate any `UNKNOWN` outcome before resubmitting code.
+2. After saving any in-memory results you need, stop the affected sessions with `stop_session`. Close MCP connections and, if used, stop the idle daemon with `jupyter-live-mcp stop-daemon`. Stopping a session discards kernel memory.
+3. Replace `COMMIT_SHA` with the target commit ID and run `uv tool install --reinstall "git+https://github.com/jlee-ax/jupyter-live-mcp@COMMIT_SHA"`. To roll back, use the previous ID or reinstall its archived wheel. Source selection alone does not pin transitive dependencies.
+4. Restart the host, repeat the installation check and verify a new session on a disposable notebook. The tool installation leaves the analysis environment separate. Retain the previous environment if you update its packages.
+
+The [bundled plugin](.mcp.json) launches `uvx` from `@main` independently. Reinstalling the CLI leaves that source unchanged. To use a pinned CLI, select its MCP registration and avoid launching a second server for the same work.
 
 ## Architecture
 
@@ -36,7 +54,7 @@ flowchart TB
     end
     subgraph ToolEnv["uv-managed tool environment"]
         Relay["Optional authenticated relay / daemon<br/>Private endpoint / capability<br/>Preloaded imports"]
-        Controller["MCP Server / Controller per connection<br/>Own tool cache / bounded notifier<br/>Environment, session, notebook routing"]
+        Controller["MCP Server / Controller per connection<br/>Per-connection schemas / bounded notifier<br/>Environment, session, notebook routing"]
         Pool["Opt-in shared session<br/>One lease per verified kernel<br/>FIFO per session"]
         Supervisor["Backend loss supervisor<br/>Fence, drain, verify optional reconnect"]
         Receipts["Opt-in receipt state machine<br/>Known UID / UNKNOWN"]
@@ -51,9 +69,9 @@ flowchart TB
         Owner["Document owner lock<br/>Additional lock per shared host"]
     end
     subgraph AnalysisEnv["Selected Python environment"]
-        Backend["Datalayer MCP backend per host<br/>Selection / snapshot execution"]
+        Backend["Datalayer MCP backend per host<br/>Verified selection / snapshot execution<br/>Managed cells signal completion"]
         Server["JupyterLab / Jupyter Server<br/>Authenticated loopback"]
-        Probe["Signed native generation<br/>Receipt-only control probe"]
+        Probe["Signed native verification<br/>POSIX worker per lease<br/>Separate receipt control probe"]
         Profile["Optional managed source profile<br/>Physical source / file ID / YDoc room<br/>Existing verified room only"]
         Kernel["Python kernel"]
     end
@@ -70,6 +88,7 @@ flowchart TB
     Pool <-->|"Admit / cancel / claim / settle"| Queue
     Controller -->|"Read queued results"| Queue
 
+    Controller -.->|"Managed startup only<br/>Preload SDK before MCP initialize"| Backend
     Controller <-->|"MCP / stdio<br/>Tools or checked source"| Backend
     Backend -.->|"Optional completed reply copy<br/>Same request, no replay"| Controller
     Controller <-->|"Start / stop / verified REST"| Server
@@ -83,6 +102,8 @@ flowchart TB
     Documents <-->|"Confirm or restore verified aliases"| Backend
     Documents <-->|"Read recovery only"| Profile
     Documents <-->|"Check revision / edit<br/>Publish outputs on match"| Profile
+    Controller -.->|"Opt-in direct cell operation<br/>Revision, snapshot, publication, readback"| Documents
+    Documents -.->|"Recheck before optional follow-up"| Probe
     Documents -->|"Same native generation"| Probe
     Documents -->|"Fence uncertain bound candidates"| Owner
     Controller <-->|"Claim / record / recover"| Operations
@@ -91,7 +112,7 @@ flowchart TB
     Receipts <-->|"Explicit POST / known UID GET"| Server
     Controller -->|"Native verification / receipt control"| Probe
     State -->|"Kernel connection metadata"| Probe
-    Probe <-->|"Signed ZeroMQ, no new WS"| Kernel
+    Probe <-->|"Fresh signed ZeroMQ exchange"| Kernel
 
     Controller <-->|"Exclusive selection / lease"| State
     Server <-->|"Config / token / connection"| State
@@ -105,6 +126,16 @@ flowchart TB
     CLI -->|"Explicit shutdown"| Server
     CLI -->|"Authenticated daemon admin"| Relay
 ```
+
+### Startup and repeated calls
+
+- **Starting a session.** With the managed document profile, an isolated child imports the MCP SDK while Jupyter starts. The controller sends the initialization request only after verifying the kernel. It discards the prepared child if the interpreter, project or connection settings change.
+- **Verifying a live kernel.** On POSIX, a session lease can keep one additional Python worker and its ZeroMQ I/O thread in memory. Each check fetches authenticated server state, rereads the connection file and verifies a fresh signed exchange over a new socket. Detaching or stopping releases the worker. Other platforms and standalone receipt checks use one-shot probes.
+- **Executing a cell.** The [managed child](src/jupyter_live_mcp/_cell_completion.py) wakes on completion and uses the current request’s output for both progress and the final streamed reply. After acquiring the kernel client’s interactive lock, it checks the cell deadline and any cancellation it has received before admitting the kernel request. Notebook preparation may already have cleared old outputs.
+- **Timeouts and cancellation.** For cell execution, insert-and-execute and code execution, use a non-negative `timeout` in seconds. Zero selects the configured default. Cancelling the outer call or reaching its response timeout may leave the child running. The cell can still execute, and the child tracks the worker until it finishes. Do not retry solely because a reply is late.
+- **Calling tools.** Each connection prepares small schemas locally and still validates each message. Active reads use the selected notebook backend at every document size. During export, the managed backend reads each cell’s fields together and preserves separate change notifications for duplicate ID repairs.
+
+Measure server startup, user computation, large output transfer and session recovery separately from repeated calls. The saved session and receipt formats are unchanged.
 
 ### Optional managed document source boundary
 
@@ -128,6 +159,18 @@ At the point of change, the server checks the document, cell ID, position and co
 The worker executes the checked source once. The server checks the target again before applying the result. `OUTPUT_APPLIED` confirms publication. `OUTPUT_CONFLICT` means the target changed or the output could not be represented safely. `OUTPUT_UNVERIFIED` means publication could not be confirmed. Both errors retain the kernel result. When `executed=true`, avoid repeating the code to repair an output issue. If the outcome is `UNKNOWN`, inspect the kernel and notebook first.
 
 Once a revision is used or the controller detects a shared room before a write, subsequent cell changes and executions on this connection need a revision. If an ordinary `execute_cell` first detects sharing, it captures the current cell for that run. Use explicit revisions from the start of a collaboration. Checks cover changes that have reached the server. Unsent keystrokes, external kernel actions and ordinary unguarded calls remain outside that guarantee. Revision-based runs require non-streaming execution.
+
+### Replace one cell and check the published result
+
+This experimental tool helps when an agent works on a cell while someone edits the notebook. Set `JLM_EXPERIMENT_CELL_FUSION=1` on the direct MCP server process and launch `jupyter-live-mcp serve`. It is off by default. After `use_notebook` in a supported managed POSIX session, check that the tool list includes `replace_execute_read_cell`. Older sessions and shared connections may omit it. Keep the notebook open in a connected editor while using this tool. If the server discards the live document, the tool cannot verify an earlier revision.
+
+1. Call `read_cell(cell_index=0, for_edit=true)` and inspect the source and `revision`.
+2. Call `replace_execute_read_cell` with the same `cell_index`, the complete `cell_source` and the returned revision as `expected_revision`. To recover a lost response, save a fresh `operation_id` before the call and include it in the request.
+3. Optional `followup_code` runs as a separate command only after successful execution, publication to the same cell, verified readback and another revision check. It can change kernel state. The `timeout` applies separately to each execution. The internal MCP client waits up to 120 seconds for a response even if you set a longer kernel timeout. Work can continue after that wait ends.
+
+Partial effects can persist. For example, a peer edit after replacement may stop execution or publication. Check `status`, `edit`, `executed`, `publication`, `readback` and `followup` together. An `UNSENT` outcome applies only to that step. For a missing reply or an `UNKNOWN` outcome, avoid replay. Check `read_execution_receipt(kind="notebook", state_dir=…, operation_id=…)` and inspect the notebook and kernel. Read a fresh revision before editing again.
+
+For large matching outputs, `readback.cells[0].outputs_from_execution=true` refers to `execution.outputs`. If `exceeds_receipt_limit=true`, save the original reply because the receipt cannot restore it in full. There is no atomic rollback or guarantee of kernel acceptance.
 
 ## Optional persistent controller
 

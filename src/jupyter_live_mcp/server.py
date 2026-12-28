@@ -24,6 +24,7 @@ from jupyter_live_mcp.controller import NOTEBOOK_TOOLS, Controller, result
 from jupyter_live_mcp.environments import connection_working_dir
 from jupyter_live_mcp.runtime import SessionManager
 from jupyter_live_mcp.runtime_models import SessionRuntimeError
+from jupyter_live_mcp.schema_checks import SchemaChecks
 from jupyter_live_mcp.shared_sessions import QueuedJournal, Session, SessionPool, Submission
 from jupyter_live_mcp.tool_models import (
     AttachInput,
@@ -368,6 +369,8 @@ def create_server(sessions: SessionPool | None = None) -> Server[Controller, Non
     # connection ordered through return, including any async notice settlement.
     # This is not the controller ownership lock or a shared daemon lock.
     inventory_lock = anyio.Lock()
+    checks = SchemaChecks()
+    listed: dict[str, Tool] = {}
 
     @server.list_tools()
     async def list_tools() -> list[Tool]:
@@ -387,11 +390,19 @@ def create_server(sessions: SessionPool | None = None) -> Server[Controller, Non
                 # after a host may have closed. An unchanged list does not wait
                 # on a separate pending autonomous event.
                 await controller.tool_changes.drain_through(scheduled)
+            # The SDK refreshes its list cache on this same return, including
+            # implicit cache fills. No yield between these two publications.
+            listed.clear()
+            listed.update((tool.name, tool) for tool in tools)
             return tools
 
-    @server.call_tool()
+    # Perform jsonschema validation once here with the current advertised schema.
+    @server.call_tool(validate_input=False)
     async def call_tool(name: str, arguments: dict[str, JsonValue]) -> CallToolResult:
         """Return bounded operation errors through MCP without raw process output."""
+        tool = listed.get(name)
+        if tool is not None and (message := checks.input_error(tool.inputSchema, arguments)):
+            return CallToolResult(content=[TextContent(type="text", text=message)], isError=True)
         context = server.request_context
         controller = context.lifespan_context
         controller.tool_changes.bind(context.session.send_tool_list_changed, controller.tools)

@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass
+from functools import partial
 from typing import TYPE_CHECKING, Final, cast
 
 from mcp.shared.exceptions import McpError
@@ -13,6 +15,8 @@ from jupyter_live_mcp.backend import reply_tool
 from jupyter_live_mcp.runtime_models import SessionRuntimeError
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
+
     from pydantic import JsonValue
 
     from jupyter_live_mcp.backend import BackendConnection
@@ -42,6 +46,29 @@ _MAX_TIMEOUT: Final = 3600
 _CONFLICT: Final = (
     "EDIT_CONFLICT: reread the current live selection with for_edit=true. No automatic retry."
 )
+
+
+@dataclass(frozen=True, slots=True)
+class SnapshotGuard:
+    """Check generation after selection and mark uncertainty at SDK dispatch."""
+
+    preflight: Callable[[], Awaitable[None]]
+    send: Callable[[dict[str, JsonValue]], None]
+
+
+async def _call_snapshot(
+    backend: BackendConnection,
+    args: dict[str, JsonValue],
+    data: dict[str, JsonValue],
+    guard: SnapshotGuard | None,
+) -> CallToolResult:
+    scope = reply_tool.set(_SNAPSHOT if reply_tool.get() is not None else None)
+    try:
+        if guard is None:
+            return await backend.call(_SNAPSHOT, args)
+        return await backend.call(_SNAPSHOT, args, before_send=partial(guard.send, data))
+    finally:
+        reply_tool.reset(scope)
 
 
 def supports_revisions(backend: BackendConnection) -> bool:
@@ -170,6 +197,8 @@ class Collaboration:
         backend: BackendConnection,
         name: str,
         args: dict[str, JsonValue],
+        *,
+        guard: SnapshotGuard | None = None,
     ) -> CallToolResult | None:
         """Never forward a revision-aware request as a blind positional operation."""
         explicit = "expected_revision" in args or args.get("for_edit") is True
@@ -193,40 +222,107 @@ class Collaboration:
             raise SessionRuntimeError(message)
         alias = args.pop("notebook_name", None)
         seconds = _execution_limit(name, args)
-        data = await self._docs.edit_request(name, alias, args)
+        data = (
+            await self._docs.edit_request(name, alias, args)
+            if guard is None
+            else await self._docs.edit_request(name, alias, args, preflight=guard.preflight)
+        )
         if data.get("conflict"):
             return _reply({"status": "EDIT_CONFLICT", "message": _CONFLICT}, error=True)
         if name not in _EXEC:
             return _reply(data)
-        return await self._execute(backend, alias, data, seconds)
+        return await self._execute(backend, alias, data, seconds, guard=guard)
+
+    async def guarded_followup(
+        self,
+        backend: BackendConnection,
+        snapshot: dict[str, JsonValue],
+        source: str,
+        seconds: int,
+        *,
+        guard: SnapshotGuard,
+    ) -> dict[str, JsonValue]:
+        """Run explicitly requested code once on the same selected kernel after readback."""
+        observed = await self._docs.edit_request(
+            "followup_guard_v1",
+            None,
+            {
+                "expected_revision": snapshot.get("revision"),
+                "cell_index": snapshot.get("cell_index"),
+            },
+            preflight=guard.preflight,
+        )
+        info = self._runtime.info
+        if (
+            info is None
+            or observed.get("conflict")
+            or observed.get("cell_id") != snapshot.get("cell_id")
+            or type(observed.get("cell_index")) is not int
+            or observed.get("cell_index") != snapshot.get("cell_index")
+            or not isinstance(observed.get("alias"), str)
+        ):
+            return {"status": "FOLLOWUP_UNSENT"}
+        # This private observer only executes against the already selected client.
+        # It cannot select, create, or reorder notebook-manager entries.
+        answer = await _call_snapshot(
+            backend,
+            {
+                "alias": observed["alias"],
+                "kernel_id": info.kernel_id,
+                "source": source,
+                "seconds": seconds,
+            },
+            observed,
+            guard,
+        )
+        result = answer.structuredContent
+        if (
+            answer.isError
+            or not result
+            or type(result.get("execution_count")) is not int
+            or not isinstance(result.get("outputs"), list)
+            or result.get("status") not in ("ok", "error")
+        ):
+            return {"status": "FOLLOWUP_UNKNOWN"}
+        return {
+            "status": "OK" if result["status"] == "ok" else "FOLLOWUP_ERROR",
+            "execution": result,
+        }
 
     async def _execute(
-        self, backend: BackendConnection, alias: JsonValue, data: dict[str, JsonValue], seconds: int
+        self,
+        backend: BackendConnection,
+        alias: JsonValue,
+        data: dict[str, JsonValue],
+        seconds: int,
+        *,
+        guard: SnapshotGuard | None = None,
     ) -> CallToolResult:
         info = self._runtime.info
         if info is None or not isinstance(data.get("source"), str):
             raise SessionRuntimeError(_CONFLICT)
-        scope = reply_tool.set(_SNAPSHOT if reply_tool.get() is not None else None)
-        try:
-            answer = await backend.call(
-                _SNAPSHOT,
-                {
-                    "alias": data["alias"],
-                    "kernel_id": info.kernel_id,
-                    "source": data["source"],
-                    "seconds": seconds,
-                },
-            )
-        finally:
-            reply_tool.reset(scope)
+        if guard is not None and not isinstance(data.get("alias"), str):
+            raise SessionRuntimeError(_CONFLICT)
+        answer = await _call_snapshot(
+            backend,
+            {
+                "alias": data["alias"],
+                "kernel_id": info.kernel_id,
+                "source": data["source"],
+                "seconds": seconds,
+            },
+            data,
+            guard,
+        )
         output = answer.structuredContent
         if answer.isError or output is None:
             message = "Execution outcome is UNKNOWN. Check the kernel before continuing."
             raise SessionRuntimeError(message)
         state = "OUTPUT_UNVERIFIED"
+        observed: dict[str, JsonValue] = {}
         try:
             published = await self._docs.edit_request(
-                "publish",
+                "publish_read_v1" if guard is not None else "publish",
                 alias,
                 {
                     "expected_revision": data["revision"],
@@ -239,11 +335,14 @@ class Collaboration:
                 state = "OUTPUT_CONFLICT"
             elif published.get("cell_id") == data["cell_id"]:
                 state = "OUTPUT_APPLIED"
+                if guard is not None:
+                    observed["readback"] = published
         except (OSError, RuntimeError, ValueError, McpError):
             # An executed result remains valuable even if its target disappeared.
             pass
         return _reply(
             {
+                **observed,
                 "publication": state,
                 "cell_id": data["cell_id"],
                 "execution": output,

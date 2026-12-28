@@ -5,9 +5,12 @@ from __future__ import annotations
 
 import json
 import os
+import re
+from contextlib import contextmanager
+from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Final, Literal
 
 import anyio
 import httpx2
@@ -16,8 +19,14 @@ from mcp.shared.exceptions import McpError
 from mcp.types import CallToolResult, TextContent, Tool, ToolAnnotations
 from pydantic import BaseModel, JsonValue, ValidationError
 
-from jupyter_live_mcp.backend import BackendTransportLostError, reply_tool
-from jupyter_live_mcp.collaboration import Collaboration, revision_schema, supports_revisions
+from jupyter_live_mcp._cell_completion import same_json_value
+from jupyter_live_mcp.backend import BackendConnection, BackendTransportLostError, reply_tool
+from jupyter_live_mcp.collaboration import (
+    Collaboration,
+    SnapshotGuard,
+    revision_schema,
+    supports_revisions,
+)
 from jupyter_live_mcp.document_profile import DOCUMENT_PROFILE
 from jupyter_live_mcp.document_recovery import DocumentRecovery
 from jupyter_live_mcp.environments import (
@@ -27,10 +36,11 @@ from jupyter_live_mcp.environments import (
     inspect_environment,
     install_dependencies,
 )
-from jupyter_live_mcp.execution_ledger import ExecutionLedger
+from jupyter_live_mcp.execution_ledger import MAX_OUTPUT_BYTES, ExecutionLedger
 from jupyter_live_mcp.kernel_identity import KernelBusyError
 from jupyter_live_mcp.notebooks import create_notebook
 from jupyter_live_mcp.runtime_models import SessionRuntimeError
+from jupyter_live_mcp.schema_checks import SchemaChecks
 from jupyter_live_mcp.session_registry import SessionLease
 from jupyter_live_mcp.shared_sessions import QueuedJournal, Submission
 from jupyter_live_mcp.tool_journal import ToolJournal, recorded_call, with_operation_id
@@ -53,9 +63,8 @@ from jupyter_live_mcp.tool_notifications import ToolChangeNotifier
 from jupyter_live_mcp.tracked_execution import TrackedExecutions
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Awaitable, Callable, Generator, Sequence
 
-    from jupyter_live_mcp.backend import BackendConnection
     from jupyter_live_mcp.document_recovery import PendingRead
     from jupyter_live_mcp.runtime import SessionManager
     from jupyter_live_mcp.runtime_models import SessionInfo
@@ -81,6 +90,214 @@ NOTEBOOK_TOOLS: Final = frozenset(
         "restart_notebook",
     }
 )
+
+
+_FUSION: Final = "replace_execute_read_cell"
+_PARTS: Final = frozenset({"overwrite_cell_source", "execute_cell", "read_cell"})
+_MANAGER_TOOLS: Final = frozenset(
+    {"unuse_notebook", "execute_cell", "insert_execute_code_cell", "execute_code"}
+)
+
+
+def _fusion_tool() -> Tool:
+    return with_operation_id(
+        Tool(
+            name=_FUSION,
+            description=(
+                "Experimental. After read_cell(for_edit=true), replace, execute once, and "
+                "read back that current code cell. Partial changes are possible. Inspect status, "
+                "publication, execution and readback. Optional followup_code runs once as a "
+                "separate kernel command only after successful publication and readback. The "
+                "timeout applies to each execution. For large identical outputs, "
+                "readback.cells[0].outputs_from_execution means its outputs equal "
+                "execution.outputs. If exceeds_receipt_limit is true, "
+                "retain this response locally. Never retry an uncertain result."
+            ),
+            inputSchema={
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["cell_index", "cell_source", "expected_revision"],
+                "properties": {
+                    "cell_index": {"type": "integer", "minimum": 0},
+                    "cell_source": {"type": "string"},
+                    "followup_code": {"type": "string", "minLength": 1, "maxLength": 16384},
+                    "expected_revision": {"type": "string", "pattern": "^[a-f0-9]{32}$"},
+                    "timeout": {"type": "integer", "minimum": 0, "maximum": 3600, "default": 0},
+                },
+            },
+            annotations=ToolAnnotations(
+                readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=True
+            ),
+        )
+    )
+
+
+def _share_readback(data: dict[str, JsonValue]) -> dict[str, JsonValue]:
+    """Omit only a verified duplicate. Preserve the original kernel payload and source."""
+    readback = data.get("readback")
+    execution = data.get("execution")
+    if not isinstance(readback, dict) or not isinstance(execution, dict):
+        return data
+    cells = readback.get("cells")
+    if not isinstance(cells, list) or len(cells) != 1 or not isinstance(cells[0], dict):
+        return data
+    cell = cells[0]
+    output = execution.get("outputs")
+    if (
+        not isinstance(output, list)
+        or data.get("publication") != "OUTPUT_APPLIED"
+        or cell.get("id") != data.get("cell_id")
+        or type(execution.get("execution_count")) is not int
+        or not same_json_value(cell.get("execution_count"), execution["execution_count"])
+        or not same_json_value(cell.get("outputs"), output)
+    ):
+        return data
+    observed = cell.copy()
+    del observed["outputs"]
+    observed["outputs_from_execution"] = True
+    return {**data, "readback": {**readback, "cells": [observed]}}
+
+
+def _fusion_result(data: dict[str, JsonValue], status: str) -> CallToolResult:
+    data["status"] = status
+
+    def pack(value: dict[str, JsonValue]) -> CallToolResult:
+        return CallToolResult(
+            content=[TextContent(type="text", text=json.dumps(value, ensure_ascii=False))],
+            structuredContent=value,
+            isError=status != "OK",
+        )
+
+    reply = pack(data)
+    # Only this new tool may use the optional reference. Never change an
+    # existing notebook tool, the journal format, or the receipt byte limit.
+    first = reply.content[0]
+    if (
+        isinstance(first, TextContent)
+        and len(first.text) > MAX_OUTPUT_BYTES // 12
+        and len(reply.model_dump_json(by_alias=True, exclude_none=True).encode()) > MAX_OUTPUT_BYTES
+    ):
+        compact = _share_readback(data)
+        reply = pack(compact)
+        if len(reply.model_dump_json(by_alias=True, exclude_none=True).encode()) > MAX_OUTPUT_BYTES:
+            reply = pack({**compact, "exceeds_receipt_limit": True})
+    return reply
+
+
+def _execution_status(result: CallToolResult, data: dict[str, JsonValue]) -> str | None:
+    answer: dict[str, JsonValue] = result.structuredContent or {}
+    if result.isError and answer.get("status") == "EDIT_CONFLICT":
+        data.update(executed=False, publication="UNSENT")
+        return "EXECUTION_CONFLICT"
+    execution = answer.get("execution")
+    if answer.get("executed") is not True or not isinstance(execution, dict):
+        return "EXECUTION_UNKNOWN"
+    data.update(executed=True, execution=execution, publication=answer.get("publication"))
+    if result.isError or answer.get("publication") != "OUTPUT_APPLIED":
+        return (
+            "OUTPUT_CONFLICT"
+            if answer.get("publication") == "OUTPUT_CONFLICT"
+            else "OUTPUT_UNVERIFIED"
+        )
+    if answer.get("cell_id") != data["cell_id"]:
+        return "OUTPUT_UNVERIFIED"
+    return None
+
+
+def _verify_readback(
+    snapshot: dict[str, JsonValue],
+    data: dict[str, JsonValue],
+    edit: dict[str, JsonValue],
+    *,
+    current: bool,
+) -> str:
+    data["readback"] = snapshot
+    cells = snapshot.get("cells")
+    execution = data["execution"]
+    if (
+        not isinstance(execution, dict)
+        or type(snapshot.get("cell_index")) is not int
+        or snapshot.get("cell_index") != edit["cell_index"]
+        or not isinstance(cells, list)
+        or len(cells) != 1
+        or not isinstance(cells[0], dict)
+    ):
+        return "READBACK_UNKNOWN"
+    cell = cells[0]
+    if (
+        not current
+        or cell.get("id") != data["cell_id"]
+        or cell.get("source") != edit["cell_source"]
+        or cell.get("cell_type") != "code"
+        or not isinstance(execution.get("outputs"), list)
+        or type(execution.get("execution_count")) is not int
+        or not same_json_value(cell.get("execution_count"), execution["execution_count"])
+        or not same_json_value(cell.get("outputs"), execution["outputs"])
+    ):
+        return "READBACK_MISMATCH"
+    return "OK" if execution.get("status") == "ok" else "KERNEL_ERROR"
+
+
+def _pending_result() -> dict[str, JsonValue]:
+    return {"edit": "UNSENT", "executed": False, "publication": "UNSENT", "readback": None}
+
+
+@dataclass(slots=True, repr=False)
+class _CombinedCall:
+    """Hold the arguments and last known outcome of one serialized request."""
+
+    edit: dict[str, JsonValue]
+    run: dict[str, JsonValue]
+    run_schema: object
+    current: Callable[[], bool]
+    generation: Callable[[str], Awaitable[None]]
+    recover: bool
+    failure: str = "UNSENT"
+    data: dict[str, JsonValue] = field(default_factory=_pending_result)
+
+    async def ready(self, step: Literal["edit", "execute", "followup"]) -> None:
+        """Verify selection and generation. Local dispatch can still be refused."""
+        if not self.current():
+            message = "Selection changed before dispatch."
+            raise SessionRuntimeError(message)
+        command = "overwrite_cell_source" if step == "edit" else "execute_cell"
+        await self.generation(command)
+        if not self.current():
+            message = "Selection changed during validation."
+            raise SessionRuntimeError(message)
+
+    def guard(self, step: Literal["execute", "followup"]) -> SnapshotGuard:
+        return SnapshotGuard(partial(self.ready, step), partial(self.sending, step))
+
+    def sending(
+        self,
+        step: Literal["edit", "execute", "followup"],
+        snapshot: dict[str, JsonValue] | None = None,
+    ) -> None:
+        """Only a request handed to HTTP or the SDK may have an unknown outcome."""
+        if not self.current():
+            message = "Selection changed at dispatch."
+            raise SessionRuntimeError(message)
+        if step == "edit":
+            self.failure = "EDIT_UNKNOWN"
+            self.data["edit"] = "UNKNOWN"
+        elif step == "execute":
+            if (
+                not snapshot
+                or snapshot.get("cell_id") != self.data["cell_id"]
+                or type(snapshot.get("cell_index")) is not int
+                or snapshot.get("cell_index") != self.edit["cell_index"]
+                or snapshot.get("source") != self.edit["cell_source"]
+                or not isinstance(revision := snapshot.get("revision"), str)
+                or not re.fullmatch("[a-f0-9]{32}", revision)
+            ):
+                message = "The execution snapshot did not match the authorized edit."
+                raise SessionRuntimeError(message)
+            self.failure = "EXECUTION_UNKNOWN"
+            self.data.update(executed=None, publication="UNKNOWN")
+        else:
+            self.failure = "FOLLOWUP_UNKNOWN"
+            self.data["followup"] = {"status": self.failure}
 
 
 MAX_RECONNECTIONS: Final = 3
@@ -247,8 +464,19 @@ class Controller:
         """Bind the backend and owned runtime to a serialized controller."""
         self.backend: BackendConnection = backend
         self.runtime: SessionManager = runtime
+        self._fusion_checks: SchemaChecks | None = (
+            SchemaChecks()
+            if os.getenv("JLM_EXPERIMENT_CELL_FUSION") == "1" and type(self) is Controller
+            else None
+        )
         self._tracked: TrackedExecutions = TrackedExecutions(runtime)
         self._shared: bool = owner_lock is not None
+        if (
+            not self._shared
+            and self._fusion_checks is not None
+            and type(backend) is BackendConnection
+        ):
+            backend.prepare_private_results = True
         self._documents: DocumentRecovery = DocumentRecovery(runtime, backend, shared=self._shared)
         self._collaboration: Collaboration = Collaboration(self._documents, runtime)
         self._lock: anyio.Lock = owner_lock or anyio.Lock()
@@ -506,6 +734,21 @@ class Controller:
             message = "Notebook activation is unavailable. No notebook was created."
             raise SessionRuntimeError(message)
 
+    def _fusion_available(self) -> bool:
+        return (
+            self._fusion_checks is not None
+            and not self._shared
+            and not self._closing
+            and self._notebook_ready()
+            and not self._unbound
+            and not self.backend.transport_lost
+            and self._documents.current_available
+            and self._documents.available
+            and self._documents.combined_available
+            and supports_revisions(self.backend)
+            and {tool.name for tool in self.backend.tools} >= _PARTS
+        )
+
     def tools(self) -> list[Tool]:
         """Expose notebook operations only after a confirmed selection and live backend."""
         tools = management_tools(self._working_dir)
@@ -516,6 +759,8 @@ class Controller:
                 if tool.name in allowed:
                     public = with_operation_id(tool)
                     tools.append(revision_schema(public) if supported else public)
+            if self._fusion_available():
+                tools.append(_fusion_tool())
         elif (
             self._selection_confirmed
             and self.runtime.info is not None
@@ -539,11 +784,14 @@ class Controller:
         try:
             async with self._lock:
                 unbound = self._unbound
+                combined = self._fusion_available()
                 before = self.tool_changes.watermark
                 try:
-                    if name in NOTEBOOK_TOOLS | {"submit_tracked_code", "reconcile_execution"} and (
-                        admission != (self.backend, self.backend.epoch, self.runtime.info)
-                    ):
+                    if name in NOTEBOOK_TOOLS | {
+                        _FUSION,
+                        "submit_tracked_code",
+                        "reconcile_execution",
+                    } and (admission != (self.backend, self.backend.epoch, self.runtime.info)):
                         message = "Transport changed while queued. No operation was sent."
                         raise SessionRuntimeError(message)
                     return await self._dispatch(name, args)
@@ -551,8 +799,15 @@ class Controller:
                     if (
                         self._withdraw_lost_selection()
                         or unbound != self._unbound
+                        or combined != self._fusion_available()
+                        # tools/list may have seen the binding withheld during dispatch.
+                        # Reconcile the last published list even if both endpoints agree.
+                        or (combined and name in _MANAGER_TOOLS)
                         or explicit
-                        or (name in {"read_notebook", "read_cell"} and self.backend.transport_lost)
+                        or (
+                            name in {"read_notebook", "read_cell", _FUSION}
+                            and self.backend.transport_lost
+                        )
                         or name in {"use_notebook", "restart_notebook"}
                     ):
                         self.tool_changes.observe()
@@ -693,7 +948,20 @@ class Controller:
         dispatch = partial(
             self._live_call, read=read, recover=self._automatic or "operation_id" in args
         )
-        if name in NOTEBOOK_TOOLS and "operation_id" in args:
+        if name == _FUSION:
+            checks = self._fusion_checks
+            if checks is None or not self._fusion_available():
+                message = "Select a verified direct live notebook. No request was sent."
+                raise SessionRuntimeError(message)
+            if (
+                checks.input_error(_fusion_tool().inputSchema, args)
+                or type(args["cell_index"]) is not int
+                or type(args.get("timeout", 0)) is not int
+            ):
+                message = "Invalid combined request. No operation was sent."
+                raise SessionRuntimeError(message)
+            dispatch = partial(self._fusion, recover=self._automatic or "operation_id" in args)
+        if name in NOTEBOOK_TOOLS | {_FUSION} and "operation_id" in args:
             if self._journal_warning:
                 info = await self.runtime.tracked_context()
                 await self._recover_journal(info)
@@ -702,6 +970,156 @@ class Controller:
                     raise SessionRuntimeError(message)
             return await recorded_call(self.runtime, dispatch, name, args, self._write_failed)
         return await dispatch(name, args)
+
+    def _fusion_inputs(
+        self, args: dict[str, JsonValue], checks: SchemaChecks, *, recover: bool
+    ) -> _CombinedCall:
+        admission = self.backend, self.backend.epoch, self.runtime.info, self.runtime.document_owner
+
+        def current() -> bool:
+            return self._fusion_available() and admission == (
+                self.backend,
+                self.backend.epoch,
+                self.runtime.info,
+                self.runtime.document_owner,
+            )
+
+        index, source = args["cell_index"], args["cell_source"]
+        edit = {
+            "cell_index": index,
+            "cell_source": source,
+            "expected_revision": args["expected_revision"],
+        }
+        run = {
+            "cell_index": index,
+            "stream": False,
+            "timeout": args.get("timeout", 0),
+            "expected_revision": args["expected_revision"],
+        }
+        read = {"cell_index": index, "for_edit": True, "include_outputs": True}
+        schemas = {
+            tool.name: revision_schema(with_operation_id(tool)).inputSchema
+            for tool in self.backend.tools
+            if tool.name in _PARTS
+        }
+        for target, payload in (
+            ("overwrite_cell_source", edit),
+            ("execute_cell", run),
+            ("read_cell", read),
+        ):
+            if checks.input_error(schemas[target], payload):
+                message = "Component validation failed. No operation was sent."
+                raise SessionRuntimeError(message)
+        return _CombinedCall(
+            edit, run, schemas["execute_cell"], current, self._combined_generation, recover
+        )
+
+    async def _combined_generation(self, name: str) -> None:
+        """Fence replacement during the awaited inspection of restored paths."""
+        await self._ensure_notebook_generation(name)
+        if self._reconnections:
+            # Recovered bindings require real room inspection. Do not carry
+            # the generation observed before that wait across a kernel send.
+            await self._check_generation()
+
+    @contextmanager
+    def _combined_reply(self, call: _CombinedCall) -> Generator[None]:
+        scope = reply_tool.set("execute_cell" if call.recover else None)
+        before = self.backend.recovered_replies
+        try:
+            yield
+        finally:
+            reply_tool.reset(scope)
+        if self.backend.recovered_replies > before:
+            self._recovered_replies += 1
+
+    async def _combined_edit(self, call: _CombinedCall, checks: SchemaChecks) -> str | None:
+        self._collaboration.active = True
+        if not call.current():
+            return call.failure
+        changed = await self._documents.edit_request(
+            "replace_code_revision_v1",
+            None,
+            call.edit,
+            preflight=partial(call.ready, "edit"),
+            before_send=partial(call.sending, "edit"),
+        )
+        if changed.get("conflict"):
+            call.data["edit"] = "REJECTED"
+            return "EDIT_CONFLICT"
+        if (
+            type(changed.get("cell_index")) is not int
+            or changed.get("cell_index") != call.edit["cell_index"]
+            or not isinstance(changed.get("cell_id"), str)
+        ):
+            return call.failure
+        call.data.update(edit="APPLIED", cell_id=changed["cell_id"])
+        call.failure = "EXECUTION_UNSENT"
+        call.run["expected_revision"] = changed.get("revision")
+        if not call.current() or checks.input_error(call.run_schema, call.run):
+            return call.failure
+        return None
+
+    async def _combined_execute(self, call: _CombinedCall) -> str:
+        # A peer can intervene after editing. Check the new revision and wait
+        # for the immutable snapshot before the last kernel generation probe.
+        if not call.current():
+            return call.failure
+        with self._combined_reply(call):
+            result = await self._collaboration.dispatch(
+                self.backend,
+                "execute_cell",
+                call.run,
+                guard=call.guard("execute"),
+            )
+        if result is None:
+            return call.failure
+        if (problem := _execution_status(result, call.data)) is not None:
+            return problem
+        call.failure = "READBACK_UNKNOWN"
+        answer: dict[str, JsonValue] = result.structuredContent or {}
+        snapshot = answer.get("readback")
+        if not isinstance(snapshot, dict):
+            return call.failure
+        return _verify_readback(snapshot, call.data, call.edit, current=call.current())
+
+    async def _combined_followup(self, call: _CombinedCall, source: str) -> str:
+        snapshot = call.data["readback"]
+        if not isinstance(snapshot, dict):
+            return "READBACK_UNKNOWN"
+        # The guard consumes this revision. Do not offer a spent token for editing.
+        call.data["readback"] = {k: v for k, v in snapshot.items() if k != "revision"}
+        call.failure = "FOLLOWUP_UNSENT"
+        call.data["followup"] = {"status": call.failure}
+        timeout = call.run.get("timeout")
+        seconds = timeout if isinstance(timeout, int) and timeout else 120
+        with self._combined_reply(call):
+            follow = await self._collaboration.guarded_followup(
+                self.backend, snapshot, source, seconds, guard=call.guard("followup")
+            )
+        call.data["followup"] = follow
+        return str(follow["status"])
+
+    async def _fusion(
+        self, name: str, args: dict[str, JsonValue], *, recover: bool
+    ) -> CallToolResult:
+        # Already inside call's owner lock. A single journal claim covers every step.
+        checks = self._fusion_checks
+        if checks is None or not self._fusion_available() or name != _FUSION:
+            message = "No combined operation was sent."
+            raise SessionRuntimeError(message)
+        call = self._fusion_inputs(args, checks, recover=recover)
+        try:
+            status = await self._combined_edit(call, checks)
+            if status is None:
+                status = await self._combined_execute(call)
+            followup = args.get("followup_code")
+            if status == "OK" and isinstance(followup, str):
+                status = await self._combined_followup(call, followup)
+            return _fusion_result(call.data, status)
+        except (OSError, RuntimeError, ValueError, McpError, httpx2.HTTPError):
+            # The next stage is never attempted if its predecessor's outcome is uncertain.
+            return _fusion_result(call.data, call.failure)
 
     def _write_failed(self) -> None:
         self._journal_warning = "write_unverified"
@@ -719,6 +1137,15 @@ class Controller:
     async def _live_call(
         self, name: str, args: dict[str, JsonValue], *, read: PendingRead | None, recover: bool
     ) -> CallToolResult:
+        # A saved reply must remain readable. Reject new negative deadlines
+        # here, before even the insert half of a compound execution can run.
+        if name in {"execute_cell", "insert_execute_code_cell", "execute_code"}:
+            timeout = args.get("timeout")
+            if isinstance(timeout, int | float) and timeout < 0:
+                message = "Use a non-negative timeout in seconds. Zero selects the default."
+                return CallToolResult(
+                    content=[TextContent(type="text", text=message)], isError=True
+                )
         backend = self.backend
         before = backend.recovered_replies
         scope = reply_tool.set(name if recover else None)
@@ -863,13 +1290,21 @@ class Controller:
                 raise RuntimeError(message)
 
     async def _start(self, request: StartInput) -> CallToolResult:
+        try:
+            return await self._start_selected(request)
+        finally:
+            await self.backend.discard_preload()
+
+    async def _start_selected(self, request: StartInput) -> CallToolResult:
         environment = await run_sync(
             inspect_environment, self._path(request.python_path, expand_user=True)
         )
         already_owned = self.runtime.info is not None
         if not already_owned:
             self._selection_confirmed = False
-        info = await self.runtime.start(self._path(request.project), environment)
+        info = await self.runtime.start(
+            self._path(request.project), environment, preload=self.backend.preload
+        )
         if already_owned:
             if self.backend.transport_lost:
                 message = "The notebook backend was lost; no replacement connection was started."
@@ -1162,7 +1597,7 @@ print('JUPYTER_LIVE_KERNEL_VERIFIED')
             return await self._use_notebook(forwarded)
         if name == "restart_notebook":
             return await self._restart(forwarded)
-        if name in {"unuse_notebook", "execute_cell", "insert_execute_code_cell", "execute_code"}:
+        if name in _MANAGER_TOOLS:
             return await self._forward_manager(name, forwarded)
         return await self.backend.call(name, forwarded)
 
@@ -1256,6 +1691,8 @@ print('JUPYTER_LIVE_KERNEL_VERIFIED')
             prepared = None
             if self._unbound and not response.isError:
                 await self._confirm_activation(request)
+            if self._fusion_checks is not None and not self._shared and not response.isError:
+                await self._documents.confirm_combined(request.notebook_name)
             return response
         finally:
             if prepared is not None:

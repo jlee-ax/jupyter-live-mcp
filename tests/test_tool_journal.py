@@ -450,7 +450,8 @@ async def _interrupt_one(
         calls.append(name)
         if fault != "lost":
             nonce = meta["jupyter-live/final-v1"]
-            await progress_callback(1, 1, f"{nonce}:{name}:{answer.model_dump_json()}")
+            payload = answer.model_dump_json(by_alias=True, exclude_none=True)
+            await progress_callback(1, 1, f"{nonce}:{name}:{payload}")
         if fault == "cancel":
             raise asyncio.CancelledError
         raise anyio.BrokenResourceError
@@ -574,3 +575,41 @@ async def test_only_the_exact_positive_restart_acknowledgement_can_change_genera
         result = await controller.call("restart_notebook", {"notebook_name": "analysis"})
         assert result == answer
         assert probes == (["generation"] if kind == "acknowledged" else [])
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("name", ["execute_cell", "insert_execute_code_cell", "execute_code"])
+async def test_negative_timeout_never_dispatches_but_keeps_receipt_history(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    sent: list[dict[str, JsonValue]] = []
+
+    async def dispatch(_name: str, args: dict[str, JsonValue]) -> CallToolResult:
+        sent.append(args)
+        return _reply("executed")
+
+    async with _controller(tmp_path, monkeypatch) as (controller, info):
+        monkeypatch.setattr(controller, "_notebook", dispatch)
+        journal = ToolJournal(Path(info.state_dir))
+        prior = str(uuid.uuid4())
+        invalid: dict[str, JsonValue] = {"timeout": -1}
+        intent = _intent(prior, name, invalid, info)
+        assert await run_sync(journal.claim, intent) is None
+        original = _reply("historical reply")
+        await run_sync(journal.finish, intent, original, controller.runtime.token)
+        assert await controller.call(name, {**invalid, "operation_id": prior}) == original
+        assert (await controller.call(name, {"timeout": -1.0})).isError
+        op = str(uuid.uuid4())
+        args: dict[str, JsonValue] = {**invalid, "operation_id": op}
+        reply = await controller.call(name, args)
+        assert reply.isError
+        assert "timeout" in text(reply)
+        assert await controller.call(name, args) == reply
+        saved = await run_sync(journal.read, op)
+        assert saved.state == "ERROR"
+        assert saved.response == reply
+        assert not sent
+        valid: list[dict[str, JsonValue]] = [{}, {"timeout": 0}, {"timeout": 1}]
+        for request in valid:
+            assert not (await controller.call(name, request)).isError
+        assert sent == valid

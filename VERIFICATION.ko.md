@@ -2,7 +2,25 @@
 
 [English](VERIFICATION.md) | [한국어](VERIFICATION.ko.md)
 
-## 현재 검증된 개발 기준 — 2026-12-25
+## 로컬 성능 비교 · 2026-12-28
+
+Apple M1 한 대와 Python 3.12.13에서 설치한 서버 세 제품의 실행 순서를 여섯 가지로 바꿔 가며 시험했습니다. 새 Jupyter 세션마다 셀 5개인 같은 노트북에서 작업을 10회 반복했습니다. 한 작업은 셀 읽기, 수정과 실행, 출력 재조회, 같은 커널에서 별도 코드로 실행 횟수 확인까지입니다. 수정·실행을 결합한 제품은 네 번, 나머지는 다섯 번 호출했습니다. 제품별 60회 모두 예상한 값이 반환됐고, 매 세션에서 독립적인 실시간 연결로 최종 문서 상태도 확인했습니다.
+
+| 서버 | 반복 중앙값 / 95백분위 | 시작부터 작업 10회 완료까지 중앙값 |
+| --- | ---: | ---: |
+| Jupyter Live MCP 직접 연결 (로컬 빌드 `efbe21b`, 작업당 MCP 호출 5회) | 138 / 233ms | 6.21초 |
+| [Datalayer 2.3.1](https://pypi.org/project/jupyter-mcp-server/2.3.1/) Yjs 모드 | 2,093 / 2,126ms | 28.39초 |
+| [MCP Jupyter Notebook 0.12.0](https://pypi.org/project/mcp-jupyter-notebook/0.12.0/) 공동 편집 필수 모드 | 21 / 35ms | 5.08초 |
+
+직접 연결한 MCP 클라이언트부터 로컬 JupyterLab 4.7과 커널까지 측정했습니다. 외부 Jupyter 인스턴스가 필요한 제품은 해당 서버 준비 후 시작했고 준비 시간을 포함했습니다. 관리형 서버는 병렬 시작을 허용했습니다. 종료와 모델 추론, 마지막 독립 검사는 제외했습니다. 제품별 복구 범위와 작업에 따라 실제 속도 차이는 달라집니다.
+
+## PR #50 병합 후 보호된 기준 · 2026-12-27
+
+[커밋 `b555f47`](https://github.com/jlee-ax/jupyter-live-mcp/commit/b555f47b27f4f3cc575002d161f16c10b6045aee)은 공유 세션, 순서에 따른 코드 실행과 노트북 복구를 포함합니다. [Linux 품질·통합 검사](https://github.com/jlee-ax/jupyter-live-mcp/actions/runs/52088183648)에서 비통합 354건, 목록 검사 34건과 실제 통합 27건이 통과했습니다. [별도 검증기](https://github.com/jlee-ax/jupyter-live-mcp/actions/runs/52088183701)도 794건 통과했습니다. 로컬 macOS에서는 시험 실행 방식을 플랫폼에 맞춰 조정해 같은 식별자의 통합 시험 27건을 확인했습니다.
+
+위 결과는 해당 커밋에 한정됩니다. 이후 변경은 대상 커밋과 [워크플로 실행](https://github.com/jlee-ax/jupyter-live-mcp/actions/workflows/ci.yml), 첨부된 시험 자료를 대조하세요. 패키지 버전만으로 빌드를 구분할 수 없습니다. 운영체제별 요건은 [설치 확인](README.ko.md#설치-확인)을 참고하세요.
+
+## PR #31 병합 당시 기록 · 2026-12-25
 
 [PR #31까지 병합된 main](https://github.com/jlee-ax/jupyter-live-mcp/commit/f0123524d6b2fbb0e7182154e53addc1cd8e403a), Linux x86_64 호스팅 러너, Python 3.12, 고정 의존성. 다음 결과는 해당 개발 소스의 검증 기록이며 새 버전의 공개 릴리스를 뜻하지 않습니다.
 
@@ -16,13 +34,13 @@
 
 보호된 실제 push 검사에서 직전 커밋 `2bc59cbd69cf0d5903e5c787949d421d218cc27c`와 결과 main/tree `f0123524d6b2fbb0e7182154e53addc1cd8e403a` / `e076b9f8cec9fb0478f9f44221a36a3285f53003`을 확인했습니다. PR #31은 누적 테스트 식별자 검증과 일반 보호 Maintainer 병합의 독립 리뷰 확인을 강화한 변경이며 노트북 런타임 기능을 추가한 것은 아닙니다. 앞선 [#30 제품 소스 push](https://github.com/jlee-ax/jupyter-live-mcp/actions/runs/51713701530)에서도 단위 테스트 188건과 실제 통합 18건이 skip 없이 통과(1010.01초)했고 [검증기](https://github.com/jlee-ax/jupyter-live-mcp/actions/runs/51713701556) 731건이 통과했습니다.
 
-검증된 범위: 분리된 Python 선택 및 실제 노트북 실행, 인증된 프로세스 제어와 동일한 살아 있는 커널 세대에 명시적 연결, 추가 브라우저 프런트엔드 없이 네이티브 세대 확인, 선택형 컨트롤러 데몬 재접속, 컨트롤러 종료 뒤 저장된 실행 영수증 관측, 관리형 런타임의 실행 중 저장 UID 관측, 동일한 소유권이 살아 있는 내부 백엔드 장애에서 새 백엔드·재실행·수동 복구 호출 없이 기존 UID를 자동 관측, 기존 오프라인 브라우저 출력 유지, 선택형 비공개 문서 출처·소유권 경계. 현재 병합 후 비공개 프로필 테스트도 정확한 소유권, 거부 사례 11건, 기존 room 읽기, 만료된 소유권 거부, 관측 중 새 커널 0개를 확인했습니다. 마지막 항목은 비공개 출처 검증 기반에 대한 검증이며 공개 노트북 선택이나 문서 복구 자동화를 의미하지 않습니다.
+검증된 범위: 분리된 Python 선택 및 실제 노트북 실행, 인증된 프로세스 제어와 동일한 살아 있는 커널 세대에 명시적 연결, 추가 브라우저 프런트엔드 없이 네이티브 세대 확인, 선택형 컨트롤러 데몬 재접속, 컨트롤러 종료 뒤 저장된 실행 영수증 관측, 관리형 런타임의 실행 중 저장 UID 관측, 동일한 소유권이 살아 있는 내부 백엔드 장애에서 새 백엔드·재실행·수동 복구 호출 없이 기존 UID를 자동 관측, 기존 오프라인 브라우저 출력 유지, 선택형 비공개 문서 출처·소유권 경계. #31 병합 후 비공개 프로필 테스트에서도 정확한 소유권, 거부 사례 11건, 기존 room 읽기, 만료된 소유권 거부, 관측 중 새 커널 0개를 확인했습니다. 마지막 항목은 비공개 출처 검증 기반에 대한 검증이며 공개 노트북 선택이나 문서 복구 자동화를 의미하지 않습니다.
 
-현재 한계: 자동 복구는 기존 소유자가 살아 있는 상태의 확인된 제출 영수증에 한정됩니다. 일반적인 정확히 한 번 실행, 외부 컨트롤러·호스트 자동 복구, 종료된 커널의 메모리 복원, 임의 문서 재연결 또는 파일시스템 샌드박스를 보장하지 않습니다. 현재 개발 소스의 Windows 실행과 Codex 플러그인의 실제 환경 선택 UI는 미검증입니다. 아래 macOS·Codex CLI 기록은 이전 소스의 검증입니다. 비교 실험을 일반적 성능 우위로 해석하지 않습니다.
+당시에는 기존 소유자가 유지된 제출 영수증에 한해 자동 복구를 검증했습니다. 이 빌드의 Windows 실행과 Codex 플러그인의 환경 선택 UI는 검증 범위 밖이었습니다. 모든 작업의 정확히 한 번 실행, 종료된 커널의 메모리 복원, 파일시스템 격리나 전반적 성능 우위를 보장하지 않습니다.
 
-### 현재 통합 테스트 재현
+## 로컬 Linux 통합 시험 재현
 
-[CI 워크플로](.github/workflows/ci.yml)와 [의존성 설정](ci/README.md)의 고정 조건으로 Linux x86_64, Python 3.12, uv 0.13.15를 사용합니다. 해당 소스 루트에서 실행합니다.
+[CI 워크플로](.github/workflows/ci.yml)와 [의존성 설정](ci/README.md)의 고정 조건으로 Linux x86_64, Python 3.12, uv 0.13.15를 사용합니다. 해당 소스 루트에서 실행합니다. 실제 브라우저 검사를 위해 `google-chrome` 또는 `chromium`을 `PATH`에서 실행할 수 있어야 합니다. 다른 세션과 분리된 시험용 환경을 사용하세요.
 
 ```sh
 uv sync --locked --group dev --python 3.12
@@ -31,7 +49,7 @@ uv export --locked --format requirements-txt --no-hashes --no-header --no-emit-p
 uv pip install --strict --require-hashes --constraint "$constraints" -r ci/integration-requirements.txt
 uv pip check
 rm "$constraints"
-JUPYTER_LIVE_TEST_PYTHON="$PWD/.venv/bin/python" \
+PIP_NO_INDEX=1 JUPYTER_LIVE_TEST_PYTHON="$PWD/.venv/bin/python" \
   JUPYTER_LIVE_TEST_REQUIREMENTS="$PWD/ci/integration-requirements.txt" \
   uv run --locked --no-sync pytest -m integration --junitxml=test-results/integration.xml
 ```
@@ -40,7 +58,7 @@ JUPYTER_LIVE_TEST_PYTHON="$PWD/.venv/bin/python" \
 
 ## 0.1.0 과거 기준 기록 (2026년 10월)
 
-아래 기록과 재현 명령 및 당시 검증 범위는 역사적 기준이며, 현재 검증 결과는 위 표를 따릅니다.
+아래 기록과 재현 명령은 2026년 10월 당시 소스에만 적용됩니다.
 
 - 코드·패키지 검증일: 2026-10-10
 - 실행 환경: macOS, Python 3.12

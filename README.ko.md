@@ -19,7 +19,25 @@ uv tool install git+https://github.com/jlee-ax/jupyter-live-mcp@main
 codex mcp add jupyterLive -- jupyter-live-mcp serve
 ```
 
-`@main`은 변경되는 개발 소스를 설치하며 새 안정 릴리스를 뜻하지 않습니다.
+`@main`은 개발 중인 소스를 따라갑니다. 여러 커밋의 컨트롤러·wheel·플러그인 버전이 모두 `0.1.0`입니다. 같은 소스를 다시 설치하려면 `@` 뒤의 `main`을 전체 Git 커밋 ID로 바꾸세요. 빌드별로 선택한 ID와 wheel, 의존성 버전을 보관하세요.
+
+### 설치 확인
+
+호스트가 사용할 환경에서 `jupyter-live-mcp --help`를 실행하세요. 이어서 **분석용** Python 경로를 지정해 `jupyter-live-mcp inspect "/path/to/python"`을 실행하세요. 가상환경 경로의 예는 macOS·Linux의 `.venv/bin/python`과 Windows의 `.venv\Scripts\python.exe`입니다. `ready`와 `missing_packages`를 [Python 환경 요건](#python-환경)과 대조하세요. 이 검사는 기본 환경을 확인하며 선택 기능에는 추가 요건이 있습니다.
+
+- **Windows** — 직접 연결하는 `serve`와 일반 노트북 도구를 사용하세요. 재연결할 때는 명시적으로 세션에 다시 연결하세요. 세션 파일은 본인만 접근할 수 있는 경로에 두세요.
+- **macOS·Linux** — 데몬, 공유 대기열, 노트북 작업 ID와 실행 영수증에는 비공개 POSIX 저장소가 필요합니다. 편집 버전 검사와 `auto_reconnect=true`에는 호환되는 64비트 환경에서 검증된 관리 문서 어댑터도 필요합니다. 선택 후 `read_cell`에 `for_edit`가 표시되는지 확인하세요. 표시되지 않으면 동시 편집을 피하세요.
+
+신뢰하는 코드만 실행하세요. 커널은 사용자 계정의 파일 권한으로 동작합니다. 세션 디렉터리와 토큰 파일, 저장한 출력을 공유 프로젝트나 로그에 넣지 마세요.
+
+### CLI 업데이트 및 이전 버전 복원
+
+1. 노트북을 저장하고 기존 커밋 ID와 분석 환경을 기록하세요. 실행 중인 작업이 끝나면 아직 받지 못한 결과를 확인하세요. `UNKNOWN` 상태라면 코드를 다시 보내기 전에 실제 실행 여부를 조사하세요.
+2. 필요한 메모리 내 결과를 저장한 뒤 대상 세션을 `stop_session`으로 종료하세요. MCP 연결을 닫고 데몬을 사용했다면 유휴 상태에서 `jupyter-live-mcp stop-daemon`을 실행하세요. 세션을 종료하면 커널 메모리가 사라집니다.
+3. `COMMIT_SHA`를 대상 커밋 ID로 바꿔 `uv tool install --reinstall "git+https://github.com/jlee-ax/jupyter-live-mcp@COMMIT_SHA"`를 실행하세요. 되돌릴 때는 기존 ID를 사용하거나 보관해 둔 이전 wheel을 다시 설치하세요. 소스만 지정하면 하위 의존성 버전은 달라질 수 있습니다.
+4. 호스트를 다시 시작하고 설치 확인을 반복한 뒤 시험용 노트북으로 새 세션을 점검하세요. 분석 환경은 CLI 설치와 별개입니다. 분석 패키지를 변경한다면 이전 환경도 보관하세요.
+
+[기본 플러그인](.mcp.json)은 `uvx`로 `@main`을 별도로 실행합니다. CLI를 재설치해도 플러그인의 소스는 그대로 유지됩니다. 특정 커밋의 CLI를 사용하려면 해당 MCP 등록을 선택하고 같은 작업에 서버 두 개를 띄우지 마세요.
 
 ## 아키텍처
 
@@ -36,7 +54,7 @@ flowchart TB
     end
     subgraph ToolEnv["uv-managed tool environment"]
         Relay["Optional authenticated relay / daemon<br/>Private endpoint / capability<br/>Preloaded imports"]
-        Controller["MCP Server / Controller per connection<br/>Own tool cache / bounded notifier<br/>Environment, session, notebook routing"]
+        Controller["MCP Server / Controller per connection<br/>Per-connection schemas / bounded notifier<br/>Environment, session, notebook routing"]
         Pool["Opt-in shared session<br/>One lease per verified kernel<br/>FIFO per session"]
         Supervisor["Backend loss supervisor<br/>Fence, drain, verify optional reconnect"]
         Receipts["Opt-in receipt state machine<br/>Known UID / UNKNOWN"]
@@ -51,9 +69,9 @@ flowchart TB
         Owner["Document owner lock<br/>Additional lock per shared host"]
     end
     subgraph AnalysisEnv["Selected Python environment"]
-        Backend["Datalayer MCP backend per host<br/>Selection / snapshot execution"]
+        Backend["Datalayer MCP backend per host<br/>Verified selection / snapshot execution<br/>Managed cells signal completion"]
         Server["JupyterLab / Jupyter Server<br/>Authenticated loopback"]
-        Probe["Signed native generation<br/>Receipt-only control probe"]
+        Probe["Signed native verification<br/>POSIX worker per lease<br/>Separate receipt control probe"]
         Profile["Optional managed source profile<br/>Physical source / file ID / YDoc room<br/>Existing verified room only"]
         Kernel["Python kernel"]
     end
@@ -70,6 +88,7 @@ flowchart TB
     Pool <-->|"Admit / cancel / claim / settle"| Queue
     Controller -->|"Read queued results"| Queue
 
+    Controller -.->|"Managed startup only<br/>Preload SDK before MCP initialize"| Backend
     Controller <-->|"MCP / stdio<br/>Tools or checked source"| Backend
     Backend -.->|"Optional completed reply copy<br/>Same request, no replay"| Controller
     Controller <-->|"Start / stop / verified REST"| Server
@@ -83,6 +102,8 @@ flowchart TB
     Documents <-->|"Confirm or restore verified aliases"| Backend
     Documents <-->|"Read recovery only"| Profile
     Documents <-->|"Check revision / edit<br/>Publish outputs on match"| Profile
+    Controller -.->|"Opt-in direct cell operation<br/>Revision, snapshot, publication, readback"| Documents
+    Documents -.->|"Recheck before optional follow-up"| Probe
     Documents -->|"Same native generation"| Probe
     Documents -->|"Fence uncertain bound candidates"| Owner
     Controller <-->|"Claim / record / recover"| Operations
@@ -91,7 +112,7 @@ flowchart TB
     Receipts <-->|"Explicit POST / known UID GET"| Server
     Controller -->|"Native verification / receipt control"| Probe
     State -->|"Kernel connection metadata"| Probe
-    Probe <-->|"Signed ZeroMQ, no new WS"| Kernel
+    Probe <-->|"Fresh signed ZeroMQ exchange"| Kernel
 
     Controller <-->|"Exclusive selection / lease"| State
     Server <-->|"Config / token / connection"| State
@@ -105,6 +126,16 @@ flowchart TB
     CLI -->|"Explicit shutdown"| Server
     CLI -->|"Authenticated daemon admin"| Relay
 ```
+
+### 시작과 반복 호출
+
+- **새 세션을 시작할 때** 관리 문서 프로필을 지원하면 Jupyter 서버가 시작되는 동안 격리된 자식이 MCP SDK를 불러옵니다. 커널을 확인한 뒤에만 초기화 요청을 보냅니다. 인터프리터, 프로젝트 또는 연결 설정이 달라지면 준비한 자식을 폐기합니다.
+- **실행 중인 커널을 확인할 때** POSIX에서는 세션 소유권을 유지하는 동안 확인용 Python 프로세스 하나와 그 안의 ZeroMQ 입출력 스레드를 재사용합니다. 프로세스 메모리가 추가로 필요합니다. 매번 인증된 서버 상태와 연결 파일을 새로 읽고 새 소켓과 요청으로 서명된 응답을 확인합니다. 세션을 분리하거나 닫으면 확인용 프로세스도 종료합니다. 다른 플랫폼과 별도 실행 영수증 확인은 단발성 경로를 사용합니다.
+- **셀을 실행할 때** [관리형 백엔드](src/jupyter_live_mcp/_cell_completion.py)는 작업이 끝나면 바로 깨어납니다. 스트리밍의 중간·최종 출력은 같은 요청에서 가져옵니다. 커널 클라이언트가 대화형 실행 잠금을 얻은 뒤 전송 직전에 셀의 실행 기한과 백엔드에 전달된 취소를 확인합니다. 노트북이 실행을 준비하면서 이전 출력을 이미 지웠을 수 있습니다.
+- **시간 초과와 취소** 셀 실행, 삽입 후 실행, 코드 실행의 `timeout`에는 0 이상의 초를 지정하세요. 0은 설정된 기본값을 사용합니다. 외부 호출을 취소하거나 응답 대기 시간이 지나도 백엔드에 전달되지 않아 나중에 셀이 실행될 수 있습니다. 백엔드는 작업을 끝까지 추적합니다. 응답이 늦다는 이유로 다시 실행하지 마세요.
+- **도구를 호출할 때** 작은 스키마는 연결 안에서 준비하고 실제 입력과 출력은 각 메시지에서 검사합니다. 활성 문서 읽기는 크기와 관계없이 선택된 백엔드를 사용합니다. 관리형 백엔드는 문서를 변환할 때 각 셀의 필드를 함께 읽습니다. 중복된 셀 ID를 고칠 때는 변경 알림이 각각 유지됩니다.
+
+서버 시작, 사용자 코드 계산, 큰 출력과 세션 복구에 걸리는 시간은 반복 호출과 따로 측정하세요. 세션 및 결과 저장 형식은 그대로 유지됩니다.
 
 ### 선택형 관리 문서의 출처·소유권 경계
 
@@ -128,6 +159,18 @@ flowchart TB
 실행 시 확인한 소스를 한 번만 제출하고 결과를 붙이기 직전에 셀을 다시 확인합니다. `OUTPUT_APPLIED`는 반영을 확인한 상태입니다. `OUTPUT_CONFLICT`는 대상 변경이나 표현할 수 없는 값 때문에 반영을 거절한 경우이고, `OUTPUT_UNVERIFIED`는 반영 여부를 확인하지 못한 경우입니다. 두 경우 모두 오류 응답에 실행 결과가 남습니다. `executed=true`이면 출력 문제를 해결하려고 코드를 다시 실행하지 마세요. 응답을 잃어 실행 여부가 `UNKNOWN`일 때도 먼저 커널과 문서를 확인하세요.
 
 이 연결에서 버전을 사용하거나 쓰기 전에 공유 중인 문서를 감지하면 이후 셀 변경과 실행에는 버전이 필요합니다. 최초 공유 감지 요청이 일반 `execute_cell`이면 그 시점의 셀을 읽어 실행합니다. 공동 작업에는 첫 요청부터 명시적으로 버전을 사용하세요. 브라우저에서 아직 서버에 전송하지 않은 입력, 외부의 커널 조작, 버전 없는 일반 호출은 보호 범위 밖입니다. 버전 기반 실행은 스트리밍을 지원하지 않습니다.
+
+### 한 셀을 수정하고 실행 결과 확인하기
+
+사람이 편집하는 동안 자동화가 같은 셀을 다룰 때 사용할 수 있는 실험 기능입니다. 직접 연결하는 MCP 서버 프로세스에서만 `JLM_EXPERIMENT_CELL_FUSION=1`로 설정하고 `jupyter-live-mcp serve`를 시작하세요. 기본값은 꺼짐입니다. 지원되는 관리형 POSIX 세션에서 `use_notebook`으로 선택한 뒤 도구 목록에 `replace_execute_read_cell`이 표시되는지 확인하세요. 기존 세션이나 공유 경로에서는 이 도구가 표시되지 않을 수 있습니다. 도구를 사용하는 동안 연결된 편집기에서 노트북을 열어 두세요. 서버가 실시간 문서를 정리하면 이전 수정 버전을 확인할 수 없습니다.
+
+1. `read_cell(cell_index=0, for_edit=true)`로 현재 셀을 읽고 본문과 `revision`을 확인합니다.
+2. `replace_execute_read_cell`에 같은 `cell_index`, 전체 코드 `cell_source`, 방금 받은 `expected_revision`을 보냅니다. 응답 유실에 대비하려면 호출 전에 새 `operation_id`를 기록하고 함께 보내세요.
+3. `followup_code`는 선택 사항입니다. 코드가 성공하고 같은 셀에 출력을 게시해 다시 읽은 뒤 편집 버전을 확인해야 후속 명령을 별도로 실행합니다. 이 명령도 커널 상태를 바꿀 수 있습니다. `timeout`은 두 실행에 각각 적용됩니다. 각 실행의 커널 제한을 더 길게 지정해도 내부 MCP 응답 대기는 120초입니다. 대기 종료 뒤에도 계산이 계속될 수 있습니다.
+
+부분 성공이 가능합니다. 예를 들어 본문은 바뀌었지만 다른 사람이 다시 편집하면 실행이나 결과 게시가 중단될 수 있습니다. `status`, `edit`, `executed`, `publication`, `readback`, `followup`을 함께 확인하세요. `UNSENT` 계열은 해당 단계 전송 전 중단만 의미하며 이전 단계의 효과가 남을 수 있습니다. 응답이 없거나 `UNKNOWN` 계열이면 재실행하지 말고 `read_execution_receipt(kind="notebook", state_dir=…, operation_id=…)`와 실제 문서·커널 상태를 확인하세요. 다시 편집하려면 새 버전을 읽습니다.
+
+큰 결과에서 `readback.cells[0].outputs_from_execution=true`이면 같은 출력을 `execution.outputs`에서 확인하세요. `exceeds_receipt_limit=true`이면 영수증으로 전체 응답을 복구할 수 없으므로 최초 응답을 따로 보관하세요. 이 작업에는 원자적 롤백이나 커널 수락 보장이 없습니다.
 
 ## 선택형 상시 컨트롤러
 

@@ -5,9 +5,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import re
-import subprocess
 from http import HTTPStatus
 from pathlib import Path
 from typing import TYPE_CHECKING, Final, Literal, cast
@@ -18,7 +16,7 @@ import httpx2
 from anyio.to_thread import run_sync
 from pydantic import JsonValue, TypeAdapter, ValidationError
 
-from jupyter_live_mcp.environments import connection_working_dir, inspect_environment
+from jupyter_live_mcp.environments import inspect_packages
 from jupyter_live_mcp.execution_ledger import (
     ExecutionIntent,
     ExecutionLedger,
@@ -83,7 +81,7 @@ def _outputs(value: JsonValue) -> list[dict[str, JsonValue]]:
 
 def _environment_matches(info: SessionInfo) -> None:
     """Strict supported queue version and original environment metadata, no upgrades."""
-    selected = inspect_environment(Path(info.python))
+    selected, packages = inspect_packages(Path(info.python), "jupyter-server-nbmodel")
     if (
         not selected.ready
         or selected.fingerprint != info.environment_fingerprint
@@ -92,28 +90,7 @@ def _environment_matches(info: SessionInfo) -> None:
     ):
         message = "Tracked execution requires the original verified Python environment."
         raise SessionRuntimeError(message)
-    cwd = connection_working_dir.get()
-    env = None if cwd is None else {**os.environ, "PWD": str(cwd)}
-    try:
-        # diff-guard-ok: verified selected interpreter, fixed argv and no shell; version probe only.
-        answer = subprocess.run(  # noqa: S603 - explicitly selected Python and constant source.
-            [
-                info.python,
-                "-I",
-                "-c",
-                "from importlib.metadata import version; print(version('jupyter-server-nbmodel'))",
-            ],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            check=True,
-            timeout=10,
-            cwd=cwd,
-            env=env,
-        ).stdout.strip()
-    except (OSError, subprocess.SubprocessError, UnicodeError):
-        answer = ""
-    if answer != SUPPORTED_NBMODEL:
+    if packages.get("jupyter-server-nbmodel") != SUPPORTED_NBMODEL:
         message = (
             f"Tracked execution requires verified jupyter-server-nbmodel {SUPPORTED_NBMODEL}; "
             "ordinary notebook operations are unchanged."
@@ -335,6 +312,7 @@ class TrackedExecutions:
             uid = await queue.submit(code)
         except (httpx2.HTTPError, TimeoutError, SessionRuntimeError):
             return await run_sync(ledger.recover_dispatch, op)
+        self.runtime.queue_pending(info, submitted=True)
         # Never send another POST if this durable write fails or the controller dies.
         return await run_sync(ledger.bind_uid, op, nonce, uid)
 
@@ -406,6 +384,7 @@ class TrackedExecutions:
 
     async def _observe_receipt(self, info: SessionInfo, token: str, op: str) -> ExecutionRecord:
         async def verify() -> None:
+            await self.runtime.wait_for_queue()
             if await receipt_generation(info, token) != info.kernel_generation:
                 message = "Saved kernel generation changed; its previous memory is unavailable."
                 raise SessionRuntimeError(message)
@@ -452,6 +431,8 @@ class TrackedExecutions:
             state, receipt, reason = "UNKNOWN", None, "observation_interrupted"
         except (SessionRuntimeError, ValidationError):
             state, receipt, reason = "UNKNOWN", None, "invalid_observation"
+        if state == "SUBMITTED":
+            self.runtime.queue_pending(info)
         if state == "OBSERVED" or (verify_progress and state in {"SUBMITTED", "NEEDS_INPUT"}):
             try:
                 await verify()

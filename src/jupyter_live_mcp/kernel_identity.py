@@ -6,10 +6,14 @@ from __future__ import annotations
 import json
 import os
 import re
+import socket
 import subprocess
+import time
 import uuid
+from contextlib import asynccontextmanager
 from functools import partial
 from http import HTTPStatus
+from pathlib import Path
 from typing import TYPE_CHECKING, Final, cast
 from urllib.parse import urlsplit
 
@@ -22,6 +26,8 @@ from jupyter_live_mcp.http_client import create_client
 from jupyter_live_mcp.runtime_models import KernelInfo, SessionRuntimeError
 
 if TYPE_CHECKING:
+    from collections.abc import AsyncGenerator
+
     from jupyter_live_mcp.runtime_models import SessionInfo
 
 # Busy control probes publish status frames. Only the tested local stack,
@@ -133,16 +139,30 @@ def read_fd(fd, current):
     private(before, False)
     if not 0 < before.st_size <= LIMIT:
         raise ValueError("invalid native connection size")
+    shared = ("st_dev", "st_ino", "st_size", "st_mtime_ns")
+    fields = (*shared, "st_ctime_ns")
+    initial = None
+    if os.name == "nt" and hasattr(before, "st_birthtime_ns"):
+        # Windows Python 3.12 can expose creation time as path ctime and
+        # metadata-change time as handle ctime. Compare each with its own
+        # earlier snapshot and use the explicit birth time across views.
+        initial = current()
+        private(initial, False)
+        fields = (*fields, "st_birthtime_ns")
+        shared = (*shared, "st_birthtime_ns")
+    else:
+        shared = fields
     with os.fdopen(os.dup(fd), "rb") as stream:
         data = stream.read(LIMIT + 1)
     after, path = os.fstat(fd), current()
     private(path, False)
-    fields = ("st_dev", "st_ino", "st_size", "st_mtime_ns", "st_ctime_ns")
-    if len(data) != before.st_size or any(
-        getattr(before, field) != getattr(after, field)
-        or getattr(after, field) != getattr(path, field)
-        for field in fields
-    ):
+
+    def changed(left, right, names):
+        return any(getattr(left, name) != getattr(right, name) for name in names)
+
+    if (len(data) != before.st_size or changed(before, after, fields)
+            or changed(after, path, shared)
+            or (initial is not None and changed(initial, path, fields))):
         raise ValueError("native connection changed while reading")
     return data
 
@@ -237,7 +257,7 @@ def reply_generation(message, request):
         raise ValueError("invalid native generation")
     return generation
 
-def probe(config):
+def probe(config, context):
     # These packages are part of the selected Jupyter analysis environment,
     # not new dependencies of the tool environment.
     from jupyter_client.session import Session
@@ -245,7 +265,6 @@ def probe(config):
 
     port, key = read_connection(config)
     session = Session(key=key, signature_scheme="hmac-sha256")
-    context = zmq.Context()
     sock = context.socket(zmq.DEALER)
     try:
         sock.setsockopt(zmq.IDENTITY, session.bsession)
@@ -272,10 +291,26 @@ def probe(config):
         raise TimeoutError("native generation unavailable")
     finally:
         sock.close(linger=0)
-        context.term()
 
 if __name__ == "__main__":
-    print(json.dumps(probe(json.load(sys.stdin))))
+    import zmq
+
+    # Reuse only this isolated process's I/O thread. Each observation still
+    # has its own connection file read, Session, DEALER socket and request.
+    context = zmq.Context()
+    try:
+        if sys.argv[1:] == ["--leased"]:
+            # The parent owns both ends of the lifetime of this private channel.
+            # Each turn reads a new file and creates a new signed native exchange.
+            for line in sys.stdin.buffer:
+                ticket, request = json.loads(line)
+                generation = probe(request, context)
+                sys.stdout.buffer.write((ticket + ":" + generation + "\\n").encode("ascii"))
+                sys.stdout.buffer.flush()
+        else:
+            print(json.dumps(probe(json.load(sys.stdin), context)))
+    finally:
+        context.term()
 """
 
 
@@ -306,6 +341,140 @@ def _validate_credential(token: str) -> None:
         raise SessionRuntimeError(message)
 
 
+_PROBE_TIMEOUT: Final = 15
+_REPLY_LIMIT: Final = 32 + 1 + 128 + 1
+_PROBE_FAILURE: Final = "Could not verify the live kernel generation; no replacement was started."
+
+
+class GenerationObserver:
+    """Reuse the status connection and selected Python, never a native proof.
+
+    SessionManager serializes each complete REST + native observation with lease
+    teardown. The worker has no public listener and cannot submit notebook code.
+    A closed parent channel also terminates an idle worker after a host crash.
+    """
+
+    def __init__(self) -> None:
+        """Allocate no process until the first authenticated kernel check."""
+        self._client: httpx2.AsyncClient | None = None
+        self._binding: tuple[str, str, str] | None = None
+        self._process: subprocess.Popen[bytes] | None = None
+        self._channel: socket.socket | None = None
+        self._identity: tuple[str, int, int, int, int, Path, int, int] | None = None
+
+    @asynccontextmanager
+    async def status_client(
+        self, info: SessionInfo, token: str
+    ) -> AsyncGenerator[httpx2.AsyncClient, None]:
+        """Reuse only this kernel's loopback connection, not cookies or responses."""
+        binding = (info.url, info.kernel_id, token)
+        if self._binding != binding:
+            await self._close_client()
+        if self._client is None:
+            self._client = create_client(info.url, token)
+            self._binding = binding
+        client = self._client
+        try:
+            yield client
+        finally:
+            # An earlier successful login must not authorize a later request.
+            client.cookies.clear()
+
+    async def _close_client(self) -> None:
+        client, self._client = self._client, None
+        self._binding = None
+        if client is not None:
+            await client.aclose()
+
+    def _connect(self, python: str) -> socket.socket:
+        cwd = connection_working_dir.get()
+        folder = cwd if cwd is not None else Path.cwd()
+        binary, directory = Path(python).stat(), folder.stat()
+        identity = (
+            python,
+            binary.st_dev,
+            binary.st_ino,
+            binary.st_mtime_ns,
+            binary.st_ctime_ns,
+            folder,
+            directory.st_dev,
+            directory.st_ino,
+        )
+        if (
+            self._identity == identity
+            and self._process is not None
+            and self._process.poll() is None
+            and self._channel is not None
+        ):
+            return self._channel
+        self._close()
+        local, child = socket.socketpair()
+        try:
+            with child:
+                # diff-guard-ok: fixed isolated probe, private IPC, no shell or token in argv.
+                self._process = subprocess.Popen(  # noqa: S603
+                    [python, "-I", "-c", _PROBE, "--leased"],
+                    stdin=child.fileno(),
+                    stdout=child.fileno(),
+                    stderr=subprocess.DEVNULL,
+                    cwd=cwd,
+                    env=None if cwd is None else {**os.environ, "PWD": str(cwd)},
+                )
+        except BaseException:
+            local.close()
+            raise
+        self._channel = local
+        self._identity = identity
+        return local
+
+    def observe(self, info: SessionInfo) -> str:
+        """Run only after the fresh authenticated model and idle check passed."""
+        try:
+            channel = self._connect(info.python)
+            ticket = uuid.uuid4().hex
+            request = {"state_dir": info.state_dir, "kernel_id": info.kernel_id}
+            deadline = time.monotonic() + _PROBE_TIMEOUT
+            channel.settimeout(_PROBE_TIMEOUT)
+            channel.sendall(json.dumps([ticket, request]).encode("ascii") + b"\n")
+            data = bytearray()
+            # Count the correlation id, colon, bounded generation and newline.
+            while len(data) < _REPLY_LIMIT and b"\n" not in data:
+                channel.settimeout(max(0.0, deadline - time.monotonic()))
+                chunk = channel.recv(_REPLY_LIMIT - len(data))
+                if not chunk:
+                    break
+                data.extend(chunk)
+            # Correlate by exact equality. A per-request regex would compile a
+            # new pattern for every UUID and evict unrelated cached patterns.
+            received, _, generation = data.decode("ascii").partition(":")
+            if received == ticket and re.fullmatch(r"[A-Za-z0-9_-]{1,128}\n", generation):
+                return generation[:-1]
+        except (OSError, subprocess.SubprocessError, ValueError):
+            pass
+        self._close()
+        raise SessionRuntimeError(_PROBE_FAILURE)
+
+    def _close(self) -> None:
+        channel, process = self._channel, self._process
+        self._channel = self._process = self._identity = None
+        if channel is not None:
+            channel.close()
+        if process is not None:
+            try:
+                _ = process.wait(timeout=0.5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                _ = process.wait(timeout=5)
+
+    async def aclose(self) -> None:
+        """Reap the private child before releasing cooperative ownership."""
+        try:
+            await self._close_client()
+        finally:
+            if self._process is not None:
+                await run_sync(self._close)
+
+
 def native_generation_probe(info: SessionInfo, token: str, *, control: bool = False) -> str:
     """Observe a signed native reply without connecting a browser frontend."""
     _validate_endpoint(info)
@@ -331,16 +500,21 @@ def native_generation_probe(info: SessionInfo, token: str, *, control: bool = Fa
             return generation
     except (OSError, subprocess.SubprocessError, ValueError):
         pass
-    message = "Could not verify the live kernel generation; no replacement was started."
-    raise SessionRuntimeError(message)
+    raise SessionRuntimeError(_PROBE_FAILURE)
 
 
-async def _kernel_model(info: SessionInfo, token: str) -> KernelInfo:
+async def _kernel_model(
+    info: SessionInfo, token: str, observer: GenerationObserver | None = None
+) -> KernelInfo:
     """Read the exact authenticated, unchanged kernel model."""
     _validate_endpoint(info)
     _validate_credential(token)
     try:
-        async with create_client(info.url, token) as client:
+        async with (
+            create_client(info.url, token)
+            if observer is None
+            else observer.status_client(info, token)
+        ) as client:
             response = await client.get(f"/api/kernels/{info.kernel_id}")
             if response.status_code == HTTPStatus.NOT_FOUND:
                 message = "Saved kernel no longer exists; its memory cannot be reattached."
@@ -363,18 +537,26 @@ class KernelBusyError(SessionRuntimeError):
     """An observed busy selected kernel cannot yet establish idle generation."""
 
 
-async def kernel_generation(info: SessionInfo, token: str, *, starting: bool = False) -> str:
+async def kernel_generation(
+    info: SessionInfo,
+    token: str,
+    *,
+    starting: bool = False,
+    observer: GenerationObserver | None = None,
+) -> str:
     """Verify the exact authenticated kernel model and a fresh native shell reply.
 
     Busy existing kernels are not interrupted or probed behind ongoing execution.
     A newly launched kernel may still be transitioning to idle.
     """
-    kernel = await _kernel_model(info, token)
+    kernel = await _kernel_model(info, token, observer)
     if not starting and kernel.execution_state != "idle":
         message = "Kernel is busy or not ready; wait before verifying its generation."
         if kernel.execution_state == "busy":
             raise KernelBusyError(message)
         raise SessionRuntimeError(message)
+    if observer is not None and os.name == "posix":
+        return await run_sync(observer.observe, info)
     return await run_sync(native_generation_probe, info, token)
 
 

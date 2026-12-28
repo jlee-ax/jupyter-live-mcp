@@ -759,6 +759,33 @@ class _Revisions:
         self._live[token] = rev
         return token
 
+    def _source(
+        self,
+        handle: str,
+        cells: Array,
+        index: int,
+        action: str,
+        args: dict[str, object],
+    ) -> dict[str, JsonValue]:
+        cell = _target(cells, index)
+        identity = _string(cell.get("id"), 64)
+        result: dict[str, JsonValue] = {"cell_id": identity, "cell_index": index}
+        if action != "replace_code_revision_v1":
+            _change_source(cell, action, args)
+            return result
+        # Keep the source change and next guard in one room turn. An older
+        # adapter rejects this unknown action before changing the source.
+        if cell.get("cell_type") != "code":
+            raise _ConflictError
+        _change_source(cell, "overwrite_cell_source", args)
+        try:
+            if str(cell.get("source")) != args["cell_source"]:
+                raise _UnavailableError
+            result["revision"] = self._issue(handle, cells, index)
+        except _ConflictError:
+            raise _UnavailableError from None  # The source may have changed already.
+        return result
+
     def _claim(self, handle: str, cells: Array, action: str, args: dict[str, object]) -> int | None:
         token = _string(args.get("expected_revision"), 32)
         rev = self._live.get(token)
@@ -769,7 +796,7 @@ class _Revisions:
             or rev.dirty
             or rev.handle != handle
             or rev.cells is not cells
-            or rev.output_only != (action == "publish")
+            or rev.output_only != (action in {"publish", "publish_read_v1"})
             or rev.fingerprint != _fingerprint(cells, rev.index)
         ):
             raise _ConflictError
@@ -803,11 +830,28 @@ class _Revisions:
             index = _index(result["cell_index"], len(cells))
         elif _index(args.get("cell_index"), len(cells)) != index:
             raise _ConflictError
+        if action in {"edit_cell_source", "overwrite_cell_source", "replace_code_revision_v1"}:
+            return self._source(handle, cells, index, action, args)
+        return self._apply_cell(handle, cells, index, action, args)
+
+    def _apply_cell(
+        self,
+        handle: str,
+        cells: Array,
+        index: int,
+        action: str,
+        args: dict[str, object],
+    ) -> dict[str, JsonValue]:
         cell = _target(cells, index)
         identity = _string(cell.get("id"), 64)
-        if action in {"edit_cell_source", "overwrite_cell_source"}:
-            _change_source(cell, action, args)
-        elif action in {"clear_cell_output", "publish"}:
+        if action == "publish_read_v1":
+            _clear_or_publish(cell, "publish", args)
+            return self._published_snapshot(handle, cells, index, identity)
+        if action == "followup_guard_v1":
+            if cell.get("cell_type") != "code":
+                raise _ConflictError
+            return {"cell_id": identity, "cell_index": index}
+        if action in {"clear_cell_output", "publish"}:
             _clear_or_publish(cell, action, args)
         elif action in {"execute_cell", "insert_execute_code_cell"}:
             if cell.get("cell_type") != "code":
@@ -822,6 +866,23 @@ class _Revisions:
         else:
             raise _ConflictError
         return {"cell_id": identity, "cell_index": index}
+
+    def _published_snapshot(
+        self, handle: str, cells: Array, index: int, identity: str
+    ) -> dict[str, JsonValue]:
+        # Read the actual document after committing, never the submitted payload.
+        try:
+            if _target(cells, index).get("id") != identity:
+                raise _UnavailableError
+            snapshot = _snapshot_cells(cells, index, {"include_outputs": True})
+        except _ConflictError:
+            raise _UnavailableError from None
+        return {
+            "cell_id": identity,
+            "cell_index": index,
+            "cells": snapshot,
+            "revision": self._issue(handle, cells, index),
+        }
 
 
 class _Adapter:
@@ -1063,6 +1124,15 @@ class _Adapter:
         if operation == "bind":
             return self._bind(body, owner)
         handle = _string(body.get("handle"), 64)
+        if operation == "combined_capabilities_v1" and set(body) == {"op", "handle"}:
+            # Read-only route. Never consume an edit revision to test a capability.
+            _, path = self._selected(handle, owner)
+            return {
+                "handle": handle,
+                "path": path,
+                "file_id": self.bindings[handle].file_id,
+                "commands": ["replace_code_revision_v1", "publish_read_v1", "followup_guard_v1"],
+            }
         if operation == "inspect" and set(body) == {"op", "handle"}:
             _, path = self._selected(handle, owner)
             return {"path": path, "file_id": self.bindings[handle].file_id}

@@ -35,11 +35,13 @@ from jupyter_live_mcp.http_client import create_client
 from jupyter_live_mcp.kernel_identity import (
     RECEIPT_CONTROL_ARGS,
     RECEIPT_CONTROL_PROFILE,
+    GenerationObserver,
     kernel_generation,
     receipt_control_supported,
 )
 from jupyter_live_mcp.runtime_models import (
     REGISTRY_VERSION,
+    BackendTarget,
     KernelInfo,
     SessionInfo,
     SessionRuntimeError,
@@ -53,7 +55,7 @@ from jupyter_live_mcp.session_registry import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator
+    from collections.abc import AsyncGenerator, Awaitable, Callable
 
     from jupyter_live_mcp.environment_models import EnvironmentInfo
 
@@ -61,6 +63,10 @@ if TYPE_CHECKING:
 _LOG = logging.getLogger(__name__)
 _DOCUMENT_READY_TIMEOUT = 5.0
 _DOCUMENT_READY_LIMIT = 512
+# The pinned Jupyter client waits for 200 ms without IOPub traffic when
+# establishing its first queue connection. Each kernel_info_request itself
+# causes traffic. Give that drain a chance, even under tight status polling.
+_QUEUE_DRAIN_SECONDS = 0.25
 
 
 class SessionManager:
@@ -72,6 +78,9 @@ class SessionManager:
         self._info: SessionInfo | None = None
         self._process: subprocess.Popen[bytes] | None = None
         self._token: str = ""
+        self._observer: GenerationObserver = GenerationObserver()
+        self._queue_started: str | None = None
+        self._probe_after: float = 0.0
         self._state: Path | None = None
         self._lock: anyio.Lock = anyio.Lock()
         self._lease: SessionLease | None = None
@@ -95,7 +104,13 @@ class SessionManager:
         """Return only this selected lease's private adapter capability."""
         return self._document_owner.capability if self._document_owner is not None else ""
 
-    async def start(self, project: Path, environment: EnvironmentInfo) -> SessionInfo:
+    async def start(
+        self,
+        project: Path,
+        environment: EnvironmentInfo,
+        *,
+        preload: Callable[[BackendTarget, str], Awaitable[None]] | None = None,
+    ) -> SessionInfo:
         """Start on explicit selection, or reuse the same owned live session."""
         async with self._lock:
             project = await run_sync(lambda: project.resolve(strict=True))
@@ -131,7 +146,7 @@ class SessionManager:
                     else None
                 )
                 legacy_config = self._prepare(project, environment)
-                url = await self._start_server(environment, legacy_config)
+                url = await self._start_server(environment, legacy_config, project, preload)
                 async with create_client(url, self._token) as client:
                     response = await client.post("/api/kernels", json={"name": "jupyter-live"})
                     _ = response.raise_for_status()
@@ -162,7 +177,7 @@ class SessionManager:
                 if not success:
                     with anyio.CancelScope(shield=True):
                         await self._terminate()
-                        self._clear()
+                        await self._clear()
 
     @staticmethod
     async def _document_supported(python: str) -> bool:
@@ -190,7 +205,13 @@ class SessionManager:
         except (httpx2.HTTPError, ValueError, TimeoutError):
             return False
 
-    async def _start_server(self, environment: EnvironmentInfo, legacy_config: str) -> str:
+    async def _start_server(
+        self,
+        environment: EnvironmentInfo,
+        legacy_config: str,
+        project: Path,
+        preload: Callable[[BackendTarget, str], Awaitable[None]] | None,
+    ) -> str:
         """Only retry failed startup before creating any selected kernel."""
         for _attempt in range(3):
             async with await anyio.create_tcp_listener(
@@ -199,6 +220,14 @@ class SessionManager:
                 port = reservation.extra(SocketAttribute.local_port)  # noqa: S610
             self._launch(environment, port)
             url = f"http://127.0.0.1:{port}"
+            if preload and self._document_profile == DOCUMENT_PROFILE and self._state:
+                target = BackendTarget(
+                    project=str(project),
+                    python=environment.python,
+                    state_dir=str(self._state),
+                    url=url,
+                )
+                await preload(target, self._token)
             if await self._ready(url) and await self._document_ready(url):
                 return url
             await self._terminate()
@@ -234,12 +263,28 @@ class SessionManager:
             raise SessionRuntimeError(message)
         return info
 
+    def queue_pending(self, info: SessionInfo, *, submitted: bool = False) -> None:
+        """Pace probes on first dispatch and while a polled request is still pending."""
+        if self._info != info or (submitted and self._queue_started == info.kernel_generation):
+            return
+        self._queue_started = info.kernel_generation
+        self._probe_after = anyio.current_time() + _QUEUE_DRAIN_SECONDS
+
+    async def wait_for_queue(self) -> None:
+        """Delay only a conflicting native probe. Never reuse its identity or idle check."""
+        if self._probe_after > anyio.current_time():
+            await anyio.sleep_until(self._probe_after)
+
     async def generation(self, *, starting: bool = False) -> str:
         """Obtain an authenticated native generation without running notebook code."""
-        if self._info is None:
-            message = "No selected runtime is available."
-            raise SessionRuntimeError(message)
-        return await kernel_generation(self._info, self._token, starting=starting)
+        async with self._lock:
+            if self._info is None:
+                message = "No selected runtime is available."
+                raise SessionRuntimeError(message)
+            await self.wait_for_queue()
+            return await kernel_generation(
+                self._info, self._token, starting=starting, observer=self._observer
+            )
 
     def record_verified(self, generation: str, environment: EnvironmentInfo) -> SessionInfo:
         """Publish v2 only after the new kernel's interpreter and generation are verified."""
@@ -279,7 +324,10 @@ class SessionManager:
             keep = False
             try:
                 info, token = await self._selected_saved(state, project, environment)
-                if await kernel_generation(info, token) != info.kernel_generation:
+                # The cooperative lease already guards this first observation.
+                # Reuse its interpreter, never a previous generation or reply.
+                observed = await kernel_generation(info, token, observer=self._observer)
+                if observed != info.kernel_generation:
                     message = "Saved kernel generation changed; its previous memory is unavailable."
                     raise SessionRuntimeError(message)
                 self._state = state
@@ -305,9 +353,14 @@ class SessionManager:
             finally:
                 if not keep:
                     if self._lease is lease:
-                        self._release()
+                        await self._release()
                     else:
-                        lease.close()
+                        # A failed first probe has no adopted state to release.
+                        with anyio.CancelScope(shield=True):
+                            try:
+                                await self._observer.aclose()
+                            finally:
+                                lease.close()
 
     async def _selected_saved(
         self, state: Path, project: Path, environment: EnvironmentInfo
@@ -378,7 +431,7 @@ class SessionManager:
     async def detach(self) -> None:
         """Release controller ownership without deleting credentials or stopping Jupyter."""
         async with self._lock:
-            self._release()
+            await self._release()
 
     def _disable_document_profile(self) -> None:
         self.revoke_document_capability()
@@ -412,7 +465,14 @@ class SessionManager:
             if original.descriptor is None:
                 self._document_owner = None
 
-    def _release(self) -> None:
+    async def _release(self) -> None:
+        with anyio.CancelScope(shield=True):
+            try:
+                await self._observer.aclose()
+            finally:
+                self._release_state()
+
+    def _release_state(self) -> None:
         # The exact record lock closes even if its path was replaced. Do not
         # strand the selected lease because an optional adapter file changed.
         try:
@@ -421,6 +481,8 @@ class SessionManager:
             if self._lease is not None:
                 self._lease.close()
             self._lease = None
+            self._queue_started = None
+            self._probe_after = 0.0
             self._token = ""
             self._document_profile = None
             self._info = None
@@ -535,7 +597,7 @@ class SessionManager:
 
     async def _ready(self, url: str) -> bool:
         with anyio.fail_after(45):
-            async with create_client(url, self._token) as client:
+            async with create_client(url, self._token, polling=True) as client:
                 while self._process is not None and self._process.poll() is None:
                     try:
                         response = await client.get("/api/status")
@@ -559,12 +621,12 @@ class SessionManager:
                     _ = await run_sync(lambda: process.wait(timeout=5))
             self._process = None
 
-    def _clear(self) -> None:
+    async def _clear(self) -> None:
         try:
             if self._state is not None:
                 (self._state / "token").unlink(missing_ok=True)
         finally:
-            self._release()
+            await self._release()
 
     async def stop(self) -> None:
         """Stop the explicitly selected owned or adopted runtime."""
@@ -585,7 +647,7 @@ class SessionManager:
                         )
                     else:
                         await self._terminate()
-                    self._clear()
+                    await self._clear()
 
 
 def _private_opener(path: str, flags: int) -> int:

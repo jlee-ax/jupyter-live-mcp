@@ -979,9 +979,10 @@ async def test_auto_reconnect_status_and_receipt_continuity(  # noqa: PLR0915
         "mutation",
     ],
 )
+@pytest.mark.parametrize("large", [False, True])
 # diff-guard-ok: one owned session and real transport bookkeeping across the loss boundary.
 async def test_inflight_read_requires_missing_reply_and_exact_selection(  # noqa: C901, PLR0915
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str, *, large: bool
 ) -> None:
     monkeypatch.setattr("jupyter_live_mcp.runtime.kernel_generation", fake_generation)
     monkeypatch.setattr("jupyter_live_mcp.runtime.document_profile_supported", _supported)
@@ -990,7 +991,9 @@ async def test_inflight_read_requires_missing_reply_and_exact_selection(  # noqa
         original, env = selected(root, fixture)
         info = original.model_copy(update={"document_profile": DOCUMENT_PROFILE})
         write_session(Path(info.state_dir), info)
-        _ = await anyio.Path(root / PATH).write_text("same file", encoding="utf-8")
+        # File size cannot change which live reply or error takes precedence over EOF.
+        data = b" " * (1024 * 1024) if large else b"same file"
+        _ = await anyio.Path(root / PATH).write_bytes(data)
         runtime = SessionManager(root)
         assert await runtime.attach(Path(info.state_dir), root, env) == info
         async with anyio.create_task_group() as tasks:
@@ -1126,9 +1129,11 @@ def _final_copy(
     assert meta.progressToken == request.id
     nonce: object = (meta.model_extra or {}).get("jupyter-live/final-v1")
     assert isinstance(nonce, str)
-    body = {"invalid": "{}", "oversized": " " * MAX_OUTPUT_BYTES + copy.model_dump_json()}
+    # Match the managed observer's actual wire encoding, including _meta aliases.
+    payload = copy.model_dump_json(by_alias=True, exclude_none=True)
+    body = {"invalid": "{}", "oversized": " " * MAX_OUTPUT_BYTES + payload}
     prefix = "other" if fault == "wrong" else nonce
-    data = f"{prefix}:{tool}:{body.get(fault, copy.model_dump_json())}"
+    data = f"{prefix}:{tool}:{body.get(fault, payload)}"
     return JSONRPCNotification(
         jsonrpc="2.0",
         method="notifications/progress",
@@ -1145,7 +1150,13 @@ async def test_private_result_is_only_used_for_a_proven_interrupted_request(faul
     forward, observed = anyio.create_memory_object_stream[SessionMessage | Exception](0)
     writer, upstream = anyio.create_memory_object_stream[SessionMessage](0)
     tool = "insert_cell"
-    copy = CallToolResult(content=[TextContent(type="text", text="committed")])
+    copy = CallToolResult.model_validate(
+        {
+            "_meta": {"fixture": "reply"},
+            "content": [{"type": "text", "text": "committed", "_meta": {"fixture": "item"}}],
+        },
+        strict=True,
+    )
     primary = CallToolResult(content=[], isError=True)
     error = ErrorData(code=CONNECTION_CLOSED, message="Connection closed")
 
