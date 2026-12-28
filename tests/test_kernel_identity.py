@@ -15,10 +15,11 @@ import pytest
 from anyio.to_thread import run_sync
 from pydantic import ValidationError
 
-from jupyter_live_mcp.environments import inspect_environment
+from jupyter_live_mcp.environments import connection_working_dir, inspect_environment
 from jupyter_live_mcp.http_client import create_client
 from jupyter_live_mcp.kernel_identity import (
     _PROBE,  # pyright: ignore[reportPrivateUsage]
+    GenerationObserver,
     kernel_generation,
     native_generation_probe,
 )
@@ -122,6 +123,49 @@ else:
     assert port == 50101 and key == b"fixture-signing-key"
     print("VALIDATED")
 """
+
+_WINDOWS_FILE_WORKER = """
+import os, stat, sys, types
+scope = {"__name__": "fixture"}
+exec(sys.argv[1], scope)
+# On Windows the path API may expose creation time as ctime while the
+# handle reports metadata changes. Each view must remain stable on its own.
+base = dict(st_mode=stat.S_IFREG | 0o600, st_size=3, st_ino=5, st_dev=9,
+            st_mtime_ns=30, st_ctime_ns=20, st_birthtime_ns=10)
+path = dict(base, st_ctime_ns=10)
+def check(handle_after, path_before, path_after, accept=False):
+    fstats = iter([base, handle_after])
+    paths = iter([path_before, path_after])
+    scope["os"] = types.SimpleNamespace(
+        name="nt", dup=os.dup, fdopen=os.fdopen,
+        fstat=lambda fd: types.SimpleNamespace(**next(fstats)))
+    with open(sys.argv[2], "rb") as stream:
+        try:
+            value = scope["read_fd"](stream.fileno(), lambda: types.SimpleNamespace(**next(paths)))
+        except ValueError:
+            assert not accept
+        else:
+            assert accept and value == b"abc"
+check(base, path, path, True)
+for field in ("st_ctime_ns", "st_mtime_ns", "st_birthtime_ns", "st_ino", "st_dev", "st_size"):
+    check(dict(base, **{field: 44}), path, path)
+    check(base, path, dict(path, **{field: 44}))
+    if field != "st_ctime_ns":
+        other = dict(path, **{field: 44})
+        check(base, other, other)
+"""
+
+
+def test_windows_connection_snapshots_use_matching_clock_fields(tmp_path: Path) -> None:
+    """Compare like clock domains and still detect changed files and timestamps."""
+    sample = tmp_path / "sample"
+    _ = sample.write_bytes(b"abc")
+    _ = subprocess.run(  # noqa: S603 - fixed worker and synthetic metadata.
+        [sys.executable, "-I", "-c", _WINDOWS_FILE_WORKER, _PROBE, str(sample)],
+        check=True,
+        timeout=5,
+    )
+
 
 _REPLY_WORKER = """
 import sys
@@ -271,6 +315,13 @@ def test_native_reply_rejects_foreign_uncorrelated_or_invalid_generation() -> No
     assert proc.stdout.strip() == "CORRELATION_VALIDATED"
 
 
+def _worker(owner: SessionManager | GenerationObserver) -> subprocess.Popen[bytes] | None:
+    # Only the lifecycle tests observe the child process, never its private channel.
+    if isinstance(owner, SessionManager):
+        owner = owner._observer  # pyright: ignore[reportPrivateUsage]
+    return owner._process  # pyright: ignore[reportPrivateUsage]
+
+
 @pytest.mark.anyio
 @pytest.mark.integration
 async def test_real_native_generation_observes_same_id_kernel_restart(tmp_path: Path) -> None:
@@ -289,17 +340,41 @@ async def test_real_native_generation_observes_same_id_kernel_restart(tmp_path: 
         first = await kernel_generation(record, manager.token, starting=True)
         second = await kernel_generation(record, manager.token, starting=True)
         assert second == first
+        assert await manager.generation(starting=True) == first
+        worker = _worker(manager)
+        if os.name == "posix":
+            assert worker is not None
+            assert worker.poll() is None
+            # Exercise repeated socket teardown on the same isolated I/O thread.
+            for _ in range(12):
+                assert await manager.generation(starting=True) == first
+                assert _worker(manager) is worker
         # Authenticated Jupyter restart retains the resource ID but replaces the process.
         async with create_client(record.url, manager.token) as http:
             restarted = await http.post(f"/api/kernels/{record.kernel_id}/restart")
             _ = restarted.raise_for_status()
         new = await kernel_generation(record, manager.token, starting=True)
         assert new != first
+        assert await manager.generation(starting=True) == new
+        assert _worker(manager) is worker
+        if worker is not None:
+            # A warm interpreter must still reopen the private file for each
+            # exchange. Never return a remembered generation after its removal.
+            connection = Path(record.state_dir) / "runtime" / f"kernel-{record.kernel_id}.json"
+            hidden = connection.rename(connection.with_suffix(".away"))
+            try:
+                with pytest.raises(SessionRuntimeError, match="Could not verify"):
+                    _ = await manager.generation(starting=True)
+                assert worker.poll() is not None
+            finally:
+                _ = hidden.rename(connection)
+            assert await manager.generation(starting=True) == new
         # A rejected HTTP credential never opens the native socket or key file.
         with pytest.raises(SessionRuntimeError, match="authentication"):
             _ = await kernel_generation(record, "z" * 43, starting=True)
     finally:
         await manager.stop()
+        assert _worker(manager) is None
 
 
 @pytest.mark.anyio
@@ -348,3 +423,127 @@ def test_legacy_record_compatibility_and_validated_future_identity(tmp_path: Pat
     for field, value in (("kernel_generation", "a\nline"), ("environment_fingerprint", "invalid")):
         with pytest.raises(ValidationError):
             _ = SessionInfo.model_validate({**verified.model_dump(), field: value})
+
+
+_FIXTURE_PROBE = """
+import json, os, sys, time
+assert sys.flags.isolated and sys.argv[1:] == ["--leased"]
+for i, line in enumerate(sys.stdin, 1):
+    ticket, config = json.loads(line)
+    assert set(config) == {"kernel_id", "state_dir"}
+    assert os.environ["PWD"] == os.getcwd()
+    print(ticket + ":" + str(i), flush=True)
+"""
+
+
+@pytest.mark.anyio
+@pytest.mark.skipif(os.name != "posix", reason="private POSIX worker")
+async def test_worker_uses_fresh_requests_and_retires_on_project_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = await run_sync(tmp_path.resolve)
+    other = project / "other"
+    other.mkdir()
+    record = info(project).model_copy(update={"python": sys.executable})
+    observer = GenerationObserver()
+    monkeypatch.setattr("jupyter_live_mcp.kernel_identity._PROBE", _FIXTURE_PROBE)
+    cwd = connection_working_dir.set(project)
+    try:
+        assert await run_sync(observer.observe, record) == "1"
+        first = _worker(observer)
+        assert first is not None
+        assert await run_sync(observer.observe, record) == "2"
+        assert _worker(observer) is first
+        _ = connection_working_dir.set(other)
+        assert await run_sync(observer.observe, record) == "1"
+        assert first.poll() is not None
+        last = _worker(observer)
+        assert last is not None
+        assert last is not first
+    finally:
+        connection_working_dir.reset(cwd)
+        await observer.aclose()
+    assert last.poll() is not None
+    await observer.aclose()
+
+
+@pytest.mark.anyio
+@pytest.mark.skipif(os.name != "posix", reason="private POSIX worker")
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "print('bad:older', flush=True)",
+        "print(ticket + ':' + 'x' * 129, flush=True)",
+        "break",
+        "time.sleep(5)",
+    ],
+)
+async def test_worker_discards_failed_channel_without_replaying(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reply: str
+) -> None:
+    record = info(tmp_path).model_copy(update={"python": sys.executable})
+    observer = GenerationObserver()
+    script = _FIXTURE_PROBE.partition("    assert os.environ")[0] + "    " + reply + "\n"
+    monkeypatch.setattr("jupyter_live_mcp.kernel_identity._PROBE", script)
+    monkeypatch.setattr("jupyter_live_mcp.kernel_identity._PROBE_TIMEOUT", 1)
+    with pytest.raises(SessionRuntimeError, match="Could not verify"):
+        _ = await run_sync(observer.observe, record)
+    assert _worker(observer) is None
+
+
+@pytest.mark.anyio
+async def test_status_checks_reuse_only_the_authenticated_connection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    record = info(tmp_path)
+    clients: list[httpx2.AsyncClient] = []
+    requests: list[str] = []
+    observer = GenerationObserver()
+
+    def factory(url: str, token: str) -> httpx2.AsyncClient:
+        def reply(request: httpx2.Request) -> httpx2.Response:
+            assert "Cookie" not in request.headers
+            assert request.url.path == f"/api/kernels/{record.kernel_id}"
+            assert request.headers["Authorization"] == "token " + token
+            requests.append(str(request.url))
+            if len(requests) == 2:
+                return httpx2.Response(403)
+            return httpx2.Response(
+                200,
+                json={
+                    "id": record.kernel_id,
+                    "name": record.kernel_name,
+                    "execution_state": "busy",
+                },
+                headers={"Set-Cookie": "fixture=never-reuse; Path=/"},
+            )
+
+        client = httpx2.AsyncClient(
+            base_url=url,
+            transport=httpx2.MockTransport(reply),
+            headers={"Authorization": "token " + token},
+        )
+        clients.append(client)
+        return client
+
+    monkeypatch.setattr("jupyter_live_mcp.kernel_identity.create_client", factory)
+    try:
+        with pytest.raises(SessionRuntimeError, match="busy"):
+            _ = await kernel_generation(record, "a" * 43, observer=observer)
+        with pytest.raises(SessionRuntimeError, match="authentication"):
+            _ = await kernel_generation(record, "a" * 43, observer=observer)
+        assert len(clients) == 1
+        with pytest.raises(SessionRuntimeError, match="busy"):
+            _ = await kernel_generation(record, "b" * 43, observer=observer)
+        assert clients[0].is_closed
+        other = record.model_copy(update={"url": "http://127.0.0.1:23157"})
+        with pytest.raises(SessionRuntimeError, match="busy"):
+            _ = await kernel_generation(other, "b" * 43, observer=observer)
+        assert clients[1].is_closed
+        assert len(clients) == 3
+        assert len(requests) == 4
+        assert requests[-1].startswith(other.url)
+        assert _worker(observer) is None
+    finally:
+        await observer.aclose()
+    assert all(client.is_closed for client in clients)

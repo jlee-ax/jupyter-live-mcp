@@ -1,0 +1,513 @@
+# Copyright (c) 2026 jlee-ax
+"""Check guarded edit, publication and follow-up dispatch without installing Jupyter."""
+
+from __future__ import annotations
+
+import json
+import os
+from contextlib import asynccontextmanager
+from typing import TYPE_CHECKING, cast
+
+import anyio
+import pytest
+from mcp.types import CallToolResult, TextContent, Tool
+from test_automatic_lifecycle import (  # pyright: ignore[reportImplicitRelativeImport]
+    HostNotificationRecorder,
+    public_tool_names,
+)
+from test_tool_notifications import host  # pyright: ignore[reportImplicitRelativeImport]
+
+from jupyter_live_mcp._cell_completion import same_json_value
+from jupyter_live_mcp.backend import reply_tool
+from jupyter_live_mcp.controller import Controller
+from jupyter_live_mcp.document_profile import DOCUMENT_CHILD_TOOL, DOCUMENT_PROFILE
+from jupyter_live_mcp.document_recovery import (
+    PreparedDocument,
+    _BindReply,  # pyright: ignore[reportPrivateUsage]
+    _BoundDocument,  # pyright: ignore[reportPrivateUsage]
+)
+from jupyter_live_mcp.execution_ledger import MAX_OUTPUT_BYTES
+from jupyter_live_mcp.runtime_models import SessionInfo, SessionRuntimeError
+
+if TYPE_CHECKING:
+    from collections.abc import AsyncGenerator, Awaitable, Callable
+    from pathlib import Path
+
+    from pydantic import JsonValue
+
+    from jupyter_live_mcp.backend import BackendConnection
+    from jupyter_live_mcp.runtime import SessionManager
+
+
+_TOOL = "replace_execute_read_cell"
+_FLAG = "JLM_EXPERIMENT_CELL_FUSION"
+_SNAPSHOT = "_jupyter_live_execute_snapshot_v1"
+_REPLACE = "replace_code_revision_v1"
+_PUBLISH = "publish_read_v1"
+_GUARD = "followup_guard_v1"
+
+
+@pytest.fixture
+def anyio_backend() -> str:
+    return "asyncio"
+
+
+class _Peer:
+    """Supply only the selected session and the two private transport boundaries."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.trace: list[str] = []
+        self.fault: str = ""
+        self.size: int = 2
+        self.ready: bool = True
+        self.document_observer_ready: bool = True
+        self.transport_lost: bool = False
+        self.recovered_replies: int = 0
+        self.document_owner: str = "owner"
+        self.epoch: int = 1
+        self.info: SessionInfo = SessionInfo(
+            project=".",
+            prefix=".",
+            python="python",
+            state_dir=".",
+            token_file="",
+            url="http://127.0.0.1",
+            kernel_id="k",
+            kernel_name="python",
+            document_profile=DOCUMENT_PROFILE,
+            kernel_generation="g",
+            environment_fingerprint="a" * 64,
+        )
+        self.tools: list[Tool] = [
+            Tool(name=name, inputSchema={"type": "object"})
+            for name in ("overwrite_cell_source", "execute_cell", "read_cell", _SNAPSHOT)
+        ]
+        self.ctrl: Controller = Controller(
+            cast("BackendConnection", cast("object", self)),
+            cast("SessionManager", cast("object", self)),
+        )
+        self.ctrl._selection_confirmed = True  # pyright: ignore[reportPrivateUsage]
+        docs = self.ctrl._documents  # pyright: ignore[reportPrivateUsage]
+        prepared = PreparedDocument(
+            "nb", "n.ipynb", None, self.info, self.epoch, self.document_owner
+        )
+        self.room: _BindReply = _BindReply(handle="x" * 32, file_id="room", path=prepared.path)
+        docs._bound["nb"] = _BoundDocument(prepared, self.room)  # pyright: ignore[reportPrivateUsage]
+        docs._current = "nb"  # pyright: ignore[reportPrivateUsage]
+        monkeypatch.setattr(docs, "_request", self.request)
+        self.connect: Callable[[str], Awaitable[None]] = docs.confirm_combined
+
+    def listed(self) -> bool:
+        return any(t.name == _TOOL for t in self.ctrl.tools())
+
+    async def tracked_context(self) -> SessionInfo:
+        return self.info
+
+    def revoke_document_capability(self, *, rotate: bool = False) -> None:
+        assert rotate
+        self.document_owner = "revoked"
+
+    async def ensure_generation(self) -> None:
+        if self.trace[-1:] == ["restart"]:
+            message = "The kernel was replaced during path verification."
+            raise SessionRuntimeError(message)
+        self.trace.append("generation")
+        if self.fault == "epoch" and self.trace[-2:-1] == [_GUARD]:
+            self.epoch += 1
+
+    def _send(self, stage: str, before_send: Callable[[], None] | None) -> None:
+        if self.fault == f"refuse-{stage}":
+            raise TimeoutError
+        if before_send is not None:
+            before_send()
+        self.trace.append(stage)
+        if self.fault == f"lose-{stage}":
+            raise TimeoutError
+
+    async def call(
+        self,
+        name: str,
+        args: dict[str, JsonValue],
+        *,
+        before_send: Callable[[], None] | None = None,
+    ) -> CallToolResult:
+        if name == DOCUMENT_CHILD_TOOL:
+            assert args == {"name": "nb"}
+            return CallToolResult(
+                content=[],
+                structuredContent={
+                    "name": "nb",
+                    "current": "nb",
+                    "exists": True,
+                    "path": self.room.path,
+                    "kernel_id": "k",
+                },
+            )
+        assert name == _SNAPSHOT
+        assert args["alias"] == "nb"
+        assert args["kernel_id"] == "k"
+        assert args["seconds"] == 30
+        source = args["source"]
+        assert isinstance(source, str)
+        assert source in ("main()", "check()")
+        self._send(source, before_send)
+        return CallToolResult(
+            content=[],
+            structuredContent={
+                "status": "error" if self.fault == "kernel" else "ok",
+                "outputs": [{"value": 1, "text": "x" * self.size}],
+                "execution_count": 1 if source == "main()" else 2,
+            },
+        )
+
+    async def request(
+        self,
+        body: dict[str, JsonValue],
+        *,
+        editing: bool = False,
+        before_send: Callable[[], None] | None = None,
+    ) -> dict[str, JsonValue]:
+        assert body["handle"] == self.room.handle
+        if not editing:
+            assert body["op"] == "combined_capabilities_v1"
+            if self.fault == "old":
+                raise OSError
+            return {**self.room.model_dump(), "commands": [_REPLACE, _PUBLISH, _GUARD]}
+        op, args = body["op"], body["args"]
+        assert isinstance(op, str)
+        assert isinstance(args, dict)
+        self._send(op, before_send)
+        assert args["cell_index"] == 0
+        assert (
+            args["expected_revision"]
+            == {_REPLACE: "a", "execute_cell": "b", _PUBLISH: "c", _GUARD: "d"}[op] * 32
+        )
+        if op == self.fault:
+            return {"conflict": True}
+        target: dict[str, JsonValue] = {"cell_id": "original", "cell_index": 0}
+        if op == _REPLACE:
+            assert args["cell_source"] == "main()"
+            return {**target, "revision": "b" * 32}
+        if op == "execute_cell":
+            if self.fault == "owner":
+                self.document_owner = "other"
+            return {**target, "source": "main()", "revision": "c" * 32}
+        if op == _GUARD:
+            return target
+        assert op == _PUBLISH
+        assert args["execution_count"] == 1
+        assert args["outputs"] == [{"value": 1, "text": "x" * self.size}]
+        return {
+            **target,
+            "revision": "d" * 32,
+            "cells": [
+                {
+                    "id": "original",
+                    "cell_type": "code",
+                    "source": "main()",
+                    "execution_count": 1,
+                    "outputs": [
+                        {"text": "x" * self.size, "value": True if self.fault == "boolean" else 1.0}
+                    ],
+                }
+            ],
+        }
+
+    async def run(self, *, follow: bool = True) -> dict[str, JsonValue]:
+        args: dict[str, JsonValue] = {
+            "cell_index": 0,
+            "cell_source": "main()",
+            "expected_revision": "a" * 32,
+            "timeout": 30,
+        }
+        if follow:
+            args["followup_code"] = "check()"
+        reply = await self.ctrl.call(_TOOL, args)
+        data: dict[str, JsonValue] = reply.structuredContent or {}
+        assert isinstance(reply.content[0], TextContent)
+        assert json.loads(reply.content[0].text) == data
+        assert reply.isError == (data["status"] != "OK")
+        assert reply_tool.get() is None
+        return data
+
+
+@pytest.fixture
+async def peer(monkeypatch: pytest.MonkeyPatch) -> _Peer:
+    monkeypatch.setenv(_FLAG, "1")
+    client = _Peer(monkeypatch)
+    assert not client.listed()
+    await client.connect("nb")
+    assert client.listed()
+    return client
+
+
+@pytest.mark.anyio
+async def test_default_refuses_combined_tool_even_if_adapter_supports_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv(_FLAG, raising=False)
+    client = _Peer(monkeypatch)
+    await client.connect("nb")
+    assert not client.listed()
+    with pytest.raises(SessionRuntimeError, match="No request was sent"):
+        _ = await client.run()
+    assert not client.trace
+
+
+@pytest.mark.anyio
+async def test_reselection_with_old_adapter_withdraws_combined_tool(peer: _Peer) -> None:
+    peer.fault = "old"
+    await peer.connect("nb")
+    assert not peer.listed()
+    assert "read_cell" in {t.name for t in peer.ctrl.tools()}
+    with pytest.raises(SessionRuntimeError, match="No request was sent"):
+        _ = await peer.run()
+    assert not peer.trace
+
+
+@pytest.mark.anyio
+async def test_followup_only_after_verified_readback_consumes_its_revision(peer: _Peer) -> None:
+    data = await peer.run()
+    assert data["status"] == "OK"
+    assert data["publication"] == "OUTPUT_APPLIED"
+    assert peer.trace == [
+        "generation",
+        _REPLACE,
+        "execute_cell",
+        "generation",
+        "main()",
+        "generation",
+        _PUBLISH,
+        _GUARD,
+        "generation",
+        "check()",
+    ]
+    assert isinstance(data["readback"], dict)
+    assert "revision" not in data["readback"]
+    assert isinstance(data["followup"], dict)
+    assert data["followup"]["status"] == "OK"
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("fault", "status", "sent"),
+    [
+        (_REPLACE, "EDIT_CONFLICT", False),
+        ("execute_cell", "EXECUTION_CONFLICT", False),
+        ("owner", "EXECUTION_UNSENT", False),
+        (_PUBLISH, "OUTPUT_CONFLICT", True),
+        ("kernel", "KERNEL_ERROR", True),
+        (_GUARD, "FOLLOWUP_UNSENT", True),
+        ("epoch", "FOLLOWUP_UNSENT", True),
+    ],
+)
+async def test_partial_failures_never_run_the_followup(
+    peer: _Peer, fault: str, status: str, *, sent: bool
+) -> None:
+    peer.fault = fault
+    data = await peer.run()
+    assert data["status"] == status
+    assert data["executed"] is sent
+    assert peer.trace.count("main()") == int(sent)
+    assert "check()" not in peer.trace
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("size", [96_000, 320_000])
+async def test_duplicate_output_is_compacted_without_losing_the_revision(
+    peer: _Peer, size: int
+) -> None:
+    peer.size = size
+    data = await peer.run(follow=False)
+    assert data["status"] == "OK"
+    assert _GUARD not in peer.trace
+    assert data.get("exceeds_receipt_limit", False) == (size > MAX_OUTPUT_BYTES)
+    execution, read = data["execution"], data["readback"]
+    assert isinstance(execution, dict)
+    assert execution["outputs"] == [{"value": 1, "text": "x" * size}]
+    assert isinstance(read, dict)
+    assert read["revision"] == "d" * 32
+    assert read["cells"] == [
+        {
+            "id": "original",
+            "source": "main()",
+            "cell_type": "code",
+            "execution_count": 1,
+            "outputs_from_execution": True,
+        }
+    ]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("stage", "unsent", "unknown"),
+    [
+        (_REPLACE, "UNSENT", "EDIT_UNKNOWN"),
+        ("main()", "EXECUTION_UNSENT", "EXECUTION_UNKNOWN"),
+        ("check()", "FOLLOWUP_UNSENT", "FOLLOWUP_UNKNOWN"),
+    ],
+)
+async def test_dispatch_boundary_distinguishes_refusal_from_lost_reply(
+    peer: _Peer, stage: str, unsent: str, unknown: str
+) -> None:
+    peer.fault = f"refuse-{stage}"
+    assert (await peer.run())["status"] == unsent
+    assert stage not in peer.trace
+    peer.trace.clear()
+    peer.fault = f"lose-{stage}"
+    assert (await peer.run())["status"] == unknown
+    assert peer.trace[-1] == stage
+    assert peer.trace.count(stage) == 1
+
+
+@pytest.mark.anyio
+async def test_large_numeric_and_boolean_outputs_must_not_share_a_reference(peer: _Peer) -> None:
+    peer.size = 96_000
+    peer.fault = "boolean"
+    data = await peer.run()
+    assert data["status"] == "READBACK_MISMATCH"
+    assert data["exceeds_receipt_limit"] is True
+    assert "check()" not in peer.trace
+    read = data["readback"]
+    assert isinstance(read, dict)
+    cells = read["cells"]
+    assert isinstance(cells, list)
+    assert isinstance(cells[0], dict)
+    assert "outputs_from_execution" not in cells[0]
+    outputs = cells[0]["outputs"]
+    assert isinstance(outputs, list)
+    assert isinstance(outputs[0], dict)
+    assert outputs[0]["value"] is True
+
+
+def test_crdt_numeric_readback_preserves_json_value_types() -> None:
+    result = {"execution_count": 1, "data": {"application/json": [42, 1.5, True]}}
+    assert same_json_value(
+        result, {"data": {"application/json": [42.0, 1.5, True]}, "execution_count": 1.0}
+    )
+    assert not same_json_value(
+        result, {"data": {"application/json": [42.0, 1.5, 1]}, "execution_count": 1.0}
+    )
+    assert not same_json_value(2**53 + 1, float(2**53 + 1))
+    assert not same_json_value([float("inf")], [float("inf")])
+    assert not same_json_value({"n": 0}, {"n": False})
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("stage", "expected", "forbidden"),
+    [("execute_cell", "EXECUTION_UNSENT", "main()"), (_GUARD, "FOLLOWUP_UNSENT", "check()")],
+)
+async def test_generation_is_checked_after_restored_path_inspection(
+    peer: _Peer, monkeypatch: pytest.MonkeyPatch, stage: str, expected: str, forbidden: str
+) -> None:
+    async def inspect() -> None:
+        if peer.trace[-2:] == [stage, "generation"]:
+            peer.trace.append("restart")
+
+    peer.ctrl._reconnections = 1  # pyright: ignore[reportPrivateUsage]
+    docs = peer.ctrl._documents  # pyright: ignore[reportPrivateUsage]
+    monkeypatch.setattr(docs, "check_restored_paths", inspect)
+    data = await peer.run()
+    assert data["status"] == expected
+    assert "restart" in peer.trace
+    assert peer.document_owner == "revoked"
+    assert not peer.listed()
+    assert forbidden not in peer.trace
+
+
+def _inventory_document(
+    peer: _Peer, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> PreparedDocument:
+    docs = peer.ctrl._documents  # pyright: ignore[reportPrivateUsage]
+    selected = docs._bound["nb"]  # pyright: ignore[reportPrivateUsage]
+    prepared = selected.prepared
+    if os.name != "posix":
+        # The SDK test models a managed POSIX peer. Only the physical descriptor
+        # check is unavailable here. Keep the real owner and generation checks.
+        def same_binding(candidate: object, _selection: object, _change: object) -> bool:
+            return candidate is selected
+
+        monkeypatch.setattr(docs, "_binding_matches", same_binding)
+    else:
+        root = tmp_path.resolve()
+        peer.info = peer.info.model_copy(update={"project": str(root)})
+        prepared.info = peer.info
+        prepared.descriptor = os.open(
+            root / prepared.path, os.O_RDONLY | os.O_CREAT | os.O_EXCL, 0o600
+        )
+    return prepared
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "case",
+    [
+        pytest.param((False, True, 0), id="unchanged"),
+        pytest.param((True, True, 2), id="withheld-and-restored"),
+        pytest.param((True, False, 1), id="withheld-and-lost"),
+        pytest.param((False, False, 1), id="lost-without-refresh"),
+    ],
+)
+async def test_combined_inventory_restored_after_overlapping_execution(
+    peer: _Peer,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    case: tuple[bool, bool, int],
+) -> None:
+    refresh, retained, notices = case
+    peer.tools.append(Tool(name="execute_code", inputSchema={"type": "object"}))
+    entered, release = anyio.Event(), anyio.Event()
+    original = peer.call
+
+    async def invoke(
+        name: str,
+        args: dict[str, JsonValue],
+        *,
+        before_send: Callable[[], None] | None = None,
+    ) -> CallToolResult:
+        if name != "execute_code":
+            return await original(name, args, before_send=before_send)
+        entered.set()
+        await release.wait()
+        if not retained:
+            peer.document_owner = "changed"
+        return CallToolResult(content=[])
+
+    @asynccontextmanager
+    async def connected(_server: object, *, sessions: object) -> AsyncGenerator[Controller]:
+        assert sessions is None
+        async with anyio.create_task_group() as tasks:
+            _ = tasks.start_soon(peer.ctrl.tool_changes.run)
+            try:
+                yield peer.ctrl
+            finally:
+                tasks.cancel_scope.cancel()
+
+    monkeypatch.setattr(peer, "call", invoke)
+    monkeypatch.setattr("jupyter_live_mcp.server.lifespan", connected)
+    recorder = HostNotificationRecorder()
+    prepared = _inventory_document(peer, tmp_path, monkeypatch)
+    try:
+        async with host(recorder) as client:
+            assert _TOOL in await public_tool_names(client)
+
+            async def execute() -> None:
+                response = await client.call_tool("execute_code", {"code": "pass"})
+                assert not response.isError
+
+            async with anyio.create_task_group() as tasks:
+                _ = tasks.start_soon(execute)
+                with anyio.fail_after(5):
+                    await entered.wait()
+                if refresh:
+                    assert _TOOL not in await public_tool_names(client)
+                    await recorder.wait_count(1)
+                release.set()
+            # Synchronize on a non-discovery response. A manual list would mask a lost notice.
+            _ = await client.send_ping()
+            assert peer.listed() is retained
+            assert recorder.count == notices
+            assert (_TOOL in await public_tool_names(client)) is retained
+    finally:
+        prepared.close()

@@ -73,7 +73,10 @@ from jupyter_live_mcp.runtime import SessionManager
 from jupyter_live_mcp.runtime_models import KernelInfo, SessionInfo, SessionRuntimeError
 from jupyter_live_mcp.saved_sessions import stop_saved_session
 from jupyter_live_mcp.session_registry import SessionLease, write_session
-from jupyter_live_mcp.tracked_execution import QueueClient
+from jupyter_live_mcp.tracked_execution import (
+    QueueClient,
+    _environment_matches,  # pyright: ignore[reportPrivateUsage]
+)
 
 if TYPE_CHECKING:
     from collections.abc import Generator
@@ -296,7 +299,10 @@ def selected(root: Path, fixture: Peer) -> tuple[SessionInfo, EnvironmentInfo]:
     return info, env
 
 
-async def fake_generation(info: SessionInfo, token: str, *, starting: bool = False) -> str:
+async def fake_generation(
+    info: SessionInfo, token: str, *, starting: bool = False, observer: object = None
+) -> str:
+    _ = observer
     assert info.kernel_generation == GEN
     assert token == TOKEN
     assert not starting
@@ -694,8 +700,10 @@ async def test_live_receipt_postprobe_mismatch_and_deadline(
     )
     replacement = False
 
-    async def generation(info: SessionInfo, token: str, *, starting: bool = False) -> str:
-        _ = await fake_generation(info, token, starting=starting)
+    async def generation(
+        info: SessionInfo, token: str, *, starting: bool = False, observer: object = None
+    ) -> str:
+        _ = await fake_generation(info, token, starting=starting, observer=observer)
         return "replacement" if replacement else GEN
 
     monkeypatch.setattr("jupyter_live_mcp.runtime.kernel_generation", generation)
@@ -1565,3 +1573,92 @@ async def test_real_busy_saved_receipt_route_matched_comparison(
                 f"JUPYTER_BUSY_RECEIPT_COHORT {index} "
                 + json.dumps([row.model_dump() for row in rows])
             )
+
+
+def test_tracked_provenance_uses_one_fresh_probe_and_exact_queue_version(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with peer() as fixture:
+        info, _ = selected(tmp_path / "state", fixture)
+    calls: list[list[str]] = []
+    packages: dict[str, str | None] = {
+        "jupyterlab": "4.7.0",
+        "jupyter-collaboration": "4.4.0",
+        "ipykernel": "7.0.0",
+        "jupyter-mcp-server": "1.1.4",
+        "code-sandboxes": "0.17.0",
+        "jupyter-server-nbmodel": "0.2.10",
+    }
+    fingerprint = ENV
+
+    def metadata(command: list[str], timeout: int) -> str:
+        assert timeout == 10
+        calls.append(command)
+        assert command[0:3] == [info.python, "-I", "-c"]
+        assert command[4] == "1"
+        assert set(command[5:]) == set(packages)
+        return json.dumps(
+            {
+                "version": "3.12",
+                "prefix": info.prefix,
+                "fingerprint": fingerprint,
+                "packages": packages,
+            }
+        )
+
+    monkeypatch.setattr("jupyter_live_mcp.environments._run", metadata)
+    _environment_matches(info)
+    for unsupported in ("0.2.10.0", "0.2.11", None):
+        packages["jupyter-server-nbmodel"] = unsupported
+        with pytest.raises(SessionRuntimeError, match="jupyter-server-nbmodel"):
+            _environment_matches(info)
+    packages["jupyter-server-nbmodel"] = "0.2.10"
+    fingerprint = "0" * 64 if ENV != "0" * 64 else "1" * 64
+    with pytest.raises(SessionRuntimeError, match="original verified Python"):
+        _environment_matches(info)
+    assert len(calls) == 5
+
+
+@pytest.mark.anyio
+async def test_first_tracked_request_allows_iopub_drain_without_reusing_proof(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "state"
+    runtime = SessionManager(root)
+    with peer() as fixture:
+        info, env = selected(root, fixture)
+        checks: list[float] = []
+
+        async def generation(
+            selected: SessionInfo, token: str, *, starting: bool = False, observer: object = None
+        ) -> str:
+            checks.append(anyio.current_time())
+            return await fake_generation(selected, token, starting=starting, observer=observer)
+
+        monkeypatch.setattr("jupyter_live_mcp.runtime.kernel_generation", generation)
+        monkeypatch.setattr(
+            "jupyter_live_mcp.tracked_execution._environment_matches", fake_environment_matches
+        )
+        async with anyio.create_task_group() as tasks:
+            controller = Controller(BackendConnection(tasks), runtime)
+            assert await runtime.attach(Path(info.state_dir), root, env) == info
+            op = str(uuid.uuid4())
+            before = anyio.current_time()
+            response = await controller.call(
+                "submit_tracked_code", {"operation_id": op, "code": "one request"}
+            )
+            assert record(response).state == "SUBMITTED"
+            count = len(checks)
+            await runtime.ensure_generation()
+            assert len(checks) == count + 1
+            assert checks[-1] - before >= 0.2
+            assert checks[-1] - checks[-2] >= 0.2
+            # A new request on the initialized queue must not restart the timer.
+            deadline = runtime._probe_after  # pyright: ignore[reportPrivateUsage]
+            runtime.queue_pending(info, submitted=True)
+            assert runtime._probe_after == deadline  # pyright: ignore[reportPrivateUsage]
+            runtime.queue_pending(info)
+            assert runtime._probe_after > deadline  # pyright: ignore[reportPrivateUsage]
+            await runtime.detach()
+            assert runtime._probe_after == 0  # pyright: ignore[reportPrivateUsage]
+            assert fixture.posts == 1

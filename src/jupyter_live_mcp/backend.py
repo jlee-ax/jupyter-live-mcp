@@ -6,8 +6,10 @@ from __future__ import annotations
 import hashlib
 import os
 import stat
+from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from datetime import timedelta
+from functools import cached_property
 from pathlib import Path
 from typing import TYPE_CHECKING, Final
 from uuid import uuid4
@@ -21,6 +23,7 @@ from mcp.shared.exceptions import McpError
 from mcp.shared.message import SessionMessage
 from mcp.types import CONNECTION_CLOSED, CallToolResult, JSONRPCError
 from pydantic import ValidationError
+from typing_extensions import override
 
 from jupyter_live_mcp.document_profile import (
     DOCUMENT_CHILD_TOOL,
@@ -28,20 +31,28 @@ from jupyter_live_mcp.document_profile import (
     source_digest,
 )
 from jupyter_live_mcp.execution_ledger import MAX_OUTPUT_BYTES
+from jupyter_live_mcp.schema_checks import SchemaChecks
 
 if TYPE_CHECKING:
+    from collections.abc import AsyncGenerator, Callable
+
     from anyio.abc import TaskGroup, TaskStatus
     from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream
     from mcp.types import ErrorData, Tool
     from pydantic import JsonValue
 
-    from jupyter_live_mcp.runtime_models import SessionInfo
+    from jupyter_live_mcp.runtime_models import BackendTarget, SessionInfo
+
+    _Streams = tuple[
+        MemoryObjectReceiveStream[SessionMessage | Exception],
+        MemoryObjectSendStream[SessionMessage],
+    ]
 
 
 LOSS_DRAIN_GRACE: Final = 0.25
 
 
-def _backend_environment(info: SessionInfo, token: str) -> dict[str, str]:
+def _backend_environment(info: SessionInfo | BackendTarget, token: str) -> dict[str, str]:
     """Isolate the selected local runtime from inherited backend routing options."""
     # Datalayer treats a nonempty inherited RUNTIME_ID or DOCUMENT_ID as
     # permission for eager startup/enrollment even with START_NEW_RUNTIME=false.
@@ -86,6 +97,79 @@ def _backend_environment(info: SessionInfo, token: str) -> dict[str, str]:
         }
     )
     return env
+
+
+def _parameters(
+    info: SessionInfo | BackendTarget, token: str, *, managed: bool, prepared: bool = False
+) -> StdioServerParameters:
+    return StdioServerParameters(
+        command=info.python,
+        args=(
+            (
+                document_child_args(Path(info.state_dir), prepared=True)
+                if prepared
+                else document_child_args(Path(info.state_dir))
+            )
+            if managed
+            else ["-I", "-m", "jupyter_mcp_server", "start", "--transport", "stdio"]
+        ),
+        env=_backend_environment(info, token),
+        cwd=info.project,
+    )
+
+
+@asynccontextmanager
+async def _private_stdio(params: StdioServerParameters) -> AsyncGenerator[_Streams, None]:
+    # Backend logs may contain credentials; keep them outside protocol output.
+    with await run_sync(lambda: Path(os.devnull).open("w", encoding="utf-8")) as errors:
+        async with stdio_client(params, errlog=errors) as streams:
+            yield streams
+
+
+class _Preload:
+    """Keep one stdio context on its owning task. It receives no protocol input yet."""
+
+    def __init__(self, params: StdioServerParameters) -> None:
+        self.params: StdioServerParameters = params
+        self._paths: tuple[os.stat_result, os.stat_result] = self._identity()
+        self.streams: _Streams | None = None
+        self._release: anyio.Event = anyio.Event()
+        self._closed: anyio.Event = anyio.Event()
+
+    def _identity(self) -> tuple[os.stat_result, os.stat_result]:
+        return Path(self.params.command).stat(), Path(self.params.cwd or ".").stat()
+
+    def matches(self, params: StdioServerParameters) -> bool:
+        try:
+            interpreter, project = self._identity()
+            previous, root = self._paths
+            return (
+                self.params == params
+                and os.path.samestat(interpreter, previous)
+                and interpreter.st_ctime_ns == previous.st_ctime_ns
+                and os.path.samestat(project, root)
+            )
+        except OSError:
+            return False
+
+    async def hold(self, *, task_status: TaskStatus[None]) -> None:
+        try:
+            async with _private_stdio(self.params) as self.streams:
+                task_status.started()
+                await self._release.wait()
+        except Exception:
+            # A failed startup can fall back before any input is sent. An
+            # activated child closes the receive stream on loss as usual.
+            if self.streams is None:
+                raise
+        finally:
+            self.streams = None
+            self._closed.set()
+
+    async def close(self) -> None:
+        with anyio.CancelScope(shield=True):
+            self._release.set()
+            await self._closed.wait()
 
 
 class BackendTransportLostError(RuntimeError):
@@ -137,13 +221,36 @@ class _FinalReply:
         return result
 
 
+class _BackendSession(ClientSession):
+    """Keep SDK schema refresh, errors and validation of complex outputs unchanged."""
+
+    private: bool = False
+
+    @cached_property
+    def _checks(self) -> SchemaChecks:
+        return SchemaChecks(private=self.private)
+
+    @override
+    async def _validate_tool_result(self, name: str, result: CallToolResult) -> None:
+        schema = self._tool_output_schemas.get(name)
+        if (
+            schema is not None
+            and result.structuredContent is not None
+            and self._checks.accepts(schema, result.structuredContent)
+        ):
+            return
+        await super()._validate_tool_result(name, result)
+
+
 class BackendConnection:
     """Mutable connection state; its transport remains owned by the lifespan task."""
 
     def __init__(self, tasks: TaskGroup) -> None:
         """Use the server lifespan's task group for transport ownership."""
         self._tasks: TaskGroup = tasks
+        self.prepare_private_results: bool = False
         self._session: ClientSession | None = None
+        self._preloaded: _Preload | None = None
         self._stop: anyio.Event = anyio.Event()
         self._closed: anyio.Event = anyio.Event()
         self.tools: list[Tool] = []
@@ -182,6 +289,7 @@ class BackendConnection:
             message = "The previous transport has not fully retired."
             raise RuntimeError(message)
         staged = BackendConnection(self._tasks)
+        staged.prepare_private_results = self.prepare_private_results
         staged._epoch = self.epoch
         staged._closed.set()
         return staged
@@ -283,6 +391,42 @@ class BackendConnection:
             and any(tool.name == DOCUMENT_CHILD_TOOL for tool in self.tools)
         )
 
+    async def preload(self, target: BackendTarget, token: str) -> None:
+        """Overlap isolated SDK imports with a new server launch, without a selection."""
+        await self.discard_preload()
+        try:
+            pending = _Preload(
+                _parameters(target, token, managed=True, prepared=self.prepare_private_results)
+            )
+            # Do not let caller cancellation separate ownership from registration.
+            with anyio.CancelScope(shield=True):
+                await self._tasks.start(pending.hold)
+                self._preloaded = pending
+        except (OSError, RuntimeError, ValueError, ExceptionGroup):
+            # No request was sent. A normal, verified launch is still possible.
+            return
+
+    async def discard_preload(self) -> None:
+        """Reap an unused child, including on failed or cancelled startup."""
+        pending, self._preloaded = self._preloaded, None
+        if pending is not None:
+            await pending.close()
+
+    @asynccontextmanager
+    async def _stdio(self, params: StdioServerParameters) -> AsyncGenerator[_Streams, None]:
+        pending, self._preloaded = self._preloaded, None
+        if pending is not None:
+            try:
+                # Includes the interpreter, project, URL, credential, command,
+                # managed source digest and the complete sanitized environment.
+                if pending.matches(params) and pending.streams is not None:
+                    yield pending.streams
+                    return
+            finally:
+                await pending.close()
+        async with _private_stdio(params) as streams:
+            yield streams
+
     async def start(self, info: SessionInfo, token: str) -> None:
         """Start the backend with the selected interpreter and private credentials."""
         if self._session is not None:
@@ -295,22 +439,21 @@ class BackendConnection:
         if self._active or self._pending_waiters or (self._epoch and not self._closed.is_set()):
             message = "The previous backend has not finished closing."
             raise RuntimeError(message)
+        params = _parameters(
+            info, token, managed=self._document_observer, prepared=self.prepare_private_results
+        )
         self._epoch += 1
         self._closing = False
         self._stop = anyio.Event()
         self._closed = anyio.Event()
-        env = _backend_environment(info, token)
-        params = StdioServerParameters(
-            command=info.python,
-            args=(
-                document_child_args(Path(info.state_dir))
-                if self._document_observer
-                else ["-I", "-m", "jupyter_mcp_server", "start", "--transport", "stdio"]
-            ),
-            env=env,
-            cwd=info.project,
-        )
-        await self._tasks.start(self._run, params, self._epoch)
+        try:
+            await self._tasks.start(self._run, params, self._epoch)
+        except BaseException:
+            # A retired task group can refuse to launch _run altogether.
+            # In that case no owner exists to signal stop() in its finally.
+            if self._session is None:
+                self._closed.set()
+            raise
 
     async def _run(
         self,
@@ -321,31 +464,28 @@ class BackendConnection:
     ) -> None:
         started = False
         try:
-            # Backend logs may contain credentials; keep them outside protocol output.
-            with await run_sync(lambda: Path(os.devnull).open("w", encoding="utf-8")) as errors:
-                async with (
-                    stdio_client(params, errlog=errors) as (reader, writer),
-                    anyio.create_task_group() as relay,
-                ):
-                    forward, observed = anyio.create_memory_object_stream[
-                        SessionMessage | Exception
-                    ](0)
-                    _ = relay.start_soon(self._relay_receives, reader, forward, epoch)
-                    try:
-                        async with ClientSession(
-                            observed, writer, read_timeout_seconds=timedelta(seconds=120)
-                        ) as session:
-                            _ = await session.initialize()
-                            self.tools = (await session.list_tools()).tools
-                            if self.transport_lost:
-                                message = "Backend transport closed during initialization."
-                                raise RuntimeError(message)
-                            self._session = session
-                            started = True
-                            task_status.started()
-                            await self._stop.wait()
-                    finally:
-                        relay.cancel_scope.cancel()
+            async with (
+                self._stdio(params) as (reader, writer),
+                anyio.create_task_group() as relay,
+            ):
+                forward, observed = anyio.create_memory_object_stream[SessionMessage | Exception](0)
+                _ = relay.start_soon(self._relay_receives, reader, forward, epoch)
+                try:
+                    async with _BackendSession(
+                        observed, writer, read_timeout_seconds=timedelta(seconds=120)
+                    ) as session:
+                        session.private = self.prepare_private_results and self._document_observer
+                        _ = await session.initialize()
+                        self.tools = (await session.list_tools()).tools
+                        if self.transport_lost:
+                            message = "Backend transport closed during initialization."
+                            raise RuntimeError(message)
+                        self._session = session
+                        started = True
+                        task_status.started()
+                        await self._stop.wait()
+                finally:
+                    relay.cancel_scope.cancel()
         except Exception:
             # A formerly initialized transport failing must not cancel the
             # controller and its durable receipt observer. The original exception
@@ -371,7 +511,13 @@ class BackendConnection:
             raise RuntimeError(message)
         return session
 
-    async def call(self, name: str, arguments: dict[str, JsonValue]) -> CallToolResult:
+    async def call(
+        self,
+        name: str,
+        arguments: dict[str, JsonValue],
+        *,
+        before_send: Callable[[], None] | None = None,
+    ) -> CallToolResult:
         """Forward one tool call only within the current healthy transport epoch."""
         session = self._admit(name)
         epoch = self._epoch
@@ -385,6 +531,8 @@ class BackendConnection:
             with anyio.CancelScope() as waiter:
                 self._pending_waiters[waiter] = epoch
                 try:
+                    if before_send is not None:
+                        before_send()
                     if reply is None:
                         return await session.call_tool(name, arguments)
                     return await session.call_tool(
@@ -422,6 +570,7 @@ class BackendConnection:
 
     async def stop(self) -> None:
         """Retire backend transport after active calls settle, without stopping Jupyter."""
+        await self.discard_preload()
         if self._epoch:
             self._closing = True
             await self._drained.wait()

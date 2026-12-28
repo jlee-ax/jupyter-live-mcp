@@ -223,8 +223,9 @@ def test_stop_real_cli_redacts_validation_input(tmp_path: Path, damage: str) -> 
 
 
 @pytest.mark.parametrize("trailing_slash", [False, True])
+@pytest.mark.parametrize("delayed", [False, True])
 def test_stop_valid_session_preserves_authenticated_shutdown(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, trailing_slash: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, trailing_slash: bool, delayed: bool
 ) -> None:
     state = tmp_path.resolve()
     info = _write_session(state)
@@ -235,13 +236,17 @@ def test_stop_valid_session_preserves_authenticated_shutdown(
 
     def handle(request: httpx2.Request) -> httpx2.Response:
         assert request.headers["Authorization"] == "token " + TOKEN_MARKER
+        assert request.headers["Connection"].lower() == "close"
         requests.append((request.method, request.url.path))
         if request.method == "POST":
             return httpx2.Response(200, request=request)
+        if delayed and len(requests) == 2:
+            raise httpx2.ConnectTimeout(TOKEN_MARKER, request=request)
         message = "fixture shutdown"
         raise httpx2.ConnectError(message, request=request)
 
-    def fake_client(url: str, token: str) -> httpx2.AsyncClient:
+    def fake_client(url: str, token: str, *, polling: bool) -> httpx2.AsyncClient:
+        assert polling
         assert url == info.url
         assert token == TOKEN_MARKER
         return httpx2.AsyncClient(
@@ -255,13 +260,25 @@ def test_stop_valid_session_preserves_authenticated_shutdown(
     assert result.exit_code == 0, result.exception
     assert result.stdout == "Session stopped.\n"
     assert result.stderr == ""
-    assert requests == [("POST", "/api/shutdown"), ("GET", "/api/status")]
+    assert requests == [("POST", "/api/shutdown")] + [("GET", "/api/status")] * (
+        2 if delayed else 1
+    )
     assert not (state / "token").exists()
     assert (state / "session.json").read_text(encoding="utf-8") == info.model_dump_json()
 
 
+def _fail_status_check(failure: str, request: httpx2.Request, count: int) -> NoReturn:
+    if failure == "status-timeout":
+        raise httpx2.ReadTimeout(TOKEN_MARKER, request=request)
+    if failure == "delayed-deadline" and count == 2:
+        raise httpx2.ConnectTimeout(TOKEN_MARKER, request=request)
+    if failure in {"deadline", "delayed-deadline"}:
+        raise TimeoutError(TOKEN_MARKER)
+    raise httpx2.ConnectError(TOKEN_MARKER, request=request)
+
+
 @pytest.mark.parametrize(
-    "failure", ["connect", "forbidden", "status-timeout", "deadline", "cleanup"]
+    "failure", ["connect", "forbidden", "status-timeout", "deadline", "delayed-deadline", "cleanup"]
 )
 def test_stop_network_and_cleanup_failures_are_safe(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
@@ -280,13 +297,10 @@ def test_stop_network_and_cleanup_failures_are_safe(
             if failure == "forbidden":
                 return httpx2.Response(401, content=METADATA_MARKER, request=request)
             return httpx2.Response(200, request=request)
-        if failure == "status-timeout":
-            raise httpx2.ReadTimeout(TOKEN_MARKER, request=request)
-        if failure == "deadline":
-            raise TimeoutError(TOKEN_MARKER)
-        raise httpx2.ConnectError(TOKEN_MARKER, request=request)
+        _fail_status_check(failure, request, len(requests))
 
-    def fake_client(url: str, token: str) -> httpx2.AsyncClient:
+    def fake_client(url: str, token: str, *, polling: bool) -> httpx2.AsyncClient:
+        assert polling
         assert url == info.url
         assert token == TOKEN_MARKER
         return httpx2.AsyncClient(
@@ -316,7 +330,9 @@ def test_stop_network_and_cleanup_failures_are_safe(
     assert TOKEN_MARKER not in result.output
     assert METADATA_MARKER not in result.output
     assert requests == [("POST", "/api/shutdown")] + (
-        [] if failure in {"connect", "forbidden"} else [("GET", "/api/status")]
+        []
+        if failure in {"connect", "forbidden"}
+        else [("GET", "/api/status")] * (2 if failure == "delayed-deadline" else 1)
     )
     assert token_file.read_bytes() == TOKEN_MARKER.encode()
     assert (state / "session.json").read_text(encoding="utf-8") == info.model_dump_json()

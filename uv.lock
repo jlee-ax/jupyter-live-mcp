@@ -596,10 +596,12 @@ source = { editable = "." }
 dependencies = [
     { name = "anyio" },
     { name = "httpx2", extra = ["brotli", "http2", "zstd"] },
+    { name = "jsonschema" },
     { name = "mcp" },
     { name = "packaging" },
     { name = "platformdirs" },
     { name = "pydantic" },
+    { name = "referencing" },
     { name = "typer" },
 ]
 
@@ -615,10 +617,12 @@ dev = [
 requires-dist = [
     { name = "anyio", specifier = ">=4.5,<5" },
     { name = "httpx2", extras = ["http2", "brotli", "zstd"], specifier = ">=2.13,<3" },
+    { name = "jsonschema", specifier = ">=4.20" },
     { name = "mcp", specifier = ">=1.29,<2" },
     { name = "packaging", specifier = ">=24,<27" },
     { name = "platformdirs", specifier = ">=4,<5" },
     { name = "pydantic", specifier = ">=2.10,<3" },
+    { name = "referencing", specifier = ">=0.28.4" },
     { name = "typer", specifier = ">=0.15,<1" },
 ]
 

@@ -5,11 +5,14 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from threading import Barrier, Event
 
 import pytest
 
-from jupyter_live_mcp.environment_models import EnvironmentOperationError
+from jupyter_live_mcp.environment_models import EnvironmentInfo, EnvironmentOperationError
 from jupyter_live_mcp.environments import (
+    _discover,  # pyright: ignore[reportPrivateUsage]
+    connection_working_dir,
     create_environment,
     discover_environments,
     inspect_environment,
@@ -206,3 +209,41 @@ def test_checks_package_bounds_when_metadata_is_available(
     changed = inspect_environment(Path(info.python))
     assert changed.ready is inspected.ready
     assert changed.fingerprint != inspected.fingerprint
+
+
+def test_parallel_discovery_keeps_caller_context_priority_and_stale_entries_isolated(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths = [tmp_path / str(i) for i in range(6)]
+    first_group = Barrier(4, timeout=5)
+    duplicate_ready = Event()
+
+    def probe(python: Path, *, include_fingerprint: bool) -> EnvironmentInfo:
+        assert connection_working_dir.get() == tmp_path
+        assert not include_fingerprint
+        index = paths.index(python)
+        if index < 4:
+            _ = first_group.wait()
+        if index == 0:
+            assert duplicate_ready.wait(5)
+        if index == 1:
+            raise EnvironmentOperationError(str(python), "stale registration")
+        if index == 2:
+            duplicate_ready.set()
+        return EnvironmentInfo(
+            python=str(python),
+            prefix="first" if index in {0, 2} else str(python),
+            version="3.12",
+            name=python.name,
+            ready=False,
+            missing_packages=("jupyterlab",),
+        )
+
+    monkeypatch.setattr("jupyter_live_mcp.environments.inspect_environment", probe)
+    context = connection_working_dir.set(tmp_path)
+    try:
+        found = _discover(paths)
+    finally:
+        connection_working_dir.reset(context)
+    assert [item.name for item in found] == ["0", "3", "4", "5"]
+    assert _discover([]) == []

@@ -10,6 +10,7 @@ import logging
 import os
 import secrets
 from dataclasses import dataclass, field
+from functools import cache
 from http import HTTPStatus
 from pathlib import Path
 from types import MappingProxyType
@@ -42,13 +43,15 @@ from jupyter_live_mcp.kernel_identity import KernelBusyError
 from jupyter_live_mcp.runtime_models import SessionInfo, SessionRuntimeError
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Awaitable, Callable, Mapping
+    from ssl import SSLContext
 
     from mcp.types import ContentBlock, Tool
 
     from jupyter_live_mcp.backend import BackendConnection
     from jupyter_live_mcp.runtime import SessionManager
 
+_EDIT_REPLY: Final = TypeAdapter(dict[str, JsonValue])
 _MAX_BINDINGS: Final = 32
 _MAX_REPLY: Final = 4 * 1024 * 1024
 _DOCUMENT_DEADLINE: Final = 2.0
@@ -120,6 +123,7 @@ class PreparedDocument:
 class _BoundDocument:
     prepared: PreparedDocument
     reply: _BindReply
+    combined: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -173,16 +177,38 @@ def _bounded_document_json(raw: bytes) -> object:
     )
 
 
+@cache
+def _document_ssl_context() -> SSLContext:
+    # HTTPX constructs the TLS configuration even for fixed HTTP loopback.
+    # Share only the unchanged defaults, never a client, cookie or connection.
+    return httpx2.create_ssl_context(trust_env=False)
+
+
 def _private_client(url: str, token: str) -> httpx2.AsyncClient:
     """One bounded fixed local document operation; no inherited proxy or retry."""
     return httpx2.AsyncClient(
-        transport=httpx2.AsyncHTTPTransport(retries=0, trust_env=False),
+        transport=httpx2.AsyncHTTPTransport(
+            retries=0, trust_env=False, verify=_document_ssl_context()
+        ),
         base_url=url,
         headers={"Authorization": f"token {token}"},
         timeout=httpx2.Timeout(_DOCUMENT_DEADLINE),
         trust_env=False,
         follow_redirects=False,
     )
+
+
+def _observe_dispatch(
+    client: httpx2.AsyncClient, before_send: Callable[[], None] | None
+) -> httpx2.AsyncClient:
+    if before_send is not None:
+        # This private, single-use client cannot retry or follow redirects.
+        # The hook runs after the request and capability header are constructed.
+        async def dispatch(_request: httpx2.Request) -> None:
+            before_send()
+
+        client.event_hooks["request"].append(dispatch)
+    return client
 
 
 def _fixed_loopback(url: str) -> bool:
@@ -295,6 +321,39 @@ class DocumentRecovery:
     def current_available(self) -> bool:
         """Require an exact selected alias before implicit restored operations."""
         return self._current is not None and self._current in self._bound
+
+    @property
+    def combined_available(self) -> bool:
+        """Only the verified active room may advertise combined edits."""
+        binding = self._bound.get(self._current) if self._current is not None else None
+        return bool(binding and binding.combined and self._current_owner(binding.prepared))
+
+    async def confirm_combined(self, alias: str) -> None:
+        """Negotiate on the read-only owner route, including on explicit reselection."""
+        binding = self._bound.get(alias)
+        if binding is None or self._current != alias:
+            return
+        binding.combined = False
+        if not self._current_owner(binding.prepared):
+            return
+        handle = binding.reply.handle
+        try:
+            observed = await self._request({"op": "combined_capabilities_v1", "handle": handle})
+        except (RuntimeError, ValueError, OSError, McpError):
+            # Older adapters refuse this optional query. Preserve the normal selection.
+            return
+        binding.combined = (
+            self._bound.get(alias) is binding
+            and self._current == alias
+            and self._current_owner(binding.prepared)
+            and observed
+            == {
+                "handle": handle,
+                "path": binding.prepared.path,
+                "file_id": binding.reply.file_id,
+                "commands": ["replace_code_revision_v1", "publish_read_v1", "followup_guard_v1"],
+            }
+        )
 
     @staticmethod
     def unambiguous(alias: str) -> bool:
@@ -435,7 +494,13 @@ class DocumentRecovery:
         )
 
     async def edit_request(
-        self, action: str, alias: JsonValue, args: dict[str, JsonValue]
+        self,
+        action: str,
+        alias: JsonValue,
+        args: dict[str, JsonValue],
+        *,
+        preflight: Callable[[], Awaitable[None]] | None = None,
+        before_send: Callable[[], None] | None = None,
     ) -> dict[str, JsonValue]:
         """Require the original live selection, including its private path and lease."""
         name = self._current if alias is None else alias
@@ -448,16 +513,35 @@ class DocumentRecovery:
         if not self._selection_matches(prepared, selected) or not await self._healthy(prepared):
             message = "The selected notebook changed. Select it again before editing."
             raise SessionRuntimeError(message)
-        await self._runtime.ensure_generation()
+        # These two actions consume revisions, without changing the notebook.
+        # A final kernel check must follow the read-only document reply.
+        snapshot = preflight is not None and action in {"execute_cell", "followup_guard_v1"}
+        if not snapshot:
+            await (preflight or self._runtime.ensure_generation)()
         if not self._current_owner(prepared) or not self._backend.ready:
             message = "The active notebook connection changed."
             raise SessionRuntimeError(message)
-        reply = await self._request(
-            {"op": action, "handle": binding.reply.handle, "path": prepared.path, "args": args},
-            editing=True,
+        body: dict[str, JsonValue] = {
+            "op": action,
+            "handle": binding.reply.handle,
+            "path": prepared.path,
+            "args": args,
+        }
+        reply = (
+            await self._request(body, editing=True)
+            if before_send is None
+            else await self._request(body, editing=True, before_send=before_send)
         )
-        data = TypeAdapter(dict[str, JsonValue]).validate_python(reply, strict=True)
-        if action in {"execute_cell", "insert_execute_code_cell"}:
+        data = _EDIT_REPLY.validate_python(reply, strict=True)
+        if snapshot and not data.get("conflict"):
+            if preflight is None or not await self._healthy(prepared):
+                message = "The session changed before the execution snapshot was confirmed."
+                raise SessionRuntimeError(message)
+            await preflight()
+            if not self._current_owner(prepared) or not self._backend.ready:
+                message = "The active notebook connection changed."
+                raise SessionRuntimeError(message)
+        if action in {"execute_cell", "insert_execute_code_cell", "followup_guard_v1"}:
             data["alias"] = prepared.name
         return data
 
@@ -477,7 +561,13 @@ class DocumentRecovery:
         path, owner = self._host
         return ".".join((parent, path.name.removeprefix("document-host-"), owner.capability))
 
-    async def _request(self, body: dict[str, JsonValue], *, editing: bool = False) -> object:
+    async def _request(
+        self,
+        body: dict[str, JsonValue],
+        *,
+        editing: bool = False,
+        before_send: Callable[[], None] | None = None,
+    ) -> object:
         info, owner = self._runtime.info, self._runtime.document_owner
         if (
             info is None
@@ -494,7 +584,9 @@ class DocumentRecovery:
             # per-read idle timeout. Closing the client is part of cleanup.
             with anyio.fail_after(_DOCUMENT_DEADLINE):
                 async with (
-                    _private_client(info.url, self._runtime.token) as client,
+                    _observe_dispatch(
+                        _private_client(info.url, self._runtime.token), before_send
+                    ) as client,
                     client.stream(
                         "POST",
                         DOCUMENT_ROUTE + ("/edits" if editing else ""),

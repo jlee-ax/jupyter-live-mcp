@@ -3,12 +3,15 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import sys
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from pathlib import Path
+from threading import Event
 from typing import TYPE_CHECKING, cast
 
 import anyio
@@ -32,7 +35,15 @@ from test_execution_receipts import (  # pyright: ignore[reportImplicitRelativeI
     peer,
     selected,
 )
+from typing_extensions import override
 
+from jupyter_live_mcp._cell_completion import (
+    CellStream,
+    _new_outputs,  # pyright: ignore[reportPrivateUsage]
+    admit_cell_request,
+    collect_cell_output,
+    wait_for_cell,
+)
 from jupyter_live_mcp.document_profile import (
     DOCUMENT_OWNER_FILE,
     DOCUMENT_OWNER_HEADER,
@@ -462,3 +473,356 @@ async def test_optional_private_profile_setup_falls_back_before_first_kernel_onl
         assert owner.exists() is (case == "ready_route")
     finally:
         await runtime.stop()
+
+
+class _CellJob:
+    def __init__(self) -> None:
+        self.started: asyncio.Event = asyncio.Event()
+        self.executing: Event = Event()
+        self.finish: Event = Event()
+        self.job: asyncio.Task[object] | None = None
+        self.runs: int = 0
+
+    def execute_cell(self, index: int, kernel: object, /) -> object:
+        assert kernel is self
+        admit_cell_request()
+        self.runs += 1
+        self.executing.set()
+        if not self.finish.wait(timeout=5):
+            pytest.fail("Fixture worker was not released.")
+        if index == 1:
+            msg = "fixture cell failed"
+            raise ValueError(msg)
+        return "ok"
+
+    def track(self, kernel: object, job: asyncio.Task[object]) -> None:
+        assert kernel is self
+        assert self.job is None
+        self.job = job
+        self.started.set()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_cell_wait_retains_one_running_job_after_cancellation_or_timeout(
+    *,
+    cancel: bool,
+) -> None:
+    cell = _CellJob()
+    waiter = asyncio.create_task(wait_for_cell(cell, 0, cell, 5 if cancel else 1, track=cell.track))
+    try:
+        with anyio.fail_after(2):
+            _ = await cell.started.wait()
+            assert await run_sync(cell.executing.wait, 1)
+            if cancel:
+                _ = waiter.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await waiter
+            else:
+                with pytest.raises(TimeoutError):
+                    await waiter
+            job = cell.job
+            assert job is not None
+            assert not job.done()
+    finally:
+        cell.finish.set()
+    assert await job == "ok"
+    assert cell.runs == 1
+
+
+@pytest.mark.anyio
+async def test_cell_wait_preserves_result_and_thread_failure() -> None:
+    cell = _CellJob()
+    cell.finish.set()
+    await wait_for_cell(cell, 0, cell, track=cell.track)
+    assert cell.job is not None
+    assert cell.job.result() == "ok"
+    assert cell.runs == 1
+
+    other = _CellJob()
+    other.finish.set()
+    with pytest.raises(ValueError, match="fixture cell failed"):
+        await wait_for_cell(other, 1, other, track=other.track)
+    assert other.runs == 1
+    refused = _CellJob()
+    with pytest.raises(RuntimeError, match="expired before execution"):
+        await wait_for_cell(refused, 0, refused, -1, track=refused.track)
+    assert refused.job is None
+
+
+class _StreamingJob(_CellJob):
+    def __init__(self) -> None:
+        super().__init__()
+        self.interrupts: int = 0
+
+    def __getitem__(self, index: int) -> dict[str, object]:
+        return {"id": "original", "execution_state": "running", "outputs": ["stale"]}
+
+    @override
+    def execute_cell(self, index: int, kernel: object, /) -> dict[str, object]:
+        _ = super().execute_cell(index, kernel)
+        return {"outputs": ["correct", b"fixture-image"]}
+
+    def interrupt(self) -> None:
+        self.interrupts += 1
+        self.finish.set()
+
+
+@pytest.mark.anyio
+async def test_stream_reports_only_the_current_execution_on_rerun() -> None:
+    cell = _StreamingJob()
+    cell.finish.set()
+    stream = CellStream(cell.track, lambda value: value)
+    events = await stream.run(cell, 0, cell, 3, 1)
+    assert "stale" not in str(events)
+    assert events[-2:] == ["correct", b"fixture-image"]
+    assert "COMPLETED" in str(events)
+    assert cell.runs == 1
+    assert cell.interrupts == 0
+
+
+@pytest.mark.anyio
+async def test_stream_expiry_interrupts_once_and_keeps_the_worker_tracked() -> None:
+    cell = _StreamingJob()
+    # Test expiry during execution. The queued case below must never send an interrupt.
+    waiter = asyncio.create_task(CellStream(cell.track, str).run(cell, 0, cell, 1, 1))
+    try:
+        with anyio.fail_after(2):
+            _ = await cell.started.wait()
+            assert await run_sync(cell.executing.wait, 1)
+            events = await waiter
+            assert "[Sent interrupt signal to kernel]" in events
+            assert "TIMEOUT" in str(events)
+            assert "COMPLETED" not in str(events)
+            assert cell.interrupts == 1
+    finally:
+        cell.finish.set()
+        assert cell.job is not None
+        _ = await cell.job
+    assert cell.runs == 1
+
+
+def test_stream_matches_notebook_display_slots_without_transient_kernel_metadata() -> None:
+    png = {"image/png": "fixture"}
+    shown = {"output_type": "display_data", "metadata": {}, "data": png}
+    raw = {**shown, "transient": {"display_id": "slot"}}
+    changed = {**raw, "data": {"text/plain": "updated"}}
+    assert _new_outputs([shown], [raw]) == []
+    assert _new_outputs([shown], [{**shown, "transient": None}]) == []
+    assert _new_outputs([shown], [raw, raw]) == [raw]
+    assert _new_outputs([shown], [changed]) == [changed]
+    assert _new_outputs([shown], [{**raw, "metadata": {"width": 2}}])
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("cancel", [False, True])
+def test_expired_cell_still_in_executor_queue_never_starts(*, stream: bool, cancel: bool) -> None:
+    async def exercise(pool: ThreadPoolExecutor) -> None:
+        loop = asyncio.get_running_loop()
+        loop.set_default_executor(pool)
+        occupied = asyncio.Event()
+        release = Event()
+
+        def hold_worker() -> None:
+            _ = loop.call_soon_threadsafe(occupied.set)
+            assert release.wait(timeout=5)
+
+        blocker = loop.run_in_executor(pool, hold_worker)
+        _ = await occupied.wait()
+        cell = _StreamingJob()
+        cell.finish.set()
+        seconds = 2 if cancel else 0.05
+
+        async def execute() -> None:
+            if stream:
+                events = await CellStream(cell.track, str).run(cell, 0, cell, seconds, 1)
+                assert "expired before execution" in str(events)
+            else:
+                await wait_for_cell(cell, 0, cell, seconds, track=cell.track)
+
+        waiter = asyncio.create_task(execute())
+        try:
+            _ = await cell.started.wait()
+            await asyncio.sleep(0)
+            if cancel:
+                _ = waiter.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await waiter
+            elif stream:
+                await waiter
+            else:
+                with pytest.raises(RuntimeError, match="expired before execution"):
+                    await waiter
+        finally:
+            release.set()
+            await blocker
+        # A sentinel behind the original job proves that the queue actually drained.
+        await loop.run_in_executor(pool, lambda: None)
+        assert cell.runs == 0
+        assert cell.interrupts == 0
+        assert cell.job is not None
+        assert cell.job.done()
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        asyncio.run(exercise(pool))
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("reading", [True, False])
+@pytest.mark.parametrize("complete", [True, False])
+async def test_failed_stream_sample_cannot_disable_timeout_or_final(
+    *, reading: bool, complete: bool
+) -> None:
+    class Unreadable:
+        def __deepcopy__(self, memo: object) -> object:
+            if complete:
+                cell.finish.set()
+            message = "unavailable sample"
+            raise RuntimeError(message)
+
+    class LiveCell(_StreamingJob):
+        @override
+        def execute_cell(self, index: int, kernel: object, /) -> dict[str, object]:
+            sample = Unreadable() if reading else "sample"
+            _ = collect_cell_output(lambda _outputs, _message: {0}, [sample], {})
+            return super().execute_cell(index, kernel)
+
+    def unavailable(value: object) -> object:
+        if value != "sample":
+            return value
+        if complete:
+            cell.finish.set()
+        message = "unavailable rendering"
+        raise ValueError(message)
+
+    cell = LiveCell()
+    try:
+        events = await CellStream(cell.track, unavailable).run(
+            cell, 0, cell, 3 if complete else 1.25, 1
+        )
+        if complete:
+            assert "COMPLETED" in str(events)
+            assert "correct" in events
+            assert cell.interrupts == 0
+        else:
+            assert "TIMEOUT" in str(events)
+            assert cell.interrupts == 1
+        assert "unavailable" not in str(events)
+    finally:
+        cell.finish.set()
+        assert cell.job is not None
+        _ = await cell.job
+    assert cell.runs == 1
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("stream", [True, False])
+@pytest.mark.parametrize("cancel", [True, False])
+async def test_withdraw_during_kernel_client_lock_wait(*, stream: bool, cancel: bool) -> None:
+    waiting = Event()
+    release = Event()
+
+    class Blocked(_StreamingJob):
+        @override
+        def execute_cell(self, index: int, kernel: object, /) -> dict[str, object]:
+            waiting.set()
+            assert release.wait(timeout=5)
+            return super().execute_cell(index, kernel)
+
+    cell = Blocked()
+    cell.finish.set()
+
+    async def execute() -> None:
+        seconds = 4 if cancel else 1
+        if stream:
+            events = await CellStream(cell.track, str).run(cell, 0, cell, seconds, 1)
+            assert "expired before execution" in str(events)
+            assert "stale" not in str(events)
+        else:
+            await wait_for_cell(cell, 0, cell, seconds, track=cell.track)
+
+    waiter = asyncio.create_task(execute())
+    try:
+        assert await run_sync(waiting.wait, 2)
+        if cancel:
+            _ = waiter.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await waiter
+        elif stream:
+            await waiter
+        else:
+            with pytest.raises(RuntimeError, match="expired before execution"):
+                await waiter
+        assert cell.job is not None
+        assert not cell.job.done()
+    finally:
+        release.set()
+    with pytest.raises(RuntimeError, match="expired before execution"):
+        _ = await cell.job
+    assert cell.runs == 0
+    assert cell.interrupts == 0
+
+
+@pytest.mark.anyio
+async def test_rejected_tracker_cannot_start_a_second_worker() -> None:
+    def busy(_kernel: object, _job: asyncio.Task[object]) -> None:
+        message = "still running"
+        raise RuntimeError(message)
+
+    cell = _StreamingJob()
+    cell.finish.set()
+    with pytest.raises(RuntimeError, match="still running"):
+        await wait_for_cell(cell, 0, cell, track=busy)
+    await asyncio.sleep(0)
+    assert cell.runs == 0
+
+
+@pytest.mark.anyio
+async def test_failed_final_stream_rendering_keeps_prior_output_and_error() -> None:
+    def render(value: object) -> str:
+        if isinstance(value, bytes):
+            message = "unreadable image"
+            raise TypeError(message)
+        return str(value)
+
+    cell = _StreamingJob()
+    cell.finish.set()
+    events = await CellStream(cell.track, render).run(cell, 0, cell, 3, 1)
+    assert events[-2:] == ["correct", "[ERROR: unreadable image]"]
+    assert cell.runs == 1
+    assert cell.interrupts == 0
+
+
+@pytest.mark.parametrize(("flag", "number"), [(True, 1), (False, 0)])
+def test_stream_detects_nested_boolean_and_numeric_display_changes(
+    *, flag: bool, number: int
+) -> None:
+    def output(value: object) -> dict[str, object]:
+        return {"data": {"application/json": [{"chosen": value}]}}
+
+    prior, updated = output(flag), output(number)
+    assert _new_outputs([prior], [updated])[0] is updated
+    assert _new_outputs([updated], [prior])[0] is prior
+    assert _new_outputs([updated], [output(float(number))]) == []
+
+
+@pytest.mark.anyio
+async def test_pending_execution_cannot_report_another_cells_progress() -> None:
+    class Pending(_StreamingJob):
+        @override
+        def execute_cell(self, index: int, kernel: object, /) -> dict[str, object]:
+            assert self.finish.wait(timeout=5)
+            return super().execute_cell(index, kernel)
+
+    cell = Pending()
+    try:
+        events = await CellStream(cell.track, str).run(cell, 0, cell, 2, 1)
+        assert "expired before execution" in str(events)
+        assert "stale" not in str(events)
+        assert "1 outputs so far" not in str(events)
+    finally:
+        cell.finish.set()
+        assert cell.job is not None
+        with pytest.raises(RuntimeError, match="expired before execution"):
+            _ = await cell.job
+    assert cell.runs == cell.interrupts == 0

@@ -25,6 +25,8 @@ from jupyter_live_mcp.saved_sessions import stop_saved_session
 from jupyter_live_mcp.session_registry import SessionLease, write_session
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from pydantic import JsonValue
 
 GENERATION = "fixture-native-generation"
@@ -72,7 +74,10 @@ def fixture_session(root: Path) -> tuple[Path, EnvironmentInfo, SessionInfo]:
     return state, env, info
 
 
-async def generation(info: SessionInfo, token: str, *, starting: bool = False) -> str:
+async def generation(
+    info: SessionInfo, token: str, *, starting: bool = False, observer: object = None
+) -> str:
+    _ = observer
     assert token == TOKEN
     assert info.kernel_name == "jupyter-live"
     assert not starting
@@ -133,9 +138,11 @@ async def test_attachment_rejects_wrong_identity_without_destroying_session(
         selected = tmp_path
     calls: list[str] = []
 
-    async def observed(record: SessionInfo, token: str, *, starting: bool = False) -> str:
+    async def observed(
+        record: SessionInfo, token: str, *, starting: bool = False, observer: object = None
+    ) -> str:
         calls.append(record.kernel_id)
-        return await generation(record, token, starting=starting)
+        return await generation(record, token, starting=starting, observer=observer)
 
     monkeypatch.setattr("jupyter_live_mcp.runtime.kernel_generation", observed)
     before = (state / "session.json").read_bytes()
@@ -162,8 +169,10 @@ async def test_bad_generation_after_attachment_never_removes_credentials(
     manager = SessionManager(root)
     _ = await manager.attach(state, Path(info.project), env)
 
-    async def changed(record: SessionInfo, token: str, *, starting: bool = False) -> str:
-        _ = record, token, starting
+    async def changed(
+        record: SessionInfo, token: str, *, starting: bool = False, observer: object = None
+    ) -> str:
+        _ = record, token, starting, observer
         return "new-generation"
 
     monkeypatch.setattr("jupyter_live_mcp.runtime.kernel_generation", changed)
@@ -187,7 +196,15 @@ class WorkingBackend(BackendConnection):
         assert token == TOKEN
 
     @override
-    async def call(self, name: str, arguments: dict[str, JsonValue]) -> CallToolResult:
+    async def call(
+        self,
+        name: str,
+        arguments: dict[str, JsonValue],
+        *,
+        before_send: Callable[[], None] | None = None,
+    ) -> CallToolResult:
+        if before_send is not None:
+            before_send()
         return CallToolResult(content=[TextContent(type="text", text="fixture response")])
 
 
@@ -257,8 +274,10 @@ async def test_mutation_is_denied_after_same_id_generation_change(
         _ = await runtime.attach(state, Path(info.project), env)
         controller = Controller(WorkingBackend(tasks), runtime)
 
-        async def changed(record: SessionInfo, token: str, *, starting: bool = False) -> str:
-            _ = record, token, starting
+        async def changed(
+            record: SessionInfo, token: str, *, starting: bool = False, observer: object = None
+        ) -> str:
+            _ = record, token, starting, observer
             return "new-generation"
 
         monkeypatch.setattr("jupyter_live_mcp.runtime.kernel_generation", changed)
@@ -389,3 +408,48 @@ async def test_attach_refuses_insecure_state_root(
         assert (state / "token").read_text() == TOKEN
     finally:
         root.chmod(0o700)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("failure", ["different", "cancel", "none"])
+async def test_attachment_observer_is_owned_and_reaped_before_unlock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    root = tmp_path / "state"
+    state, env, info = fixture_session(root)
+    manager = SessionManager(root)
+    selected = manager._observer  # pyright: ignore[reportPrivateUsage]
+    events: list[str] = []
+
+    async def cleanup() -> None:
+        await anyio.lowlevel.checkpoint()
+        with pytest.raises(SessionRuntimeError, match="already controlled"):
+            _ = SessionLease.acquire(state)
+        events.append("close")
+
+    async def observe(
+        item: SessionInfo, token: str, *, starting: bool = False, observer: object = None
+    ) -> str:
+        assert observer is selected
+        events.append("probe")
+        if failure == "cancel":
+            scope.cancel()
+            await anyio.lowlevel.checkpoint()
+        if failure == "different":
+            return "replaced"
+        return await generation(item, token, starting=starting, observer=observer)
+
+    monkeypatch.setattr("jupyter_live_mcp.runtime.kernel_generation", observe)
+    monkeypatch.setattr(selected, "aclose", cleanup)
+    with anyio.CancelScope() as scope:
+        if failure == "different":
+            with pytest.raises(SessionRuntimeError, match="generation changed"):
+                _ = await manager.attach(state, Path(info.project), env)
+        else:
+            _ = await manager.attach(state, Path(info.project), env)
+            await manager.ensure_generation()
+            await manager.detach()
+    assert scope.cancelled_caught == (failure == "cancel")
+    assert events == (["probe", "probe", "close"] if failure == "none" else ["probe", "close"])
+    assert manager.info is None
+    SessionLease.acquire(state).close()

@@ -5,7 +5,8 @@ import os
 import shutil
 import subprocess
 import sys
-from contextvars import ContextVar
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import ContextVar, copy_context
 from pathlib import Path
 from typing import Final
 
@@ -102,6 +103,14 @@ def _run(command: list[str], timeout: int) -> str:
 
 def inspect_environment(python: Path, *, include_fingerprint: bool = True) -> EnvironmentInfo:
     """Inspect a Python path without resolving away a virtualenv's symlink."""
+    selected, _ = inspect_packages(python, include_fingerprint=include_fingerprint)
+    return selected
+
+
+def inspect_packages(
+    python: Path, *packages: str, include_fingerprint: bool = True
+) -> tuple[EnvironmentInfo, dict[str, str | None]]:
+    """Collect the environment and exact optional package versions in one fresh process."""
     invocation = python.expanduser().absolute()
     requirements = tuple(Requirement(value) for value in REQUIRED_PACKAGES)
     raw = _run(
@@ -112,6 +121,7 @@ def inspect_environment(python: Path, *, include_fingerprint: bool = True) -> En
             PROBE,
             "1" if include_fingerprint else "0",
             *(r.name for r in requirements),
+            *packages,
         ],
         10,
     )
@@ -128,7 +138,7 @@ def inspect_environment(python: Path, *, include_fingerprint: bool = True) -> En
                 missing.append(f"{requirement} (found {installed})")
     except (ValidationError, InvalidVersion) as exc:
         raise EnvironmentOperationError(str(invocation), "invalid interpreter metadata") from exc
-    return EnvironmentInfo(
+    info = EnvironmentInfo(
         python=str(invocation),
         prefix=probe.prefix,
         version=probe.version,
@@ -137,6 +147,7 @@ def inspect_environment(python: Path, *, include_fingerprint: bool = True) -> En
         ready=not missing,
         fingerprint=probe.fingerprint,
     )
+    return info, probe.packages
 
 
 def _environment_python(prefix: Path) -> Path:
@@ -169,22 +180,28 @@ def discover_environments(project: Path) -> list[EnvironmentInfo]:
             _environment_python(cwd / Path(p).expanduser())
             for p in conda_envs.envs[:MAX_CANDIDATES]
         )
-    environments: list[EnvironmentInfo] = []
-    seen_paths: set[str] = set()
-    seen_prefixes: set[str] = set()
-    for candidate in candidates[:MAX_CANDIDATES]:
-        path = str(cwd / candidate.expanduser())
-        if path in seen_paths or not candidate.is_file():
-            continue
-        seen_paths.add(path)
-        try:
-            info = inspect_environment(Path(path), include_fingerprint=False)
-        except EnvironmentOperationError:
-            continue  # Stale registrations must not hide other usable environments.
-        if info.prefix not in seen_prefixes:
-            environments.append(info)
-            seen_prefixes.add(info.prefix)
-    return environments
+    paths = dict.fromkeys(cwd / candidate.expanduser() for candidate in candidates[:MAX_CANDIDATES])
+    return _discover([path for path in paths if path.is_file()])
+
+
+def _discover(paths: list[Path]) -> list[EnvironmentInfo]:
+    if not paths:
+        return []
+    # Only independent, read-only interpreter probes overlap. A relay's PWD
+    # must reach every subprocess. Resolve duplicate prefixes in priority order.
+    by_prefix: dict[str, EnvironmentInfo] = {}
+    with ThreadPoolExecutor(max_workers=min(4, len(paths))) as workers:
+        probes = [
+            workers.submit(copy_context().run, inspect_environment, path, include_fingerprint=False)
+            for path in paths
+        ]
+        for future in probes:
+            try:
+                info = future.result()
+            except EnvironmentOperationError:
+                continue
+            _ = by_prefix.setdefault(info.prefix, info)
+    return list(by_prefix.values())
 
 
 def create_environment(base_python: Path, target: Path) -> EnvironmentInfo:

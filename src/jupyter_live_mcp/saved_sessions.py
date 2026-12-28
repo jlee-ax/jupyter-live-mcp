@@ -133,16 +133,22 @@ async def stop_saved_session(
 
 async def _shutdown_saved(state_dir: Path, info: SessionInfo, token: str) -> None:
     try:
-        async with create_client(info.url, token) as client:
-            response = await client.post("/api/shutdown")
+        async with create_client(info.url, token, polling=True) as client:
+            # The server may stop accepting requests while a keep-alive
+            # socket is still open. Confirm closure with a fresh connection.
+            close = {"Connection": "close"}
+            response = await client.post("/api/shutdown", headers=close)
             _ = response.raise_for_status()
+            # A closed loopback port on Windows can take more than a
+            # second to report refusal. A timeout never proves shutdown.
+            status_timeout = httpx2.Timeout(15, connect=5)
             with anyio.fail_after(15):
                 while True:
                     try:
-                        _ = await client.get("/api/status")
+                        _ = await client.get("/api/status", headers=close, timeout=status_timeout)
                     except httpx2.ConnectError:
                         break
-                    except (httpx2.ReadError, httpx2.RemoteProtocolError):
+                    except (httpx2.ReadError, httpx2.RemoteProtocolError, httpx2.ConnectTimeout):
                         await anyio.sleep(0.1)
                         continue
                     await anyio.sleep(0.1)

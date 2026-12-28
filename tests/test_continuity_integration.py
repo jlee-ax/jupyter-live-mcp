@@ -197,6 +197,8 @@ def wrap_async(owner, name, label):
 
 wrap_sync(controller, "inspect_environment", "inspect_environment")
 wrap_sync(kernel_identity, "native_generation_probe", "native_generation_probe")
+# Count actual native replies on the one-shot and lease-scoped paths alike.
+wrap_sync(kernel_identity.GenerationObserver, "observe", "native_generation_probe")
 wrap_async(runtime, "kernel_generation", "kernel_generation")
 wrap_async(runtime.SessionManager, "attach", "registry_attach")
 wrap_async(backend.BackendConnection, "start", "backend_start")

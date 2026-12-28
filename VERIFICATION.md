@@ -2,7 +2,25 @@
 
 [English](VERIFICATION.md) | [한국어](VERIFICATION.ko.md)
 
-## Current verified development baseline — 2026-12-25
+## Local performance comparison · 2026-12-28
+
+On one Apple M1 with Python 3.12.13, we ran all six orderings of three installed servers. Each started a new Jupyter session, then repeated ten tasks on the same five-cell notebook. Each task read a cell, changed and executed it, read the output and checked the counters from separate code on the same kernel. We used four calls when the server combined edit and execution, otherwise five. All 60 tasks per product returned the expected values. An independent live connection confirmed the final notebook state in each session.
+
+| Server | Warm median / p95 | Median from startup to ten completed tasks |
+| --- | ---: | ---: |
+| Jupyter Live MCP, direct mode (local build `efbe21b`, 5 MCP calls per task) | 138 / 233 ms | 6.21 s |
+| [Datalayer 2.3.1](https://pypi.org/project/jupyter-mcp-server/2.3.1/) with Yjs | 2,093 / 2,126 ms | 28.39 s |
+| [MCP Jupyter Notebook 0.12.0](https://pypi.org/project/mcp-jupyter-notebook/0.12.0/) with collaboration required | 21 / 35 ms | 5.08 s |
+
+This measures the direct MCP client, local JupyterLab 4.7 and kernel. Servers requiring an external Jupyter instance started after it was ready. Its startup time is included. The managed server could overlap startup work. Measurements exclude shutdown, model inference and the final independent inspection. Recovery guarantees differ between servers. Compare your own workload before estimating a speedup.
+
+## Protected baseline after PR #50 · 2026-12-27
+
+[Commit `b555f47`](https://github.com/jlee-ax/jupyter-live-mcp/commit/b555f47b27f4f3cc575002d161f16c10b6045aee) includes shared sessions, ordered code submission and notebook recovery. The [Linux quality and integration jobs](https://github.com/jlee-ax/jupyter-live-mcp/actions/runs/52088183648) passed 354 non-integration tests, 34 inventory checks and 27 real integration cases. The [separate validator](https://github.com/jlee-ax/jupyter-live-mcp/actions/runs/52088183701) passed 794 checks. A local macOS run covered the same 27 integration identities with platform-specific test harness adjustments.
+
+These results apply only to that commit. For later changes, check the target commit, the [workflow runs](https://github.com/jlee-ax/jupyter-live-mcp/actions/workflows/ci.yml) and the published test artifacts. The distribution version alone cannot identify a build. See the [installation guide](README.md#check-the-installation) for platform requirements.
+
+## Historical baseline after PR #31 · 2026-12-25
 
 [Protected main through PR #31](https://github.com/jlee-ax/jupyter-live-mcp/commit/f0123524d6b2fbb0e7182154e53addc1cd8e403a), Linux x86_64 hosted runner, Python 3.12, locked dependencies. These results refer to the exact development source, not a newly published version.
 
@@ -16,13 +34,13 @@
 
 The actual protected push checked the exact previous commit `2bc59cbd69cf0d5903e5c787949d421d218cc27c` and resulting main/tree `f0123524d6b2fbb0e7182154e53addc1cd8e403a` / `e076b9f8cec9fb0478f9f44221a36a3285f53003`. PR #31 strengthens cumulative test identity checks and the ordinary protected Maintainer merge review gate; it does not add a notebook runtime feature. The earlier [#30 product-source push](https://github.com/jlee-ax/jupyter-live-mcp/actions/runs/51713701530) passed 188 unit and all 18 real integration cases without skips (1010.01 s), and its [validator](https://github.com/jlee-ax/jupyter-live-mcp/actions/runs/51713701556) passed 731.
 
-Actual covered behavior includes isolated Python environment selection and notebook execution, authenticated process control and explicit saved-session attach to the same live generation; native generation verification without an additional browser frontend; opt-in persistent-controller reconnect; tracked queue receipts after controller death; busy saved-UID observation with the controlled runtime; automatic same-owner nested-backend retirement and known-UID observation without a replacement backend, replay or manual repair; existing offline browser output continuity; and the optional private document source/owner boundary. The current post-main private profile marker again reports an exact owner, eleven denied cases, an existing-room read, stale-owner rejection and no new kernels during observation. This last test verifies private provenance infrastructure, not automatic public notebook selection or document recovery.
+Actual covered behavior includes isolated Python environment selection and notebook execution, authenticated process control and explicit saved-session attach to the same live generation; native generation verification without an additional browser frontend; opt-in persistent-controller reconnect; tracked queue receipts after controller death; busy saved-UID observation with the controlled runtime; automatic same-owner nested-backend retirement and known-UID observation without a replacement backend, replay or manual repair; existing offline browser output continuity; and the optional private document source/owner boundary. The private profile check after #31 reported an exact owner, eleven denied cases, an existing-room read, stale-owner rejection and no new kernels during observation. This last test verifies private provenance infrastructure, not automatic public notebook selection or document recovery.
 
-Current limitations: automatic recovery is limited to known submitted receipts in the surviving owner; no universal exactly-once execution, automatic outer-controller/host recovery, dead-kernel memory restoration, arbitrary document rebind or file-system sandbox. Windows execution of the current development source and the actual Codex plugin selection UI remain unverified. The dated macOS and Codex CLI historical checks below describe earlier source, not tests of current main. The matched experiments do not establish general speed superiority.
+At #31, automatic recovery covered known submitted receipts with a surviving owner. Windows execution and the Codex plugin selection UI were outside that verification. No result guarantees exactly-once execution for all operations, restoration of dead-kernel memory, file-system isolation or a general speed advantage.
 
-### Reproduce the current integration suite
+## Reproduce the integration suite locally on Linux
 
-Use the locked Linux x86_64 environment with Python 3.12 and uv 0.13.15, as specified in the [CI workflow](.github/workflows/ci.yml) and [CI dependencies](ci/README.md). From the exact source root:
+Use the locked Linux x86_64 environment with Python 3.12 and uv 0.13.15, as specified in the [CI workflow](.github/workflows/ci.yml) and [CI dependencies](ci/README.md). From the exact source root: Provide `google-chrome` or `chromium` on `PATH` for the browser checks. Use an isolated test environment.
 
 ```sh
 uv sync --locked --group dev --python 3.12
@@ -31,7 +49,7 @@ uv export --locked --format requirements-txt --no-hashes --no-header --no-emit-p
 uv pip install --strict --require-hashes --constraint "$constraints" -r ci/integration-requirements.txt
 uv pip check
 rm "$constraints"
-JUPYTER_LIVE_TEST_PYTHON="$PWD/.venv/bin/python" \
+PIP_NO_INDEX=1 JUPYTER_LIVE_TEST_PYTHON="$PWD/.venv/bin/python" \
   JUPYTER_LIVE_TEST_REQUIREMENTS="$PWD/ci/integration-requirements.txt" \
   uv run --locked --no-sync pytest -m integration --junitxml=test-results/integration.xml
 ```
@@ -40,7 +58,7 @@ Hosted CI sets `PIP_NO_INDEX=1` after installing the locked dependencies to prev
 
 ## Historical 0.1.0 baseline (October 2026)
 
-The record, reproduction commands and scope below describe the historical baseline; the current table above takes precedence.
+The following checks and reproduction commands apply only to the October 2026 source.
 
 - Code and package verification date: 2026-10-10
 - Runtime environment: macOS, Python 3.12

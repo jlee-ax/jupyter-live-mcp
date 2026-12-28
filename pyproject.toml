@@ -13,6 +13,8 @@ authors = [{name = "jlee-ax"}]
 dependencies = [
   "anyio>=4.5,<5",
   "mcp>=1.29,<2",
+  "jsonschema>=4.20",
+  "referencing>=0.28.4",
   "pydantic>=2.10,<3",
   "platformdirs>=4,<5",
   "httpx2[http2,brotli,zstd]>=2.13,<3",
