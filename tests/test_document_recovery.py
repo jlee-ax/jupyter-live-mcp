@@ -39,7 +39,7 @@ from test_automatic_lifecycle import (  # pyright: ignore[reportImplicitRelative
 # diff-guard-ok: existing real integration process/runtime fixture.
 from test_continuity_integration import (  # pyright: ignore[reportImplicitRelativeImport]
     child_alive,
-    child_processes,
+    child_identities,
     params_for,
     stop_controller_daemon_if_idle,
     text,
@@ -678,7 +678,7 @@ async def test_real_ordinary_reads_survive_backend_loss_with_live_document_ident
             else:
                 parent_pid = await run_sync(_verified_direct_controller, controller_marker, project)
             child = await run_sync(_backend_child, parent_pid)
-            direct_before = set(await run_sync(child_processes, parent_pid))
+            direct_before = await run_sync(child_identities, parent_pid)
             assert child in direct_before
             async with create_client(info.url, token) as http:
                 # Normal explicit UI session selection of the already existing
@@ -832,6 +832,8 @@ async def test_real_ordinary_reads_survive_backend_loss_with_live_document_ident
                 ] == [info.kernel_id]
                 original_sessions = await http.get("/api/sessions")
                 _ = original_sessions.raise_for_status()
+                # Recheck the same backend and observers, including PID reuse, before injection.
+                assert await run_sync(child_identities, parent_pid) == direct_before
                 # Match the exact real child, kill it, never call repair/attach/use.
                 os.kill(child, signal.SIGKILL)
                 with anyio.fail_after(15):
@@ -1009,7 +1011,8 @@ async def test_real_ordinary_reads_survive_backend_loss_with_live_document_ident
                 after_ids = {x["id"] for x in cast("list[dict[str, str]]", sessions.json())}
                 assert after_ids == original_ids
                 assert not await run_sync(_has_backend_child, parent_pid)
-                assert set(await run_sync(child_processes, parent_pid)) == direct_before - {child}
+                survivors = {pid: born for pid, born in direct_before.items() if pid != child}
+                assert await run_sync(child_identities, parent_pid) == survivors
                 final_kernel = await http.get(f"/api/kernels/{info.kernel_id}")
                 _ = final_kernel.raise_for_status()
                 connections = cast("dict[str, object]", final_kernel.json())["connections"]

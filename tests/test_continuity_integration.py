@@ -703,12 +703,82 @@ async def stop_controller_daemon_if_idle() -> None:
     _ = await run_sync(lambda: daemon_status(stop=True))
 
 
-def child_processes(pid: int) -> list[int]:
-    """Read only direct child PIDs of the known isolated Linux fixture daemon."""
+def _linux_child_snapshot(parent: Path) -> dict[int, int]:
+    # Linux lists direct children per task. When a worker exits its children
+    # can move to the thread group leader without any new process starting.
+    tasks = list((parent / "task").iterdir())
+    assert parent / "task" / parent.name in tasks
+    children = {int(pid) for task in tasks for pid in (task / "children").read_bytes().split()}
+    identities: dict[int, int] = {}
+    for child in children:
+        stat = (parent.parent / str(child) / "stat").read_bytes()
+        # The command in field 2 may contain spaces and closing parentheses.
+        fields = stat.rsplit(b")", 1)[1].split()
+        assert int(fields[1]) == int(parent.name)  # ppid, field 4
+        identities[child] = int(fields[19])  # starttime in clock ticks, field 22
+    return identities
+
+
+def _linux_child_identities(parent: Path) -> dict[int, int]:
+    previous = None
+    # A task can exit between enumeration and the read of its children.
+    # Never accept a partial scan, or poll for a particular expected result.
+    for _ in range(6):
+        try:
+            current = _linux_child_snapshot(parent)
+        except (FileNotFoundError, ProcessLookupError):
+            previous = None
+            continue
+        if current == previous:
+            return current
+        previous = current
+    msg = f"Unstable direct children of fixture process {parent.name}"
+    raise AssertionError(msg)
+
+
+def test_linux_worker_child_keeps_identity_on_reparenting(tmp_path: Path) -> None:
+    parent = tmp_path / "10"
+    leader, worker = (parent / "task" / tid / "children" for tid in ("10", "11"))
+    for path in (leader, worker):
+        path.parent.mkdir(parents=True)
+    _ = leader.write_text("20 21 ")
+    _ = worker.write_text("22 ")
+    for pid in (20, 21, 22, 23):
+        child = tmp_path / str(pid)
+        child.mkdir()
+        _ = (child / "stat").write_text(f"{pid} (child ) name) S 10 " + "0 " * 17 + str(pid + 100))
+    before = _linux_child_identities(parent)
+    assert before == {20: 120, 21: 121, 22: 122}
+    worker.unlink()
+    worker.parent.rmdir()
+    _ = leader.write_text("20 22 ")
+    expected = {20: 120, 22: 122}
+    assert _linux_child_identities(parent) == expected
+    _ = leader.write_text("20 22 23 ")
+    assert _linux_child_identities(parent) == {**expected, 23: 123}
+    _ = leader.write_text("20 22 ")
+    _ = (tmp_path / "22/stat").write_text("22 (replacement) S 10 " + "0 " * 17 + "999")
+    assert _linux_child_identities(parent) == {20: 120, 22: 999}
+
+
+def test_linux_child_snapshot_rejects_incomplete_scans(tmp_path: Path) -> None:
+    parent = tmp_path / "10"
+    leader = parent / "task/10/children"
+    leader.parent.mkdir(parents=True)
+    _ = leader.write_text("20 ")
+    with pytest.raises(AssertionError, match="Unstable direct children"):
+        _ = _linux_child_identities(parent)
+
+
+def child_identities(pid: int) -> dict[int, int]:
+    """Read direct child PIDs and birth ticks of the isolated fixture controller."""
     if sys.platform != "linux":
-        return []
-    path = Path(f"/proc/{pid}/task/{pid}/children")
-    return [int(value) for value in path.read_text().split()]
+        return {}
+    return _linux_child_identities(Path(f"/proc/{pid}"))
+
+
+def child_processes(pid: int) -> list[int]:
+    return sorted(child_identities(pid))
 
 
 def child_alive(pid: int) -> bool:
