@@ -4,8 +4,8 @@
 // No code, executable or workflow from the reviewed PR is ever loaded here.
 const fs = require('node:fs');
 const crypto = require('node:crypto');
-const { constants: C, GateError } = require('./grace-approval-gate.cjs');
-const { checkAuthenticChecks, validateMainRules, constants: M } = require('./grace-merge-gate.cjs');
+const { constants: C, GateError, readCandidateProof, pinsForBase } = require('./grace-approval-gate.cjs');
+const { checkAuthenticChecks, validateMainRules, parseCandidateBody, constants: M } = require('./grace-merge-gate.cjs');
 
 const REPO = 'jlee-ax/jupyter-live-mcp';
 const ROOT = '/repos/' + REPO;
@@ -318,14 +318,25 @@ function verifyJobs(result,run,p,names,steps) {
     return j;
   });
 }
-async function verifyCI(read,p,pr) {
+async function verifyCI(read,p,pr,get) {
+  const release=p.mode==='routine' && pr.changed_files===C.RELEASE.count;
+  if(release){
+    const candidate=parseCandidateBody(pr.body,p);
+    requireReview(candidate.tree===p.tree && candidate.manifest===C.RELEASE.manifest,'RELEASE_CANDIDATE_CHANGED');
+    await readCandidateProof({get,base:p.base,tree:p.tree,manifest:candidate.manifest});
+  }
+  // Only the independently proven release may cross pin sets.
+  let pins=C.PROTECTED_BLOBS;
   for(const ref of [p.base,p.head]) {
-    // Reviewed trusted base, not candidate's policy. This setup deliberately
-    // does not change CI workflow, pyproject, lockfile or integration requirements.
-    for(const [path,blob] of Object.entries(C.PROTECTED_BLOBS)){
+    const files=new Map();
+    for(const path of Object.keys(C.PROTECTED_BLOBS)){
       const entry=await read('/contents/'+path+'?ref='+ref);
-      requireReview(entry?.type==='file' && entry.sha===blob,'CI_DEFINITION_OR_LOCK_CHANGED');
+      requireReview(entry?.type==='file','CI_DEFINITION_OR_LOCK_CHANGED');
+      files.set(path,entry.sha);
     }
+    if(ref===p.base) pins=release?C.RELEASE.previous:pinsForBase(files.get('uv.lock'));
+    else if(release) pins=C.PROTECTED_BLOBS;
+    requireReview(Object.entries(pins).every(([path,blob])=>files.get(path)===blob),'CI_DEFINITION_OR_LOCK_CHANGED');
   }
   const checkWorkflow=async(wid,path,name)=>{
     const w=await read('/actions/workflows/'+wid);
@@ -413,11 +424,12 @@ async function preflightContext({env,event,get,now=Date.now,config=configFromEnv
   const pr=await core();
   if(p.verdict==='APPROVE'){
     await validateMainRules(get);
-    await verifyCI(read,p,pr);
+    await verifyCI(read,p,pr,get);
     await validateMainRules(get);
   }
   const last=await core();
-  requireReview(last.id===pr.id&&last.head.ref===pr.head.ref&&
+  requireReview(last.id===pr.id&&last.head.ref===pr.head.ref&&last.changed_files===pr.changed_files&&
+    (p.mode!=='routine'||pr.changed_files!==C.RELEASE.count||last.body===pr.body)&&
     (p.verdict!=='APPROVE'||last.merge_commit_sha===pr.merge_commit_sha),'PR_CHANGED_DURING_REVIEW');
   await readComment();
   await verifyDispatchHistory(read,event,p,context);
@@ -497,7 +509,7 @@ function makeRequest(http=fetch,phaseProvider=()=>'UNSPECIFIED') {
       path==='/app' || path===APP_INSTALLATIONS || path==='/app/installations/'+INSTALLATION_ID ||
       path==='/installation/repositories?per_page=100' ||
       (path.startsWith(ROOT+'/')&&!/[\\\r\n#]/.test(path)&&!path.includes('..')&&
-       /^\/(?:issues\/comments\/[1-9]\d*|issues\/[1-9]\d*\/comments\?per_page=100&page=1|pulls\/[1-9]\d*(?:\/reviews(?:\/[1-9]\d*|\?per_page=100)?)?|branches\/main|git\/commits\/[a-f0-9]{40}|contents\/[A-Za-z0-9._/-]+\?ref=[a-f0-9]{40}|actions\/workflows\/[1-9]\d*|actions\/workflows\/467087077\/runs\?event=issue_comment&head_sha=[a-f0-9]{40}&per_page=100&page=1|actions\/runs\/[1-9]\d*|actions\/runs\?event=pull_request&head_sha=[a-f0-9]{40}&per_page=100|actions\/runs\/[1-9]\d*\/attempts\/[1-9]\d*\/jobs\?per_page=100|commits\/[a-f0-9]{40}\/check-runs\?filter=all&per_page=100|rules\/branches\/main\?per_page=100&page=1|rulesets\/[1-9]\d*|rulesets\?includes_parents=true&per_page=100&page=1)$/.test(path.slice(ROOT.length))));
+       /^\/(?:issues\/comments\/[1-9]\d*|issues\/[1-9]\d*\/comments\?per_page=100&page=1|pulls\/[1-9]\d*(?:\/reviews(?:\/[1-9]\d*|\?per_page=100)?)?|branches\/main|git\/commits\/[a-f0-9]{40}|git\/trees\/[a-f0-9]{40}\?recursive=1|contents\/[A-Za-z0-9._/-]+\?ref=[a-f0-9]{40}|actions\/workflows\/[1-9]\d*|actions\/workflows\/467087077\/runs\?event=issue_comment&head_sha=[a-f0-9]{40}&per_page=100&page=1|actions\/runs\/[1-9]\d*|actions\/runs\?event=pull_request&head_sha=[a-f0-9]{40}&per_page=100|actions\/runs\/[1-9]\d*\/attempts\/[1-9]\d*\/jobs\?per_page=100|commits\/[a-f0-9]{40}\/check-runs\?filter=all&per_page=100|rules\/branches\/main\?per_page=100&page=1|rulesets\/[1-9]\d*|rulesets\?includes_parents=true&per_page=100&page=1)$/.test(path.slice(ROOT.length))));
     const allowedPost=method==='POST'&&(path==='/app/installations/'+INSTALLATION_ID+'/access_tokens'||
       new RegExp('^'+ROOT+'/pulls/[1-9][0-9]*/reviews$').test(path));
     const allowedDelete=method==='DELETE'&&path==='/installation/token';
