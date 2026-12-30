@@ -161,9 +161,13 @@ Open the notebook in JupyterLab, then select it in Codex with `use_notebook`. Th
 
 At the point of change, the server checks the document, cell ID, position and contents. Edits to another cell can proceed independently. Structural changes require the full layout to match. Moving a cell or undoing an edit can invalidate an earlier revision. Revisions are single-use and the server holds up to 64 in memory. On `EDIT_CONFLICT`, read again and compare the user's changes. After a rename, switch to a clone or kernel restart, reselect the notebook and obtain a fresh revision.
 
+If a revision-checked `execute_cell` returns `EXECUTION_UNSENT` after a failed source snapshot, this call sent no code to the kernel. This includes a refused document request or an incomplete or mismatched source reply. Earlier edits may remain and the revision may have been consumed. Read the cell again with `for_edit=true` before deciding what to run. A retained operation receipt can also show this error.
+
 The worker executes the checked source once. The server checks the target again before applying the result. `OUTPUT_APPLIED` confirms publication. `OUTPUT_CONFLICT` means the target changed or the output could not be represented safely. `OUTPUT_UNVERIFIED` means publication could not be confirmed. Both errors retain the kernel result. When `executed=true`, avoid repeating the code to repair an output issue. If the outcome is `UNKNOWN`, inspect the kernel and notebook first.
 
 Once a revision is used or the controller detects a shared room before a write, subsequent cell changes and executions on this connection need a revision. If an ordinary `execute_cell` first detects sharing, it captures the current cell for that run. Use explicit revisions from the start of a collaboration. Checks cover changes that have reached the server. Unsent keystrokes, external kernel actions and ordinary unguarded calls remain outside that guarantee. Revision-based runs require non-streaming execution.
+
+After a long absence, reopen the notebook in your editor. If the original room was retired, release the old alias with `unuse_notebook`, then explicitly call `use_notebook` with the current path and verified kernel ID. After a rename in Jupyter, use the new path only once the open notebook and the saved file agree. Use the exact name shown in the editor. A saved copy at an earlier name cannot stand in for unsaved work, even when macOS displays the same filename with different capitalization or Unicode spelling. On a verified return, the server can restore a missing editor path during initialization. It never replaces a different path. Read the cell again with `for_edit=true`. The old revision stays invalid. On the pinned profile, a previously verified, unchanged file can qualify after the server reports a store mismatch and explicitly reapplies the disk document. The final live document before retirement must match the newly read file in every cell, output and persisted metadata field. Jupyter recomputes the code cells’ trust flags when it reads the file. The reopened editor must match that fresh read, including all trust flags. A failed opening consumes the previous check. If autosave failed, compare the saved file with your last result before continuing. The server keeps the last 32 retirement checks. An uncertain return, including a forgotten match, cannot authorize edits. Jupyter can keep a document open after a failed check. The server tracks subsequent file and folder moves on up to 32 such live documents so a copy cannot take their place. If it exceeds this limit or records 12,288 path, room and file identifiers, editing a new document requires a fresh managed server. Save and verify your work first. If Jupyter skips reapplying an unchanged file on a later return, the previous verified read, the last live document, a fresh read of the same file and the shared document before and after initialization must all match. The shared history alone, an ambiguous source or an oversized document cannot establish this recovery path. Do not repeat the previous execution to recover editing access.
 
 ### Replace one cell and check the published result
 
@@ -175,7 +179,43 @@ This experimental tool helps when an agent works on a cell while someone edits t
 
 Partial effects can persist. For example, a peer edit after replacement may stop execution or publication. Check `status`, `edit`, `executed`, `publication`, `readback` and `followup` together. An `UNSENT` outcome applies only to that step. For a missing reply or an `UNKNOWN` outcome, avoid replay. Check `read_execution_receipt(kind="notebook", state_dir=…, operation_id=…)` and inspect the notebook and kernel. Read a fresh revision before editing again.
 
+If your client understands output references, pass `compact_outputs=true`. After the server confirms publication and identical outputs, it can return one copy of the result. Follow `readback.cells[0].outputs_from_execution=true` to `execution.outputs`, including for restored replies. The default keeps the usual output shape when it fits.
+
 For large matching outputs, `readback.cells[0].outputs_from_execution=true` refers to `execution.outputs`. If `exceeds_receipt_limit=true`, save the original reply because the receipt cannot restore it in full. There is no atomic rollback or guarantee of kernel acceptance.
+
+### Reuse a checked calculation in the same kernel
+
+For a managed session, enable `JLM_EXPERIMENT_ANALYSIS=1` on the server before starting a new session. The opt-in kernel receives a private module on its Python path. Import it explicitly in the notebook. The example requires pandas in the selected kernel.
+
+```python
+import pandas as pd
+import jupyter_live_analysis as analysis
+
+orders = pd.DataFrame({"customer": [1, 2, 1], "days_ago": [7, 35, 14], "cents": [120, 200, 80]})
+days = 30
+recent = orders.loc[orders.days_ago <= days]
+sales = recent.groupby("customer").cents.sum()
+saved = analysis.Checkpoint(sales, orders=orders, days=days, definition=1)
+```
+
+When the next question changes only the spending threshold, check the inputs and the original aggregate before using it.
+
+```python
+try:
+    verified = saved.read(orders=orders, days=days, definition=1)
+except analysis.StaleResultError:
+    print("Recompute sales from the current orders and criteria.")
+except TypeError:
+    print("Cannot verify these values.")
+else:
+    print(verified[verified >= 200])
+```
+
+Try changing `orders.loc[0, "cents"]` to `150` or setting `days = 10` before the second cell. The check will request a fresh calculation. Supply every dependency and bump `definition` when the calculation changes. The checkpoint holds a reference to the result and fingerprints all declared inputs and the result. A receipt can recover a prior answer even after those values have changed.
+
+Use stable, single-writer data during calculation, capture, validation and use. External state and racing writes cannot be inferred. Restarting the kernel discards the checkpoint. After reloading or replacing the helper, rerun its imports, recalculate from the inputs and make a new checkpoint. Exception classes and the in-memory format can change. Full scans can cost more than cheap calculations. The supported subset includes ordinary Python values, numeric NumPy arrays and simple pandas tables with ordinary indexes. Custom objects, categorical and many extension dtypes, time zones, and attached pandas attributes can prevent verification. The helper never runs the calculation itself. A pandas column can become detached from its table after an in-place Series edit. If a named column disagrees with its position, rebuild a consistent table and recalculate. For Python collections, the check distinguishes one repeated missing scalar from separate NaN or NaT objects because this can change a distinct count.
+
+For text columns, use plain strings and `None` in an object column or a pandas string column with Python storage. A missing value and an empty string are different. A change in array layout, such as replacing a reversed slice with a contiguous copy, can also require recalculation. Pandas can sum identical columns in a different order when they are assembled into separate blocks. A changed block layout can therefore require recalculation. The checker also validates named views retained by pandas. It declines a table if its internal storage cannot be verified. An index exposed as an array must still match its declared range. The check includes date and duration frequencies. If you need to change index labels, assign a new index instead of writing through a NumPy view.
 
 ## Optional persistent controller
 
@@ -276,6 +316,8 @@ Use `submit_tracked_code` instead of ordinary `execute_code` when you explicitly
 If the nested notebook backend’s stdio transport closes while the outer controller and its selected-session lease stay alive, the controller fences new backend admissions, retires that backend, and automatically observes already-recorded submitted tracked UIDs through the same verified receipt-only route. Receipt observation never starts a backend, attaches a notebook, sends input, restarts the kernel or replays execution. Only known submitted UIDs are observed, with bounded backoff while they remain submitted; a terminal receipt is persisted before polling stops. A drained, interrupted consuming-observation claim is settled as explicit UNKNOWN under the same lease using its exact claim nonce, without another GET. The controller never retries an input request or a possibly consumed result. Three consecutive verification failures stop automatic observation. The status `receipt_recovery=observation_unverified` remains visible after reconnection. An ordinary read of the stored receipt can return the result without a repair tool. In this degraded state `session_info` adds transport, receipt-recovery and conditional document-read candidate status in structured content, and new execution is refused. This covers nested backend loss with a surviving owner, not outer-controller or host loss, default ordinary notebook-operation replay, or automatic document rebinding. An explicit verified attachment/standalone receipt path remains necessary if the original owner is gone.
 
 Receipts remain in the managed local session directory after explicit shutdown. They do not store submitted source or authentication tokens, but retained outputs may themselves contain sensitive data. The opt-in ledger admits nonempty UTF-8 snippets up to 256 KiB and at most 256 operations per saved session, with up to 256 KiB of JSON outputs per receipt; larger retained outputs are explicitly omitted with their size and digest, and over-limit transport responses cannot establish a terminal receipt. Raw upstream diagnostic text is not retained. A managed database or journal file larger than 96 MiB is rejected when the ledger checks private storage; this is not a total on-disk size guarantee. If a process dies during a database write, pure read-only access may fail while SQLite has a hot rollback journal. `recover_receipt_storage(state_dir)` explicitly recovers the existing database locally under an exclusive session lock, even after shutdown, without a server, credential or code execution. It refuses an active owner. There is no silent eviction or automatic replay. Environment version fingerprints and observed outputs are not complete reproducibility or exactly-once guarantees. The ledger is a process-recovery mechanism, not a power-loss or malicious same-owner-process guarantee.
+
+To start a receipt store, use a private local filesystem that supports an exclusive rename or hard links. The first write prepares an empty schema before publishing the database. If setup stops mid-publication, the next owner can finish removing the known staging link only for an empty, verified schema. A damaged or ambiguous store blocks new claims. Keep its files and check the original outcome before deciding whether to run anything again.
 
 ## Environment, session and receipt tools
 

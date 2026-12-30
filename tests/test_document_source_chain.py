@@ -14,7 +14,7 @@ import pytest
 # analysis interpreter, not a simulated ContentsManager or CRDT.
 _CHAIN: Final = r'''"""Actual pinned source-chain, deterministic scheduling, no kernel."""
 
-import asyncio, os, pathlib, json, logging, sqlite3, time
+import asyncio, errno, os, pathlib, json, logging, sqlite3, time, unicodedata
 from jupyter_server_fileid.manager import ArbitraryFileIdManager
 from jupyter_server.services.contents.largefilemanager import AsyncLargeFileManager
 from jupyter_server_ydoc.rooms import DocumentRoom
@@ -157,7 +157,7 @@ def construct(r):
     return cm, f, room, events
 
 
-async def actual_mapping(root_dir, notebooks):
+async def actual_mapping(root_dir, notebooks, *, reopen=False):
     """Actual pinned file-ID manager, stock loader, room and source adapter."""
     root_dir.mkdir()
     manager = ArbitraryFileIdManager(root_dir=str(root_dir), db_path=str(root_dir / "fid.sqlite"))
@@ -175,7 +175,8 @@ async def actual_mapping(root_dir, notebooks):
     adapter.authority.close()
     adapter._lookup = rooms.get
     adapter.authority = prov.SourceAuthority(
-        root_dir, adapter._lookup, adapter._ready, adapter._affected
+        root_dir, adapter._lookup, adapter._ready, adapter._affected,
+        product._reloaded_content if reopen else None
     )
     cm.authority = adapter.authority
 
@@ -578,6 +579,208 @@ async def malformed_mapper(kind):
         adapter.close()
 
 
+async def moved_reopen(kind):
+    """A restored Y document can lose its transient path when its name changed."""
+    r = root / ("reopen-" + kind)
+    book = nb(("a", "SAVED"))
+    book["metadata"] = {
+        "language_info": {"name": "python"},
+        "kernelspec": {"display_name": "Python", "name": "python3"},
+    }
+    _, manager, cm, adapter, rooms, _, events = await actual_mapping(
+        r, {"first.ipynb": book}, reopen=True
+    )
+    rid, old = next(iter(rooms.items()))
+    fid = old._file.file_id
+    path = r / "middle.ipynb"
+    try:
+        await cm.update({"path": path.name}, "first.ipynb")
+        manager.move("first.ipynb", path.name)
+        await old._file.maybe_notify()
+        before = path.read_bytes()
+        if kind in ("output", "intermediate"):
+            cell = old._document.get_cell(0)
+            cell["outputs"] = [{"output_type": "stream", "name": "stdout", "text": "NEW"}]
+            old._document.set_cell(0, cell)
+        if kind == "intermediate":
+            await asyncio.create_task(cm.get(path.name, content=True, type="notebook"))
+            await cm.update({"path": "last.ipynb"}, path.name)
+            manager.move(path.name, "last.ipynb")
+            await old._file.maybe_notify()
+            path.write_bytes(before)
+            assert not path.samefile(r / "last.ipynb")
+        del rooms[rid]
+        await old.stop()
+        adapter.event(JUPYTER_COLLABORATION_EVENTS_URI, {
+            "room": rid, "action": "clean", "path": old._file.path, "msg": "Room deleted."
+        })
+        new_id = manager.index(path.name)
+        assert (new_id != fid) == (kind == "intermediate")
+        new_rid = "json:notebook:" + new_id
+        loader = FileLoader(new_id, manager, cm, poll_interval=None)
+        room = DocumentRoom(new_rid, "json", "notebook", loader, events, None,
+                            logging.getLogger("reopen"), save_delay=None)
+        rooms[new_rid] = room
+        # Reproduce the state observed at initialization after real editor
+        # eviction. Keep a competing, nonempty path as a negative control.
+        if kind != "intermediate":
+            room._document.ystate["path"] = "other.ipynb" if kind == "other" else None
+        await asyncio.create_task(room.initialize())
+        expected = {"other": "other.ipynb", "output": None}.get(kind, path.name)
+        assert room._document.path == expected
+        assert path.read_bytes() == before and room._document.get_cell(0)["source"] == "SAVED"
+        assert room._document.get_cell(0)["outputs"] == []
+        try:
+            adapter._room(new_id, path.name, identity(path.stat()))
+        except product._UnavailableError:
+            assert kind != "saved"
+        else:
+            assert kind == "saved"
+        await room.stop()
+        return {"kind": kind, "rename_checked": True}
+    finally:
+        adapter.close()
+        manager.con.close()
+
+
+async def refused_moves(kind, spelling):
+    """A browser can continue editing a room even when the first return was refused."""
+    r = root / ("refused-" + kind + "-" + spelling)
+    linked_start = spelling in {"linked_start", "linked_both"}
+    first_book = nb(("a", "SAVED"))
+    _, manager, cm, adapter, rooms, _, events = await actual_mapping(
+        r, {} if linked_start else {"first.ipynb": first_book}, reopen=True
+    )
+    owner = product._Owner("fixture", "fixture", "fixture")
+    first, last = r / "first.ipynb", r / "last.ipynb"
+    if linked_start:
+        (r / "docs").mkdir()
+        (r / "shortcut").symlink_to("docs", target_is_directory=True)
+        first = r / "shortcut" / first.name
+        write(first, first_book)
+    # The volume can implement newer Unicode rules than this interpreter.
+    names = {
+        "case": ("middle", "MIDDLE"),
+        "unicode": ("매출", unicodedata.normalize("NFD", "매출")),
+        "order": ("\u1fb4", "\u03b1\u0345\u0301"),
+        "new_letters": ("\u1c89", "\u1c8a"),
+        "mixed_age": ("\ua7cb", "\u0264"),
+        "mixed_script": ("\ua7cb\u13f0", "\u0264\u13f0"),
+        "leading_mark": ("\ufeff\ua7cb", "\ufeff\u0264"),
+        "distinct_mark": ("\ufeff\u1c89", "\u1c89"),
+        "todhri": ("\U000105c9", "\U000105d2\u0307"),
+        "distinct": ("middle", "other"),
+    }
+    before, after = names.get(spelling, ("middle", "middle"))
+    # Some older Mac volumes cannot represent the newest letters at all.
+    # Run the same moves with older letters there. Other I/O errors must fail.
+    if sys.platform == "darwin" and before.startswith(("\u1c89", "\ua7cb", "\ufeff", "\U000105c9")):
+        try:
+            for candidate in (before, after):
+                probe = r / (candidate + ".probe")
+                probe.touch(exist_ok=False)
+                probe.unlink()
+        except OSError as exc:
+            if exc.errno != errno.EILSEQ:
+                raise
+            before = before.replace("\u1c89", "K").replace("\ua7cb", "K")
+            after = after.replace("\u1c8a", "k").replace("\u0264", "k").replace("\u1c89", "K")
+            if spelling == "todhri":
+                before, after = "\u00e9", "e\u0301"
+            print("Earlier Unicode volume:", spelling, file=sys.stderr)
+    middle = r / (before + ".ipynb")
+    mapped = "./" + middle.name if spelling == "dot" else middle.name
+    if spelling == "folder_alias":
+        # A notebook moved via a linked directory is still the same notebook.
+        (r / "shortcut").symlink_to(".", target_is_directory=True)
+        mapped = "shortcut/" + middle.name
+
+    elif spelling == "linked_both":
+        middle = r / "docs" / middle.name
+        mapped = "shortcut/" + middle.name
+
+    async def retire(room):
+        del rooms[room.room_id]
+        await room.stop()
+        adapter.event(JUPYTER_COLLABORATION_EVENTS_URI, {
+            "room": room.room_id, "action": "clean", "path": room._file.path,
+            "msg": "Room deleted."
+        })
+
+    async def load(path):
+        fid = manager.index(path.relative_to(r).as_posix())
+        loader = FileLoader(fid, manager, cm, poll_interval=None)
+        rid = "json:notebook:" + fid
+        room = DocumentRoom(rid, "json", "notebook", loader, events, None,
+                            logging.getLogger("refused"), save_delay=None)
+        rooms[rid] = room
+        await asyncio.create_task(room.initialize())
+        return room
+
+    def check_copy(path, *, same=True):
+        request = private_bind_body(path.relative_to(r).as_posix(), identity(path.stat()), owner)
+        status, _ = private_call(adapter, owner, request)
+        assert status == (409 if same else 200), (kind, spelling, path.name, same, status)
+
+    try:
+        if linked_start:
+            # The browser can still edit a room the controller never accepted.
+            live = await load(first)
+        else:
+            old = next(iter(rooms.values()))
+            cell = old._document.get_cell(0)
+            cell["source"] = "UNSAVED"
+            old._document.set_cell(0, cell)
+            if kind == "source_firstload":
+                live = old
+            else:
+                await retire(old)
+                live = await load(first)
+                assert live.room_id == old.room_id
+                check_copy(first)
+        origin = first.relative_to(r).as_posix()
+        await cm.update({"path": mapped}, origin)
+        manager.move(origin, mapped)
+        await live._file.maybe_notify()
+        assert live._document.path == (middle.name if spelling == "dot" else mapped)
+        cell = live._document.get_cell(0)
+        if kind.startswith("source"):
+            cell["source"] = "NEW"
+        else:
+            cell["outputs"] = [{"output_type": "stream", "name": "stdout", "text": "NEW"}]
+        live._document.set_cell(0, cell)
+        if kind == "output_read":
+            name = middle.relative_to(r).as_posix()
+            await asyncio.create_task(cm.get(name, content=True, type="notebook"))
+        await cm.update({"path": last.name}, mapped)
+        manager.move(mapped, last.name)
+        await live._file.maybe_notify()
+        middle.write_bytes(last.read_bytes())
+        assert not middle.samefile(last)
+        if kind.endswith("closed"):
+            await retire(live)
+        alias = middle.parent / (after + ".ipynb")
+        # Ask the volume, not the OS name. On a sensitive filesystem a
+        # genuinely different file must remain usable.
+        if not alias.exists():
+            alias.write_bytes(last.read_bytes())
+        same = alias.samefile(middle)
+        copy = await load(alias)
+        assert copy.room_id != live.room_id
+        assert copy._document.get_cell(0)["source"] == "SAVED"
+        assert copy._document.get_cell(0)["outputs"] == []
+        check_copy(alias, same=same)
+        assert "NEW" not in last.read_text()
+        if live.room_id in rooms:
+            assert "NEW" in str(live._document.get_cell(0))
+        return {"kind": kind, "spelling": spelling, "copy_checked": True, "same_file": same}
+    finally:
+        for room in list(rooms.values()):
+            await room.stop()
+        adapter.close()
+        manager.con.close()
+
+
 async def mapped_rename_aba():
     r = root / "mapped-rename-aba"
     app, manager, cm, adapter, rooms, seen, events = await actual_mapping(
@@ -942,6 +1145,18 @@ async def main():
         "private_bind_faults": [await private_bind_fault(k) for k in ("closed", "busy")],
         "malformed_mapper": [await malformed_mapper(k) for k in ("id_blob", "path_blob")],
         "mapped_rename_aba": await mapped_rename_aba(),
+        "refused_moves": [
+            await refused_moves(k, spelling)
+            for spelling in ("exact", "dot", "case", "unicode", "order", "new_letters",
+                             "mixed_age", "mixed_script", "leading_mark", "distinct_mark",
+                             "todhri", "folder_alias", "linked_start", "linked_both", "distinct")
+            for k in ("source_open", "output_open", "source_closed", "output_closed",
+                      "output_read", "source_firstload")
+            if k != "source_firstload" or spelling not in {"linked_start", "linked_both"}
+        ],
+        "moved_reopen": [
+            await moved_reopen(k) for k in ("saved", "other", "output", "intermediate")
+        ],
         "private_parser": exact_handler_parser(),
         "raw_and_chunk": await raw_read_and_chunk(),
     }
@@ -971,6 +1186,7 @@ def test_actual_pinned_document_source_chain_and_stock_compatibility(tmp_path: P
         check=False,
     )
     assert checked.returncode == 0, checked.stderr[-3000:]
+    assert checked.stdout.count('"copy_checked": true') == 88
     assert '"image_exact": true' in checked.stdout
     assert '"cancel_denied_before_apply": true' in checked.stdout
     assert '"chunk_upload_exact": true' in checked.stdout
@@ -982,6 +1198,7 @@ def test_actual_pinned_document_source_chain_and_stock_compatibility(tmp_path: P
     assert checked.stdout.count('"fresh_task_pairs_no_sql_retry": true') == 4
     assert checked.stdout.count('"epoch_remains_fenced": true') == 4
     assert '"mapped_rename_aba_revoked": true' in checked.stdout
+    assert checked.stdout.count('"rename_checked": true') == 4
     assert checked.stdout.count('"private_bind_first_fences": true') == 2
     assert checked.stdout.count('"invalid_inputs_zero_map_queries": true') == 2
     assert checked.stdout.count('"postfence_bind_zero_map_queries": true') == 2
