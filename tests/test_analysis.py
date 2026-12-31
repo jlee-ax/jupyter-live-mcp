@@ -3,10 +3,13 @@
 
 from __future__ import annotations
 
+import cmath
 import importlib.util
 import io
 import json
 import math
+import struct
+import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
@@ -16,8 +19,20 @@ from typing_extensions import override
 from jupyter_live_mcp.analysis import Checkpoint, StaleResultError
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Sized
     from typing import Protocol
+
+    class _ByteOrder(Protocol):
+        byteorder: str
+
+        def newbyteorder(self, code: str) -> _ByteOrder: ...
+
+    class _Packed(Protocol):
+        dtype: _ByteOrder
+
+        def __getitem__(self, key: slice) -> _Packed: ...
+        def view(self, dtype: object) -> _Packed: ...
+        def setflags(self, *, align: bool) -> None: ...
 
     class _Labels(Protocol):
         def __setitem__(self, key: int, value: int) -> None: ...
@@ -25,6 +40,20 @@ if TYPE_CHECKING:
 
     class _Index(Protocol):
         def to_numpy(self) -> _Labels: ...
+
+    class _IndexMap(Protocol):
+        values: object
+        mapping: Sized
+
+        def get_indexer(self, labels: object) -> _Labels: ...
+
+    class _LookupIndex(Protocol):
+        is_unique: bool
+        is_monotonic_increasing: bool
+        hasnans: bool
+
+        def get_loc(self, key: object) -> object: ...
+        def tolist(self) -> list[object]: ...
 
     class _NamedIndex(Protocol):
         name: object
@@ -198,6 +227,34 @@ def test_conventional_missing_key_is_distinct_after_reconstruction() -> None:
         _ = saved.read(rows=rows)
 
 
+@pytest.mark.parametrize("source", ["json", "cmath"])
+def test_missing_constants_survive_only_while_they_are_the_same_key(source: str) -> None:
+    raw = "[NaN]"
+
+    def parse() -> list[float]:
+        return cast("list[float]", json.loads(raw)) if source == "json" else [cmath.nan]
+
+    def distinct(items: list[float]) -> int:
+        return len(set(items + parse()))
+
+    values = parse()
+    fresh = [float("nan")]
+    assert distinct(values) == 1
+    assert distinct(fresh) == 2
+    for rows, other in ((values, fresh), (fresh, values)):
+        saved = Checkpoint(distinct(rows), rows=rows, raw=raw)
+        assert saved.read(rows=rows, raw=raw) == distinct(rows)
+        with pytest.raises(StaleResultError, match="input"):
+            _ = saved.read(rows=other, raw=raw)
+        answer = rows.copy()
+        held = Checkpoint(answer, raw=raw)
+        answer[0] = other[0]
+        with pytest.raises(StaleResultError, match="result"):
+            _ = held.read(raw=raw)
+        answer[0] = rows[0]
+        assert held.read(raw=raw) is answer
+
+
 if importlib.util.find_spec("pandas") is not None:
 
     def _reload(value: object) -> object:
@@ -209,6 +266,251 @@ if importlib.util.find_spec("pandas") is not None:
         write(value, buffer)
         _ = buffer.seek(0)
         return read(buffer)
+
+    @pytest.mark.parametrize("kind", ["array", "series", "frame"])
+    @pytest.mark.parametrize("location", ["input", "result", "both"])
+    def test_array_sharing_can_change_a_container_comparison(kind: str, location: str) -> None:
+        def make() -> object:
+            if kind == "array":
+                array = cast("Callable[[object], object]", importlib.import_module("numpy").array)
+                return array([math.nan])
+            pandas = importlib.import_module("pandas")
+            if kind == "series":
+                return cast("Callable[[object], object]", pandas.Series)([1])
+            return cast("Callable[[object], object]", pandas.DataFrame)({"v": [1]})
+
+        first = make()
+        other = make()
+        rows = [first, first]
+        assert rows.count(first) == 2
+        changed = [first, other]
+        if kind == "array":
+            assert changed.count(first) == 1
+        else:
+            with pytest.raises(ValueError, match="ambiguous"):
+                _ = changed.count(first)
+        if location == "input":
+            count = Checkpoint(rows.count(first), rows=rows)
+            assert count.read(rows=[other, other]) == 2
+            with pytest.raises(StaleResultError, match="input"):
+                _ = count.read(rows=changed)
+            distinct = Checkpoint(1, a=first, b=other)
+            assert distinct.read(b=make(), a=make()) == 1
+            with pytest.raises(StaleResultError, match="input"):
+                _ = distinct.read(a=first, b=first)
+        elif location == "result":
+            held = Checkpoint(rows, generation=1)
+            rows[1] = other
+            with pytest.raises(StaleResultError, match="result"):
+                _ = held.read(generation=1)
+            rows[1] = first
+            assert held.read(generation=1) is rows
+        else:
+            linked = Checkpoint([first], key=first)
+            assert first in linked.read(key=first)
+            with pytest.raises(StaleResultError, match="result"):
+                _ = linked.read(key=other)
+            separate = Checkpoint([first], key=other)
+            with pytest.raises(StaleResultError, match="result"):
+                _ = separate.read(key=first)
+
+    @pytest.mark.parametrize("kind", ["array", "series", "frame"])
+    @pytest.mark.parametrize("layout", ["direct", "packed", "bytes"])
+    def test_alignment_can_change_a_reduction(kind: str, layout: str) -> None:
+        # The same bytes can be reduced in different orders. Do not require
+        # a particular rounding result from any one platform or NumPy build.
+        numpy = importlib.import_module("numpy")
+        array = cast("Callable[..., _Packed]", numpy.ndarray)
+        reduce = cast("Callable[[str, object], float]", numpy.einsum)
+        values = [1e16, 0.0, 1.0, 0.0, -1e16, 0.0, 1.0, 0.0]
+        width = 12 if layout == "packed" else 8
+        data = b"".join(struct.pack("=d", v).ljust(width, b"\0") for v in values)
+
+        def load(offset: int) -> tuple[object, float]:
+            buf = bytearray(offset) + data
+            if layout == "bytes":
+                column = array((len(data),), dtype="u1", buffer=buf, offset=offset)
+                numbers = column.view("f8")[::2]
+            else:
+                column = array((8,), dtype="f8", buffer=buf, offset=offset, strides=(width,))
+                numbers = column[::2]
+                if layout == "direct":
+                    column = numbers
+            if kind == "array":
+                return column, reduce("i->", numbers)
+            pandas = importlib.import_module("pandas")
+            if kind == "series":
+                factory = cast("Callable[..., object]", pandas.Series)
+            else:
+                factory = cast("Callable[..., object]", pandas.DataFrame)
+            table = factory(column, copy=False)
+            return table, reduce("i->", numbers)
+
+        initial, total = load(0)
+        same, repeated = load(8)
+        shifted, _ = load(1 if layout == "direct" else 4)
+        saved = Checkpoint(total, data=initial)
+        assert saved.read(data=same) == repeated
+        with pytest.raises(StaleResultError, match="input"):
+            _ = saved.read(data=shifted)
+        result = [initial]
+        held = Checkpoint(result, generation=1)
+        result[0] = shifted
+        with pytest.raises(StaleResultError, match="result"):
+            _ = held.read(generation=1)
+        result[0] = same
+        assert held.read(generation=1) is result
+
+    def test_explicit_byte_order_is_part_of_an_array_schema() -> None:
+        array = cast("Callable[..., _Packed]", importlib.import_module("numpy").array)
+        values = array([1.0, 2.0], dtype="f8")
+        native = "<" if sys.byteorder == "little" else ">"
+        explicit = values.view(values.dtype.newbyteorder(native))
+        assert values.dtype.byteorder == "="
+        assert explicit.dtype.byteorder == native
+        saved = Checkpoint(values.dtype.byteorder, data=values)
+        assert saved.read(data=values) == "="
+        with pytest.raises(StaleResultError, match="input"):
+            _ = saved.read(data=explicit)
+
+    def test_alignment_eligibility_can_change_in_place() -> None:
+        array = cast("Callable[..., _Packed]", importlib.import_module("numpy").array)
+        values = array([1.0, 2.0])
+        saved = Checkpoint(3.0, data=values)
+        values.setflags(align=False)
+        with pytest.raises(StaleResultError, match="input"):
+            _ = saved.read(data=values)
+        values.setflags(align=True)
+        assert saved.read(data=values) == 3.0
+
+    def test_decoded_missing_key_after_reload() -> None:
+        raw = "[NaN]"
+        items = cast("list[float]", json.loads(raw))
+
+        def distinct(values: list[float]) -> int:
+            return len(set(values + cast("list[float]", json.loads(raw))))
+
+        saved = Checkpoint(distinct(items), values=items, raw=raw)
+        assert saved.read(values=items, raw=raw) == 1
+        restored = cast("list[float]", _reload(items))
+        assert distinct(restored) == 2
+        with pytest.raises(StaleResultError, match="input"):
+            _ = saved.read(values=restored, raw=raw)
+
+    @pytest.mark.parametrize("as_series", [False, True])
+    @pytest.mark.parametrize("keys", [["A", "B"], [1, 2]])
+    def test_shared_index_storage_can_disagree_with_lookup(
+        keys: list[object], *, as_series: bool
+    ) -> None:
+        pandas = importlib.import_module("pandas")
+        table = cast("_TableConstructor", pandas.DataFrame)
+        index = cast("Callable[..., _LookupIndex]", pandas.Index)
+        array = cast("Callable[..., _TextBuffer]", importlib.import_module("numpy").array)
+        amounts = [100, 50]
+        frame = table({"amount": amounts})
+        rows = frame["amount"] if as_series else frame
+
+        dtype = object if isinstance(keys[0], str) else None
+
+        def lookup() -> int:
+            key = cast("_LookupIndex", rows.index).get_loc(keys[0])
+            assert type(key) is int
+            return amounts[key]
+
+        rows.index = index(keys, dtype=dtype)
+        saved = Checkpoint(lookup(), data=rows)
+        retained = Checkpoint(rows, generation=1)
+        assert saved.read(data=rows) == amounts[0]
+        values = array(keys[::-1], dtype=dtype)
+        other = index(values, dtype=dtype, copy=False)
+        rows.index = other
+        assert lookup() == amounts[1]
+        values[0], values[1] = keys
+        if other.tolist() == keys and lookup() == amounts[1]:
+            with pytest.raises(StaleResultError, match="input"):
+                _ = saved.read(data=rows)
+            with pytest.raises(StaleResultError, match="result"):
+                _ = retained.read(generation=1)
+            with pytest.raises(TypeError):
+                _ = Checkpoint(lookup(), data=rows)
+        rows.index = index(keys, dtype=dtype)
+        assert lookup() == saved.read(data=rows) == amounts[0]
+        assert retained.read(generation=1) is rows
+
+    @pytest.mark.parametrize(
+        ("initial", "current"),
+        [
+            ([2, 0, 2, 4, 3, 5], [2, 0, 2, 3, 4, 5]),
+            ([4, 0, 2, 0, 3, 1], [2, 0, 2, 0, 3, 1]),
+        ],
+    )
+    def test_non_unique_index_with_a_stale_key_or_position(
+        initial: list[int], current: list[int]
+    ) -> None:
+        pandas = importlib.import_module("pandas")
+        table = cast("_TableConstructor", pandas.DataFrame)
+        index = cast("Callable[..., _LookupIndex]", pandas.Index)
+        array = cast("Callable[..., _TextBuffer]", importlib.import_module("numpy").array)
+        frame = table({"amount": current})
+        valid = index(current)
+        frame.index = valid
+        assert not valid.is_unique
+        saved = Checkpoint(sum(current), data=frame)
+        values = array(initial)
+        cached = index(values, copy=False)
+        frame.index = cached
+        assert not cached.is_unique
+        assert cached.get_loc(4) == initial.index(4)
+        for position, value in enumerate(current):
+            values[position] = value
+        if cached.tolist() == current:
+            # For duplicate labels a scalar lookup may scan the rows and
+            # succeed even when the vectorized lookup still has an old key.
+            active = cast("_IndexMap", vars(cached)["_cache"]["_engine"])
+            fresh = cast("_IndexMap", vars(valid)["_cache"]["_engine"])
+            positions = active.get_indexer(fresh.values).tolist()
+            expected = fresh.get_indexer(fresh.values).tolist()
+            if positions != expected or len(active.mapping) != len(fresh.mapping):
+                with pytest.raises(StaleResultError, match="input"):
+                    _ = saved.read(data=frame)
+                with pytest.raises(TypeError):
+                    _ = Checkpoint(sum(current), data=frame)
+        frame.index = index(current)
+        assert saved.read(data=frame) == sum(current)
+
+    @pytest.mark.parametrize("attribute", ["is_unique", "is_monotonic_increasing", "hasnans"])
+    def test_index_properties_must_match_the_current_labels(attribute: str) -> None:
+        pandas = importlib.import_module("pandas")
+        table = cast("_TableConstructor", pandas.DataFrame)
+        index = cast("Callable[..., _LookupIndex]", pandas.Index)
+        array = cast("Callable[..., _TextBuffer]", importlib.import_module("numpy").array)
+        first = {"is_unique": 2.0, "is_monotonic_increasing": 3.0, "hasnans": math.nan}
+        labels = [1.0, 2.0]
+        frame = table({"amount": [1, 2]})
+        frame.index = index(labels)
+
+        def observed(labels: object) -> bool:
+            current = cast("_LookupIndex", labels)
+            if attribute == "is_unique":
+                return current.is_unique
+            if attribute == "hasnans":
+                return current.hasnans
+            return current.is_monotonic_increasing
+
+        previous = observed(frame.index)
+        saved = Checkpoint(previous, data=frame)
+        values = array([first[attribute], 2.0])
+        other = index(values, copy=False)
+        frame.index = other
+        assert observed(other) != previous
+        values[0] = labels[0]
+        if other.tolist() == labels and observed(other) != previous:
+            with pytest.raises(StaleResultError, match="input"):
+                _ = saved.read(data=frame)
+            with pytest.raises(TypeError):
+                _ = Checkpoint(previous, data=frame)
+        frame.index = index(labels)
+        assert saved.read(data=frame) == observed(frame.index)
 
     # Exercise real named views when running in an analyst's kernel.
     # The controller itself deliberately has no pandas dependency.

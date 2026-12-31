@@ -146,16 +146,16 @@
         "sha256": "3558b8416119d37e9708fa1990188bcf79fc7e8fd69eb63fd72e2c72922d482d"
       },
       "README.ko.md": {
-        "bytes": 51002,
-        "git": "36a9d9d3dbd3dcc76c1cec1a42a47b9ceaee1c4f",
+        "bytes": 55346,
+        "git": "a49876749f67ddb292f986a58e2d8b18bc9af3f6",
         "mode": "100644",
-        "sha256": "646b0865e60c046e05ada9b0b0b9cb9b2cec28b51d64298f07630d824a15dd43"
+        "sha256": "2bbad2c1cd1eef0e8fb2af53545c3064b517d183d2e3feda68181105f2baa2db"
       },
       "README.md": {
-        "bytes": 43160,
-        "git": "f2d5a4cbffdd3a6199b52f0b86cad817fb70ea01",
+        "bytes": 46491,
+        "git": "4bb7f4635ac6f01159cd387d90bd83f5db3b603f",
         "mode": "100644",
-        "sha256": "56d292db2e3da3b545df77c82defcda51ea893b8e517f0e9bb89016ba30d5d51"
+        "sha256": "cdbd1e1f3233808dd20da5b387d982f4416f9df6102852ce5795b885b58da7ed"
       },
       "VERIFICATION.ko.md": {
         "bytes": 11420,
@@ -254,16 +254,16 @@
         "sha256": "7ed93ebf66cbb06e4a968333984eb4c4494feca5c1391f1e4a547403c3ddde88"
       },
       "src/jupyter_live_mcp/_cell_completion.py": {
-        "bytes": 11440,
-        "git": "2103df55ed220932208ed9d4a752c4bc76a3673f",
+        "bytes": 11781,
+        "git": "c93e15c525f11e029264ec57fcaf65feeb87e355",
         "mode": "100644",
-        "sha256": "f226fd226cceb45d70406f3c2a16b83890f01facdfad06b449afba3b7a9c467e"
+        "sha256": "f07f0a2e05a7fe99552d23c503a1ab854d13838cffa78397461fb5619ce27a5b"
       },
       "src/jupyter_live_mcp/_document_runtime_types.py": {
-        "bytes": 5811,
-        "git": "3ae22e2c37de781f08a53c8ab145a6ded76ced93",
+        "bytes": 5945,
+        "git": "5a7c19a55bacde091a60b505cd968bd7e728e30c",
         "mode": "100644",
-        "sha256": "53a4816d23c26fa6041f24ff8aa70515aa14e43f937717169c917a228efd8d94"
+        "sha256": "e151939384eb5c0077dce8faa6afd30e4945a10358c334106d576c240f4203bd"
       },
       "src/jupyter_live_mcp/backend.py": {
         "bytes": 24041,
@@ -278,16 +278,16 @@
         "sha256": "d540df20717a56d8c3841693d95128fb4dfcfeee7c50e3c1c4bfa2b40a038991"
       },
       "src/jupyter_live_mcp/collaboration.py": {
-        "bytes": 13698,
-        "git": "7d5c99d15395344d90e87125f13ec0932fea5fd9",
+        "bytes": 14790,
+        "git": "c9ed5530d9c8143e3331ebb0d7d830e915509db2",
         "mode": "100644",
-        "sha256": "4a68f2aff4143ae160540b29a17926756f63ae4fa109106924cf5bf1bdf960a1"
+        "sha256": "d656ff029caef9cad1e5cee6c33e3ad34c3a20e307641120587f5ec5fcc8201e"
       },
       "src/jupyter_live_mcp/controller.py": {
-        "bytes": 77606,
-        "git": "d2e1f160abe512d5204d895cecc665e2cb22aec1",
+        "bytes": 78253,
+        "git": "97397d2f8d8603e196ef5b0cff9368f682209674",
         "mode": "100644",
-        "sha256": "bd5c2a382f3964e266ea913d51eef4e8c4545749e72713c0d06486deda83e24b"
+        "sha256": "8b0f6273f91316fd6ef09746854eb22dff7169283537bd31750b27a42cedb22d"
       },
       "src/jupyter_live_mcp/daemon_control.py": {
         "bytes": 17063,
@@ -302,28 +302,28 @@
         "sha256": "d6bd99dfa0fa62612433f7d27dba609d3e08341f862ddf3cd436a50c4a51299b"
       },
       "src/jupyter_live_mcp/document_profile.py": {
-        "bytes": 16822,
-        "git": "9bbf4b4115b55363674cbd3f6ff4e7e45d0aa1bd",
+        "bytes": 17690,
+        "git": "2c45f34d1e675564f3ed7432bf130d1cdfc268f3",
         "mode": "100644",
-        "sha256": "ea706d8d6b68d9c33063de08e40f851928800196f97d4ba70e5658b618b55c6c"
+        "sha256": "a1ff27afe7bc9a04df72f982e4cdfaedd71af4762eae6cc040502ac622e214a4"
       },
       "src/jupyter_live_mcp/document_provenance.py": {
-        "bytes": 23577,
-        "git": "a23f82bf6f7e03dbd3b73fad2b1aae21e97ced9d",
+        "bytes": 50424,
+        "git": "105775fba6c76d68c4fef611917c364c9076f36c",
         "mode": "100644",
-        "sha256": "6791074dbd2568c5b7d25626db3dea5d1c8bc9ab803a0b35425471670d0120db"
+        "sha256": "dc9f4e97cebb1d64f7ccc209ae4f5deac869643e0afa8d0250754bae4bd022ce"
       },
       "src/jupyter_live_mcp/document_recovery.py": {
-        "bytes": 47555,
-        "git": "bd85b5b9b1982b92d19ec2b7e9175790637e69bc",
+        "bytes": 51255,
+        "git": "f1da8e206ea9e85ee53c386efa4dfc8f677c4127",
         "mode": "100644",
-        "sha256": "46a154363bafc67db61918e6c72ab5269b003d97c04aaa47d1af434edbf621c3"
+        "sha256": "f9bcbc5f4e7829fccffc7a4aa094351bb27934ba6a18e1bbfd36304386d5e4b4"
       },
       "src/jupyter_live_mcp/document_server_runtime.py": {
-        "bytes": 49100,
-        "git": "2f3fd8c06d24296146c80957ce0bf66cd80841ff",
+        "bytes": 55972,
+        "git": "f1fb264a716b2bc068ea3925e763324270b95727",
         "mode": "100644",
-        "sha256": "5c496298561dff5229abc1df131c2b491f9e1578a265dc9e6052d04e90b60462"
+        "sha256": "2ab1bd4f20a07f0c708a224583858c06dd41ae0fef78a22d2f7da2b70a3ff6cc"
       },
       "src/jupyter_live_mcp/environment_models.py": {
         "bytes": 1328,
@@ -338,10 +338,10 @@
         "sha256": "5bdb97e750f5dfad35e627cc765d3247b8d984522bbaa634972c67dc25ccd2ac"
       },
       "src/jupyter_live_mcp/execution_ledger.py": {
-        "bytes": 26758,
-        "git": "f5b34719f531f1d532ba89fa2febba9a3ab0385d",
+        "bytes": 32389,
+        "git": "994bf38b3b1aec239bf78f3b19b93d23cf8cd45c",
         "mode": "100644",
-        "sha256": "9fbf6326ea1b520511471ebf45c2ed241c7a3d792e9e145dcbc7dca2e9a56d68"
+        "sha256": "8b2f7583d33f11a1bb5d905db684738b3d7de6665e03e50026612fe8e15ec01d"
       },
       "src/jupyter_live_mcp/http_client.py": {
         "bytes": 1178,
@@ -410,10 +410,10 @@
         "sha256": "9227d2849886886134b4f31841e5c7cebd0208c24c1f8f2506e098eaafe40e07"
       },
       "src/jupyter_live_mcp/tool_journal.py": {
-        "bytes": 10920,
-        "git": "0af4737cd04de455ffc25b65a297aa02ddc5d982",
+        "bytes": 11000,
+        "git": "3433300e990553c252ed90ae22ad883172bda5c8",
         "mode": "100644",
-        "sha256": "644805491d3baf5ca43035049264bcb8b43c937bc75cb5dfdc38cadc87de59a1"
+        "sha256": "aec0c3160ccf0ecbfd7f5f83802db942141d9e985114e9a97b8362bec65fb790"
       },
       "src/jupyter_live_mcp/tool_models.py": {
         "bytes": 3096,
@@ -452,16 +452,16 @@
         "sha256": "7d341bea6cd4c2c9cfdd198c8d30eadb6c887d19edd0986d1576613757df12bc"
       },
       "tests/test_collaboration.py": {
-        "bytes": 7116,
-        "git": "bb46a35ed78c628821d1e6e706d3868adb70d4c5",
+        "bytes": 13191,
+        "git": "86ee8d814f0387180d1310bf02e63aee38e01a38",
         "mode": "100644",
-        "sha256": "e4480010d3b6d98619a9b4cb88762d702c44f35f2e0625980b90da17d09da731"
+        "sha256": "9fcb2e1fe075ddca957755d49c107e976a9587a92a99b9c5df54e5b2f71a21ba"
       },
       "tests/test_combined_cell.py": {
-        "bytes": 18428,
-        "git": "52f531c6eca8c9c0b08f8bc8adabbfdd3f39bfd9",
+        "bytes": 23371,
+        "git": "167e69b6b676f9ffa7e8902fa21abeb366471f88",
         "mode": "100644",
-        "sha256": "823593796e81c42aeed59ca140961d208374fe39f2a7b97390a2abe2254ee56e"
+        "sha256": "e415b24bf4ec282a1d83d2c763e16d4052f52b39b1f708a10c2e933b74923fcd"
       },
       "tests/test_continuity_integration.py": {
         "bytes": 55494,
@@ -476,10 +476,10 @@
         "sha256": "8ca2034f772e0e3eadad8cf5b9dd81c52c6d5e21bdc37454cf2ca32deabd0b0b"
       },
       "tests/test_document_binding.py": {
-        "bytes": 58261,
-        "git": "1298f640575d0008c1e9d88eee82815ce3dc90bc",
+        "bytes": 61772,
+        "git": "9facf8e8c5b8fc79320155f9236b8f501ca3765e",
         "mode": "100644",
-        "sha256": "17a79d027481e64978b5d8eeb26759800792a60d37c0f781b331689c675d7363"
+        "sha256": "062a50728a81c4ca632334b63c73e0c590205827b122fa8d5fbcb448b8639da1"
       },
       "tests/test_document_profile_runtime.py": {
         "bytes": 32698,
@@ -488,10 +488,10 @@
         "sha256": "2535b2f796defd8ac32f918a3954c0b50ac086579ca18e332c6b822b0465b6c7"
       },
       "tests/test_document_provenance.py": {
-        "bytes": 19109,
-        "git": "d02d685239a0432dbbe996c3a0db81a27493da64",
+        "bytes": 66082,
+        "git": "37f1b585dc08420467faa35760291f1293a14fe9",
         "mode": "100644",
-        "sha256": "c4d8b1c7e07031316de24236e43dd224cb67a0ab6d911657364ba55d74329814"
+        "sha256": "e93dd4d1813e607f5f6aa9b87ebcdc07132a3098fa0b93b781b76d0359ae5e23"
       },
       "tests/test_document_recovery.py": {
         "bytes": 74301,
@@ -500,10 +500,10 @@
         "sha256": "f91092fc7de61345504a9f61bbfe8201552368dd369166f7c41a8cedc06fc7e5"
       },
       "tests/test_document_source_chain.py": {
-        "bytes": 40432,
-        "git": "b97e6e88e11dec096f7a40412d7cdbede81f4ea7",
+        "bytes": 50452,
+        "git": "82b347ef5a565214f37e1536f173a5a493c6c08c",
         "mode": "100644",
-        "sha256": "62ec6ba347fcbc9b877d6f80245c4565c0beadd471c8a4e41b8be766b343f898"
+        "sha256": "24fe132c52da18aacf1fb28780079e4dc7dee39b3ec511485fded4eb1f465818"
       },
       "tests/test_environments.py": {
         "bytes": 10159,
@@ -572,10 +572,10 @@
         "sha256": "fc85a47978ebbc062eab0802f341e36e468ee1cd5ee080e0e5b6f9747d5774b4"
       },
       "tests/test_tool_journal.py": {
-        "bytes": 26283,
-        "git": "8c2dabd59dbbdb6a0279f95a39450038de0a1c8f",
+        "bytes": 45102,
+        "git": "6d514e7c846c3e1774975e2dae6bc6fa079b38ea",
         "mode": "100644",
-        "sha256": "e398d676a4bde616485486d57bb7a49e85fe23332ed4a0a768137eb03d177f7f"
+        "sha256": "02d5c709451ac33ca6591c9af10f3f7cee5ab7359dfce60436c6d3f475890d50"
       },
       "tests/test_tool_notifications.py": {
         "bytes": 84376,
@@ -590,8 +590,8 @@
         "sha256": "a9a87fe8874777415340bfa6b08492be4ce3c2b18362d653f2ca3df20b19cef4"
       }
     },
-    "source": "0a8f30e848101af9f674a1b5fda24e3254b5f174",
-    "tree": "e5690a5b7d2940179bfc8266bacfc7d26ef7e508"
+    "source": "3d529b89b307c80ffcf49800399092371e14056c",
+    "tree": "9a5f765635317cf8fe81994f21cd7b690b694699"
   },
   "candidate": {
     "files": {
@@ -740,16 +740,16 @@
         "sha256": "3558b8416119d37e9708fa1990188bcf79fc7e8fd69eb63fd72e2c72922d482d"
       },
       "README.ko.md": {
-        "bytes": 59090,
-        "git": "6d04d8f3ec6d93990c4cd2f19d2737f307624246",
+        "bytes": 60183,
+        "git": "e841642069d2f643849bfe2bc6de0841e40cb5d5",
         "mode": "100644",
-        "sha256": "35a246e0a9a61f316b45250c5761563fa8e5947400a196e026878d3c2ea0755a"
+        "sha256": "b4f319b030de737a587a59220071d99f8d1d97f6c2aec785fedbac2b8bb66374"
       },
       "README.md": {
-        "bytes": 49749,
-        "git": "1480b39a9941605b8bea281b3310078df2aa0814",
+        "bytes": 50525,
+        "git": "d272e9ad0a3921e42704e7999ace7077dd1cf1f1",
         "mode": "100644",
-        "sha256": "af9342e8423e2f7c797c6ed83b2754f70d9e8a7f20a4796099220a7e93e59396"
+        "sha256": "b24f160b004c91384168743fe06ef071431043198268e832822cde4e40f8b4da"
       },
       "VERIFICATION.ko.md": {
         "bytes": 11420,
@@ -860,10 +860,10 @@
         "sha256": "e151939384eb5c0077dce8faa6afd30e4945a10358c334106d576c240f4203bd"
       },
       "src/jupyter_live_mcp/analysis.py": {
-        "bytes": 31371,
-        "git": "a430430f1960a4ccd4d174430e5594aad5f9c817",
+        "bytes": 35490,
+        "git": "155be34f7df57e1fe089c0b31fd08cd82f5f71f2",
         "mode": "100644",
-        "sha256": "6aacdf23170ee5acdf43dac65140e93b67aa51629ecd514a73a3a80c33cc3e39"
+        "sha256": "536029ff262a2c4bbdc6a8bbac96d0dac818bed4dc79f5fcc4ee7d4a82c7f004"
       },
       "src/jupyter_live_mcp/backend.py": {
         "bytes": 24041,
@@ -1034,10 +1034,10 @@
         "sha256": "d7e4b9c99db067f2214ace8960d229c094374d7c72b4797f226e8caab48e1c41"
       },
       "tests/test_analysis.py": {
-        "bytes": 24758,
-        "git": "f3250fb9602e73a12478a238ebf6e8f27a7151f6",
+        "bytes": 38045,
+        "git": "6e93229ffb0a171f1beb73610667dc939a6036bc",
         "mode": "100644",
-        "sha256": "86ffc3c44cb88edcee5cf93e9ca8ddbf3cacd7f0efdaf2685762d1f791282fd4"
+        "sha256": "5f277f964c6cc1fad87b26f9ba6a5c5658b8cc12371d7a3170089516a63ee457"
       },
       "tests/test_automatic_lifecycle.py": {
         "bytes": 70453,
@@ -1196,12 +1196,12 @@
         "sha256": "a9a87fe8874777415340bfa6b08492be4ce3c2b18362d653f2ca3df20b19cef4"
       }
     },
-    "source": "4c10ce821642068464feff557dabab25aba2fd40",
-    "tree": "2aa8ca27d42c1018d0923bd1273f4491ff7d9806"
+    "source": "0d84db4c4233b48090a3e9aaae0549fd940fb43f",
+    "tree": "b50651f0e27f18548c39d720120a2d5af106c145"
   },
   "diagnostics": {
     ".github/workflows/analyst-win-validation.yml": "36bdd8c994df73e192460e3edfc9131225a2c807cc7aa0cd4cdd3dcec37449d7",
-    "ci/analyst-win/runner.py": "cceb94bfe21a20507ce41e0b355a31833d51dab02b4596607f38c7efde4d5b38",
+    "ci/analyst-win/runner.py": "a2cd184d5964af70a333154d7ebb27a833bea6f3f96d98ef45b9c47f2830dbab",
     "ci/analyst-win/smoke.py": "d01ad7d64b49635f9e105ea5378355c7e55f410109ab56b9cd46e280e4a0fdcd",
     "ci/analyst-win/windows-extra.txt": "7241cad06fbcf1d09a5dc759f48969195d6fc875f73a04a9d78c84980985ae03"
   }

@@ -14,8 +14,14 @@ import zipfile
 from pathlib import Path, PurePosixPath
 
 REPO = Path(__file__).resolve().parents[2]
-BASE = "0a8f30e848101af9f674a1b5fda24e3254b5f174"
-BASE_TREE = "e5690a5b7d2940179bfc8266bacfc7d26ef7e508"
+FIRST = "0a8f30e848101af9f674a1b5fda24e3254b5f174"
+PREVIOUS = "c15574888c960baeffb70d8f487c3bb3d8e681d1"
+PREVIOUS_TREE = "cc9d506a2e2a156da2f58bf243e95f10f580b4a8"
+BASE = "3d529b89b307c80ffcf49800399092371e14056c"
+PRODUCT = "0d84db4c4233b48090a3e9aaae0549fd940fb43f"
+PRODUCT_TREE = "b50651f0e27f18548c39d720120a2d5af106c145"
+PANDAS_LOCK = 'numpy==2.2.6 --hash=sha256:c1f9540be57940698ed329904db803cf7a402f3fc200bfe599334c9bd84a40b2\npandas==2.3.3 --hash=sha256:a16dcec078a01eeef8ee61bf64074b4e524a2a3f4b3be9326420cabe59c4778b\npython-dateutil==4.0.0 --hash=sha256:a5e246f79eb80475e691bf93862cead98decd8a498cf53ba0516fcdc0f50dc1c\nsix==1.17.0 --hash=sha256:4721f391ed90541fddacab5acf947aa0d3dc7d27b2e1e8eda2be8970586c3274\npytz==2026.6 --hash=sha256:7fed3fee8fd6bd4a2b7b75a8d56021d0624127bf69bd5691f115db929ac570b3\ntzdata==2026.6 --hash=sha256:0a10eec6e13ef16b627fabed9a5f2ba61a62b1c67f327305f4e7e412a70b4aec\n'
+BASE_TREE = "9a5f765635317cf8fe81994f21cd7b690b694699"
 WORKFLOW = ".github/workflows/analyst-win-validation.yml"
 SUB = "ci/analyst-win/"
 MANIFEST = SUB + "manifest.json"
@@ -92,8 +98,13 @@ def tree_id(files):
 def verify():
     head = git(REPO, "rev-parse", "HEAD").decode().strip()
     require(head == os.environ.get("GITHUB_SHA", head), "not the requested head")
-    git(REPO, "merge-base", "--is-ancestor", BASE, head)
-    require(git(REPO, "show", "-s", "--format=%P", head).decode().strip() == BASE,
+    git(REPO, "merge-base", "--is-ancestor", FIRST, BASE)
+    git(REPO, "merge-base", "--is-ancestor", PREVIOUS, head)
+    require(git(REPO, "show", "-s", "--format=%P", PREVIOUS).decode().strip() == FIRST,
+            "wrong first diagnostic parent")
+    require(git(REPO, "rev-parse", PREVIOUS + "^{tree}").decode().strip() == PREVIOUS_TREE,
+            "wrong first diagnostic tree")
+    require(git(REPO, "show", "-s", "--format=%P", head).decode().strip() == PREVIOUS,
             "wrong diagnostic parent")
     current, payload = inventory(REPO, head)
     baseline, original = inventory(REPO, BASE)
@@ -106,6 +117,8 @@ def verify():
                 "trial checkout mismatch")
     candidate = spec["candidate"]
     require(re.fullmatch("[0-9a-f]{40}", candidate["source"]), "bad candidate id")
+    require(candidate["source"] == PRODUCT and candidate["tree"] == PRODUCT_TREE,
+            "wrong product revision")
     require(current["files"] == candidate["files"], "candidate file mismatch")
     require(tree_id(current["files"]) == candidate["tree"], "candidate tree mismatch")
     DATA.update(diagnostic_commit=head, diagnostic_tree=current["tree"],
@@ -288,9 +301,9 @@ def exercise(folder, baseline, candidate):
     analysis = run([test, "-I", "-B", "-m", "pytest", "-q", "-p", "no:cacheprovider",
                     "--import-mode=prepend", root / "tests/test_analysis.py"],
                    where, env=env, timeout=240)
-    require(re.search(r"\b23 passed\b", analysis) and not re.search(r"\d+ (?:skipped|xfailed)", analysis),
+    require(re.search(r"\b25 passed\b", analysis) and not re.search(r"\d+ (?:skipped|xfailed)", analysis),
             "portable analysis tests missing")
-    stage("passed analysis tests", count=23)
+    stage("passed analysis tests", count=25)
     stage("installed tool inventory notification regression")
     notices = run([test, "-I", "-B", "-m", "pytest", "-q", "-p", "no:cacheprovider",
                    "--import-mode=prepend",
@@ -299,6 +312,25 @@ def exercise(folder, baseline, candidate):
     require(re.search(r"\b4 passed\b", notices) and not re.search(r"\d+ (?:skipped|xfailed)", notices),
             "notification regression cases missing")
     stage("passed inventory notification regression", count=4)
+    lock = folder / "pandas-lock.txt"
+    lock.write_bytes(PANDAS_LOCK.encode("ascii"))
+    stage("hash-locked pandas test dependencies", lock=digest(lock.read_bytes()))
+    run(["uv", "pip", "install", "--strict", "--require-hashes", "--only-binary", ":all:",
+         "--python", test, "-r", lock], folder, timeout=480)
+    stage("check pandas environment")
+    run(["uv", "pip", "check", "--python", test], folder)
+    stage("confirm installed pandas")
+    versions = json.loads(run([test, "-I", "-B", "-c",
+        "import pandas,numpy,json;print(json.dumps([pandas.__version__,numpy.__version__]))"],
+        where, env=env, timeout=180))
+    require(versions == ["2.3.3", "2.2.6"], "wrong pandas test packages")
+    stage("pandas installed analysis tests")
+    suite = run([test, "-I", "-B", "-m", "pytest", "-q", "-p", "no:cacheprovider",
+                 "--import-mode=prepend", root / "tests/test_analysis.py"],
+                where, env=env, timeout=300)
+    require(re.search(r"\b87 passed\b", suite) and not re.search(r"\d+ (?:skipped|xfailed)", suite),
+            "pandas analysis tests missing")
+    stage("passed pandas analysis tests", count=87, versions=versions)
 
 
 

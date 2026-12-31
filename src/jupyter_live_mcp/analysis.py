@@ -7,6 +7,7 @@ No implicit code execution, disk cache, pickle, or pandas dependency for the con
 
 from __future__ import annotations
 
+import cmath
 import hashlib
 import json
 import math
@@ -19,13 +20,14 @@ from itertools import chain, islice
 from typing import TYPE_CHECKING, Final, Generic, TypeVar, cast, final
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Iterator, Sized
     from types import ModuleType
     from typing import Protocol, TypeAlias
 
-    _MissingGroups: TypeAlias = dict[int, tuple[object, int]]
+    _ReferenceGroups: TypeAlias = dict[int, tuple[object, int]]
 
     class _DType(Protocol):
+        byteorder: str
         kind: str
         str: str
         itemsize: int
@@ -38,6 +40,7 @@ if TYPE_CHECKING:
         def tobytes(self) -> bytes: ...
 
     class _ArrayFlags(Protocol):
+        aligned: bool
         c_contiguous: bool
         f_contiguous: bool
         writeable: bool
@@ -64,6 +67,16 @@ if TYPE_CHECKING:
         def isnan(self, _value: object, /) -> bool: ...
         def isnat(self, _value: object, /) -> bool: ...
 
+    class _Lookup(Protocol):
+        values: _Array
+        mapping: Sized
+        is_mapping_populated: bool
+        is_monotonic_increasing: bool
+        is_monotonic_decreasing: bool
+        is_unique: bool
+
+        def get_indexer(self, values: _Array) -> _Array: ...
+
     class _Axis(Protocol):
         array: object
         name: object
@@ -73,6 +86,8 @@ if TYPE_CHECKING:
         stop: int
 
         def get_loc(self, key: object) -> object: ...
+        def copy(self, *, deep: bool) -> _Axis: ...
+        def isna(self) -> _Array: ...
         def __getitem__(self, position: int) -> object: ...
 
         def to_numpy(self, *, na_value: object = ...) -> _Array: ...
@@ -125,6 +140,8 @@ if TYPE_CHECKING:
 
 
 _Result = TypeVar("_Result")
+# The default JSON decoder shares a single NaN across separate documents.
+_JSON_NAN: Final = cast("float", json.loads("NaN"))
 _MAX_DEPTH: Final = 32
 _CHUNK: Final = 1024 * 1024
 _MAX_WORKERS: Final = 4
@@ -188,12 +205,12 @@ def _rows(array: _Array, total: int) -> Iterator[_Array]:
 
 @final
 class _Fingerprint:
-    """Encode value types, sizes, order, boundaries and missing-value groups."""
+    """Encode value types, sizes, order, boundaries and shared references."""
 
-    def __init__(self, missing: _MissingGroups | None = None) -> None:
+    def __init__(self, groups: _ReferenceGroups | None = None) -> None:
         self._hash = hashlib.sha256()
         self._blocks: list[Iterator[memoryview | _Array]] = []
-        self._missing: _MissingGroups = {} if missing is None else missing
+        self._references: _ReferenceGroups = {} if groups is None else groups
         self._pandas = sys.modules.get("pandas")
         self._numpy = sys.modules.get("numpy")
 
@@ -212,10 +229,21 @@ class _Fingerprint:
         if value is math.nan:  # noqa: PLW0177 - identity determines dictionary key lookup
             self._put(b"r", b"math")
             return
+        if value is cmath.nan:
+            self._put(b"r", b"cmath")
+            return
+        if value is _JSON_NAN:
+            self._put(b"r", b"json")
+            return
         if value is getattr(self._numpy, "nan", None):
             self._put(b"r", b"numpy")
             return
-        _, group = self._missing.setdefault(id(value), (value, len(self._missing)))
+        self._reference(value)
+
+    def _reference(self, value: object) -> None:
+        # List membership and counting can skip elementwise equality for the
+        # same object. Number explicit arrays and tables, never internal views.
+        _, group = self._references.setdefault(id(value), (value, len(self._references)))
         self._put(b"r", group.to_bytes(8))
 
     def _contiguous(self, data: memoryview) -> None:
@@ -329,7 +357,20 @@ class _Fingerprint:
             raise TypeError(_UNSUPPORTED)
         self._put(b"A", dtype.str.encode("ascii"))
         # Even equal-valued arrays can reduce in a different floating point order.
-        layout = dtype.num, array.shape, array.strides, array.flags.writeable
+        # Slicing a packed field or viewing bytes as float64 can change
+        # the reduction order. Preserve the alignment of every such view
+        # without recording a memory address. Eight bytes covers the
+        # native alignment of the supported real and complex components.
+        start, _ = cast("tuple[int, bool]", array.__array_interface__["data"])
+        alignment = array.flags.aligned, start % 8
+        layout = (
+            dtype.num,
+            dtype.byteorder,
+            array.shape,
+            array.strides,
+            array.flags.writeable,
+            alignment,
+        )
         self._put(b"S", json.dumps(layout).encode())
         if dtype.kind == "O":
             # Only scalar strings and the declared sentinel in a text column.
@@ -453,6 +494,54 @@ class _Fingerprint:
             if not numpy.array_equal(values[start : start + count], labels):
                 raise _InconsistentTableError(_UNSUPPORTED)
 
+    def _check_lookup(self, current: _Lookup, fresh: _Lookup) -> None:
+        # A lookup can cache sortedness even without building a mapping.
+        if (
+            current is fresh
+            or type(current) is not type(fresh)
+            or current.is_monotonic_increasing != fresh.is_monotonic_increasing
+            or current.is_monotonic_decreasing != fresh.is_monotonic_decreasing
+        ):
+            raise _InconsistentTableError(_UNSUPPORTED)
+        if not current.is_mapping_populated:
+            return
+        # Check the positions of every visible label. With duplicates, also
+        # count keys so that obsolete labels cannot survive in the old map.
+        numpy = cast("_Numpy", self._numpy)
+        labels = fresh.values
+        positions = fresh.get_indexer(labels)
+        if (
+            not numpy.array_equal(current.get_indexer(labels), positions)
+            or len(current.mapping) != len(fresh.mapping)
+            or current.is_unique != fresh.is_unique
+        ):
+            raise _InconsistentTableError(_UNSUPPORTED)
+
+    def _check_index(self, axis: _Axis) -> None:
+        # Index construction may share storage with the caller. A later write
+        # through that array can leave .loc and isna() out of sync with labels.
+        cache = cast("dict[str, object] | None", vars(axis).get("_cache"))
+        if cache is None:
+            raise TypeError(_UNSUPPORTED)
+        properties = ("hasnans", "inferred_type", "is_unique")
+        if not any(k in cache for k in (*properties, "_isnan", "_engine")):
+            return
+        try:
+            fresh = axis.copy(deep=True)
+            if any(cache[k] != getattr(fresh, k) for k in properties if k in cache):
+                raise _InconsistentTableError(_UNSUPPORTED)
+            if "_isnan" in cache and not cast("_Numpy", self._numpy).array_equal(
+                cast("_Array", cache["_isnan"]), fresh.isna()
+            ):
+                raise _InconsistentTableError(_UNSUPPORTED)
+            if "_engine" in cache:
+                self._check_lookup(
+                    cast("_Lookup", cache["_engine"]),
+                    cast("_Lookup", getattr(fresh, "_engine", None)),
+                )
+        except (AttributeError, KeyError, ValueError) as exc:
+            raise _InconsistentTableError(_UNSUPPORTED) from exc
+
     def _axis(self, axis: _Axis, depth: int) -> None:
         if type(axis) is getattr(self._pandas, "RangeIndex", None):
             self._check_range(axis)
@@ -464,6 +553,8 @@ class _Fingerprint:
         else:
             raise TypeError(_UNSUPPORTED)
         self.add(axis.name, depth + 1)
+        if type(axis) is getattr(self._pandas, "Index", None):
+            self._check_index(axis)
 
     def _check_labels(self, current: _Frame, selected: _Frame, label: object) -> None:
         if (
@@ -487,8 +578,8 @@ class _Fingerprint:
             # their complete labels, including type, name, range and layout.
             # The table and its named column must also agree on missing
             # keys. Numbering the two axes separately hides detached NaNs.
-            missing: _MissingGroups = {}
-            left, right = _Fingerprint(missing), _Fingerprint(missing)
+            groups: _ReferenceGroups = {}
+            left, right = _Fingerprint(groups), _Fingerprint(groups)
             left._axis(current.index, 0)
             right._axis(selected.index, 0)
             if left.digest() != right.digest():
@@ -521,8 +612,10 @@ class _Fingerprint:
             left.shape != right.shape
             or left.dtype != right.dtype
             or left.dtype.num != right.dtype.num
+            or left.dtype.byteorder != right.dtype.byteorder
             or right.dtype.metadata is not None
             or left.strides != right.strides
+            or left.flags.aligned != right.flags.aligned
             or left.__array_interface__["data"] != right.__array_interface__["data"]
         ):
             raise _InconsistentTableError(_UNSUPPORTED)
@@ -600,6 +693,7 @@ class _Fingerprint:
 
     def _table(self, value: object, depth: int) -> None:
         if type(value) is getattr(self._numpy, "ndarray", None):
+            self._reference(value)
             self._array(cast("_Array", value))
             return
         if self._numpy is not None and any(
@@ -610,6 +704,7 @@ class _Fingerprint:
         table = type(value) is getattr(self._pandas, "DataFrame", None)
         if not table and type(value) is not getattr(self._pandas, "Series", None):
             raise TypeError(_UNSUPPORTED)
+        self._reference(value)
         frame = cast("_Frame", value)
         # Getting a column from a DataFrame can copy arbitrary values in attrs.
         if frame.attrs:
@@ -680,15 +775,15 @@ class _Fingerprint:
         return self._hash.digest()
 
 
-def _signature(value: object, missing: _MissingGroups | None = None) -> bytes:
-    fingerprint = _Fingerprint(missing)
+def _signature(value: object, groups: _ReferenceGroups | None = None) -> bytes:
+    fingerprint = _Fingerprint(groups)
     fingerprint.add(value)
     return fingerprint.digest()
 
 
-def _matches(value: object, expected: bytes, missing: _MissingGroups) -> bool:
+def _matches(value: object, expected: bytes, groups: _ReferenceGroups) -> bool:
     try:
-        return _signature(value, missing) == expected
+        return _signature(value, groups) == expected
     except _InconsistentTableError:
         return False
 
@@ -709,20 +804,20 @@ class Checkpoint(Generic[_Result]):
         if not inputs:
             message = "Declare at least one input to the computation."
             raise ValueError(message)
-        # A missing key in the result may refer to one of the input keys.
+        # The result may share an array, table or missing key with an input.
         # Number them together, retaining no input objects between calls.
-        missing: _MissingGroups = {}
-        self._inputs: bytes = _signature(sorted(inputs.items()), missing)
-        self._answer: bytes = _signature(result, missing)
+        groups: _ReferenceGroups = {}
+        self._inputs: bytes = _signature(sorted(inputs.items()), groups)
+        self._answer: bytes = _signature(result, groups)
         self._result: _Result = result
 
     def read(self, /, **inputs: object) -> _Result:
         """Return the verified result or raise. Never run or replay a calculation."""
-        missing: _MissingGroups = {}
-        if not _matches(sorted(inputs.items()), self._inputs, missing):
+        groups: _ReferenceGroups = {}
+        if not _matches(sorted(inputs.items()), self._inputs, groups):
             message = "Analysis inputs changed. Recompute before reusing this result."
             raise StaleResultError(message)
-        if not _matches(self._result, self._answer, missing):
+        if not _matches(self._result, self._answer, groups):
             message = "The saved result changed. Recompute it from the original inputs."
             raise StaleResultError(message)
         return self._result
