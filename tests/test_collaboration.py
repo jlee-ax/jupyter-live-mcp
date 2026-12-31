@@ -3,21 +3,24 @@
 
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast
 
+import httpx2
 import pytest
-from mcp.types import CallToolResult, ImageContent, Tool
+from mcp.types import CallToolResult, ImageContent, TextContent, Tool
 
 from jupyter_live_mcp.backend import reply_tool
 from jupyter_live_mcp.collaboration import Collaboration, revision_schema
-from jupyter_live_mcp.runtime_models import SessionRuntimeError
+from jupyter_live_mcp.document_profile import DOCUMENT_PROFILE
+from jupyter_live_mcp.document_recovery import DocumentRecovery
+from jupyter_live_mcp.runtime_models import SessionInfo, SessionRuntimeError
 
 if TYPE_CHECKING:
     from pydantic import JsonValue
 
     from jupyter_live_mcp.backend import BackendConnection
-    from jupyter_live_mcp.document_recovery import DocumentRecovery
     from jupyter_live_mcp.runtime import SessionManager
 
 
@@ -33,6 +36,7 @@ class _Fixture:
         self.document_observer_ready: bool = True
         self.publication: str = "same"
         self.calls: list[str] = []
+        self.expected_source: str = "once()"
         self.tools: list[Tool] = [
             Tool(name=name, inputSchema={"type": "object", "properties": {}})
             for name in (
@@ -83,7 +87,7 @@ class _Fixture:
     async def call(self, name: str, args: dict[str, JsonValue]) -> CallToolResult:
         assert name == "_jupyter_live_execute_snapshot_v1"
         assert args == {
-            "source": "once()",
+            "source": self.expected_source,
             "alias": "analysis",
             "kernel_id": "verified",
             "seconds": 120,
@@ -189,3 +193,154 @@ async def test_unknown_execution_never_publishes_or_falls_back() -> None:
     finally:
         reply_tool.reset(scope)
     assert client.calls == ["execute_cell", "kernel"]
+
+
+def _snapshot_fixture(mode: str) -> httpx2.Response:
+    reply: dict[str, JsonValue] = {
+        "source": "once()",
+        "revision": "b" * 32,
+        "cell_id": "original",
+        "cell_index": 0,
+    }
+    if mode in {"oversize", "limit"}:
+        reply["source"] = "é" * (256 * 1024) + ("!" if mode == "oversize" else "")
+    elif mode == "surrogate":
+        reply["source"] = "\ud800"
+        return httpx2.Response(
+            200, content=json.dumps(reply).encode(), headers={"content-type": "application/json"}
+        )
+    elif mode == "missing":
+        del reply["cell_id"]
+    elif mode == "index":
+        reply["cell_index"] = 1
+    elif mode == "revision":
+        reply["revision"] = "incomplete"
+    elif mode == "mixed":
+        reply["conflict"] = True
+    return httpx2.Response(200, json=reply)
+
+
+def _document_response(mode: str, request: httpx2.Request) -> httpx2.Response:
+    if mode in {"refused", "unavailable"}:
+        status = 409 if mode == "refused" else 503
+        return httpx2.Response(status, text="private detail")
+    if mode == "type":
+        return httpx2.Response(200, text="private detail")
+    if mode == "encoding":
+        return httpx2.Response(200, json={}, headers={"content-encoding": "other"})
+    if mode in {"array", "conflict"}:
+        return httpx2.Response(200, json=[] if mode == "array" else {"conflict": True})
+    if mode == "malformed":
+        return httpx2.Response(200, headers={"content-type": "application/json"}, content=b"{")
+    if mode == "http":
+        detail = "private detail"
+        raise httpx2.ReadError(detail, request=request)
+    if mode == "timeout":
+        detail = "private detail"
+        raise TimeoutError(detail)
+    return _snapshot_fixture(mode)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("action", "mode"),
+    [
+        ("execute_cell", "timeout"),
+        ("execute_cell", "malformed"),
+        ("execute_cell", "http"),
+        ("execute_cell", "refused"),
+        ("execute_cell", "unavailable"),
+        ("execute_cell", "type"),
+        ("execute_cell", "encoding"),
+        ("execute_cell", "array"),
+        ("execute_cell", "missing"),
+        ("execute_cell", "index"),
+        ("execute_cell", "revision"),
+        ("execute_cell", "mixed"),
+        ("execute_cell", "oversize"),
+        ("execute_cell", "surrogate"),
+        ("execute_cell", "limit"),
+        ("execute_cell", "conflict"),
+        ("execute_cell", "complete"),
+        ("overwrite_cell_source", "timeout"),
+        ("insert_execute_code_cell", "timeout"),
+    ],
+)
+async def test_only_snapshot_loss_confirms_this_call_sent_no_code(
+    monkeypatch: pytest.MonkeyPatch, action: str, mode: str
+) -> None:
+    """Run the real document error mapping before the private kernel handoff."""
+    info = SessionInfo(
+        project=".",
+        python="python",
+        prefix=".",
+        url="http://127.0.0.1:1",
+        state_dir=".",
+        token_file="",
+        kernel_id="k",
+        kernel_name="python",
+        document_profile=DOCUMENT_PROFILE,
+    )
+    runtime = SimpleNamespace(info=info, document_owner="owner", token=action)
+    sent: list[str] = []
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        payload = cast("dict[str, JsonValue]", json.loads(request.content))
+        assert isinstance(payload["op"], str)
+        sent.append(payload["op"])
+        return _document_response(mode, request)
+
+    def transport(url: str, _token: str) -> httpx2.AsyncClient:
+        return httpx2.AsyncClient(base_url=url, transport=httpx2.MockTransport(respond))
+
+    monkeypatch.setattr("jupyter_live_mcp.document_recovery._private_client", transport)
+    fixture = _Fixture()
+    fixture.tools.append(Tool(name="insert_execute_code_cell", inputSchema={"type": "object"}))
+    docs = DocumentRecovery(
+        cast("SessionManager", cast("object", runtime)),
+        cast("BackendConnection", cast("object", fixture)),
+    )
+
+    async def snapshot(
+        name: str, _alias: JsonValue, args: dict[str, JsonValue]
+    ) -> dict[str, JsonValue]:
+        if name == "publish":
+            return await _Fixture.edit_request(fixture, name, _alias, args)
+        fixture.calls.append(name)
+        reply = await docs._request(  # pyright: ignore[reportPrivateUsage]
+            {"op": name, "args": args}, editing=True
+        )
+        assert isinstance(reply, dict)
+        return {**cast("dict[str, JsonValue]", reply), "alias": "analysis"}
+
+    monkeypatch.setattr(fixture, "edit_request", snapshot)
+    if mode == "limit":
+        fixture.expected_source = "é" * (256 * 1024)
+    if action == "execute_cell":
+        scope = reply_tool.set("execute_cell")
+        try:
+            result = await fixture.dispatch(action, cell_index=0, expected_revision="a" * 32)
+        finally:
+            reply_tool.reset(scope)
+        assert result is not None
+        if mode in {"complete", "limit"}:
+            assert not result.isError
+            assert sent == [action]
+            assert fixture.calls == [action, "kernel", "publish"]
+            return
+        assert result.isError
+        assert isinstance(result.content[0], TextContent)
+        body = cast("dict[str, JsonValue]", json.loads(result.content[0].text))
+        if mode == "conflict":
+            assert body["status"] == "EDIT_CONFLICT"
+            assert sent == fixture.calls == [action]
+            return
+        assert body["status"] == "EXECUTION_UNSENT"
+        assert body["executed"] is False
+        assert body["publication"] == "UNSENT"
+        assert result.structuredContent == {**body, "result": result.content[0].text}
+        assert "private detail" not in result.model_dump_json()
+    else:
+        with pytest.raises(SessionRuntimeError, match="Edit outcome is UNKNOWN"):
+            _ = await fixture.dispatch(action, cell_index=0, expected_revision="a" * 32)
+    assert sent == fixture.calls == [action]

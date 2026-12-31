@@ -12,6 +12,7 @@ from mcp.shared.exceptions import McpError
 from mcp.types import CallToolResult, ImageContent, TextContent, Tool
 
 from jupyter_live_mcp.backend import reply_tool
+from jupyter_live_mcp.document_recovery import ExecutionSnapshotError
 from jupyter_live_mcp.runtime_models import SessionRuntimeError
 
 if TYPE_CHECKING:
@@ -220,13 +221,36 @@ class Collaboration:
         if name == "read_notebook" and (args.get("start_index") or args.get("limit")):
             message = "Layout revisions require an unpaginated read. Omit start_index and limit."
             raise SessionRuntimeError(message)
+        return await self._checked_request(backend, name, args, guard=guard)
+
+    async def _checked_request(
+        self,
+        backend: BackendConnection,
+        name: str,
+        args: dict[str, JsonValue],
+        *,
+        guard: SnapshotGuard | None,
+    ) -> CallToolResult:
+        """Obtain a checked snapshot before any kernel or output call."""
         alias = args.pop("notebook_name", None)
         seconds = _execution_limit(name, args)
-        data = (
-            await self._docs.edit_request(name, alias, args)
-            if guard is None
-            else await self._docs.edit_request(name, alias, args, preflight=guard.preflight)
-        )
+        if guard is None:
+            try:
+                data = await self._docs.edit_request(name, alias, args)
+            except ExecutionSnapshotError as exc:
+                if name != "execute_cell":
+                    raise
+                return _reply(
+                    {
+                        "status": "EXECUTION_UNSENT",
+                        "executed": False,
+                        "publication": "UNSENT",
+                        "message": exc.reason,
+                    },
+                    error=True,
+                )
+        else:
+            data = await self._docs.edit_request(name, alias, args, preflight=guard.preflight)
         if data.get("conflict"):
             return _reply({"status": "EDIT_CONFLICT", "message": _CONFLICT}, error=True)
         if name not in _EXEC:
@@ -340,13 +364,15 @@ class Collaboration:
         except (OSError, RuntimeError, ValueError, McpError):
             # An executed result remains valuable even if its target disappeared.
             pass
-        return _reply(
-            {
-                **observed,
-                "publication": state,
-                "cell_id": data["cell_id"],
-                "execution": output,
-                "executed": True,
-            },
-            error=state != "OUTPUT_APPLIED",
-        )
+        result: dict[str, JsonValue] = {
+            **observed,
+            "publication": state,
+            "cell_id": data["cell_id"],
+            "execution": output,
+            "executed": True,
+        }
+        error = state != "OUTPUT_APPLIED"
+        if guard is not None:
+            # Only the enclosing combined call renders this private intermediate.
+            return CallToolResult(content=[], structuredContent=result, isError=error)
+        return _reply(result, error=error)
