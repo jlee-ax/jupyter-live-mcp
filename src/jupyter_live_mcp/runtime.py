@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import importlib.resources
 import json
 import logging
 import os
@@ -510,6 +511,7 @@ class SessionManager:
                         "-f",
                         "{connection_file}",
                     ],
+                    **_analysis_kernel_config(state),
                     "display_name": f"Python ({environment.name})",
                     "language": "python",
                 }
@@ -648,6 +650,22 @@ class SessionManager:
                     else:
                         await self._terminate()
                     await self._clear()
+
+
+def _analysis_kernel_config(state: Path) -> dict[str, dict[str, str]]:
+    """Offer one import in opted-in new kernels without installing or executing it."""
+    if os.environ.get("JLM_EXPERIMENT_ANALYSIS") != "1":
+        return {}
+    folder = state / "analysis"
+    # Jupyter expands environment placeholders. Admit only one literal, absolute path.
+    if not folder.is_absolute() or any(c in str(folder) for c in (os.pathsep, "$")):
+        message = "The selected state path cannot host the optional analysis module."
+        raise SessionRuntimeError(message)
+    folder.mkdir(mode=0o700)
+    module = importlib.resources.files("jupyter_live_mcp").joinpath("analysis.py")
+    with open(folder / "jupyter_live_analysis.py", "xb", opener=_private_opener) as stream:
+        _ = stream.write(module.read_bytes())
+    return {"env": {"PYTHONPATH": str(folder)}}
 
 
 def _private_opener(path: str, flags: int) -> int:

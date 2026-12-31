@@ -183,6 +183,44 @@ If your client understands output references, pass `compact_outputs=true`. After
 
 For large matching outputs, `readback.cells[0].outputs_from_execution=true` refers to `execution.outputs`. If `exceeds_receipt_limit=true`, save the original reply because the receipt cannot restore it in full. There is no atomic rollback or guarantee of kernel acceptance.
 
+### Reuse a checked calculation in the same kernel
+
+For a managed session, enable `JLM_EXPERIMENT_ANALYSIS=1` on the server before starting a new session. The opt-in kernel receives a private module on its Python path. Import it explicitly in the notebook. The example requires pandas in the selected kernel.
+
+```python
+import pandas as pd
+import jupyter_live_analysis as analysis
+
+orders = pd.DataFrame({"customer": [1, 2, 1], "days_ago": [7, 35, 14], "cents": [120, 200, 80]})
+days = 30
+recent = orders.loc[orders.days_ago <= days]
+sales = recent.groupby("customer").cents.sum()
+saved = analysis.Checkpoint(sales, orders=orders, days=days, definition=1)
+```
+
+When the next question changes only the spending threshold, check the inputs and the original aggregate before using it.
+
+```python
+try:
+    verified = saved.read(orders=orders, days=days, definition=1)
+except analysis.StaleResultError:
+    print("Recompute sales from the current orders and criteria.")
+except TypeError:
+    print("Cannot verify these values.")
+else:
+    print(verified[verified >= 200])
+```
+
+Try changing `orders.loc[0, "cents"]` to `150` or setting `days = 10` before the second cell. The check will request a fresh calculation. Supply every dependency and bump `definition` when the calculation changes. The checkpoint holds a reference to the result and fingerprints all declared inputs and the result. A receipt can recover a prior answer even after those values have changed.
+
+Use stable, single-writer data during calculation, capture, validation and use. External state and racing writes cannot be inferred. Restarting the kernel discards the checkpoint. After reloading or replacing the helper, rerun its imports, recalculate from the inputs and make a new checkpoint. Exception classes and the in-memory format can change. Full scans can cost more than cheap calculations. The supported subset includes ordinary Python values, numeric NumPy arrays and simple pandas tables with ordinary indexes. Custom objects, categorical and many extension dtypes, time zones, and attached pandas attributes can prevent verification. The helper never runs the calculation itself. A pandas column can become detached from its table after an in-place Series edit. If a named column disagrees with its position, rebuild a consistent table and recalculate.
+
+A set can count two missing values differently depending on whether they share the same object. For example, two calls to Python's default JSON decoder can return the same NaN. Reloading a saved list can break that link. If your calculation compares keys with a separate missing value, pass that value as an input too.
+
+A list can count two references to the same array differently from two equal-looking copies. The check tracks repeated references to NumPy arrays, Series and DataFrames across the inputs and result. It cannot infer shared storage between distinct views. Recompute if the calculation depends on memory sharing or object identity.
+
+For text columns, use plain strings and `None` in an object column or a pandas string column with Python storage. A missing value and an empty string are different. A reversed slice, a contiguous copy or an array loaded from a different byte offset can change how NumPy adds floating-point numbers. A change in layout or alignment can therefore require recalculation. Pandas can sum identical columns in a different order when they are assembled into separate blocks. A changed block layout can therefore require recalculation. The checker also validates named views retained by pandas. It declines a table if its internal storage cannot be verified. An index exposed as an array must still match its declared range. The check includes date and duration frequencies. Assign a new index when changing labels. Writing to an array shared with an index can make a lookup return the wrong row. Checking cached lookups against the labels takes extra time and memory on large indexes. If they disagree, rebuild the index from the original labels and recompute.
+
 ## Optional persistent controller
 
 The opt-in controller daemon preloads the tool environment across MCP connections and requires POSIX-private state. Direct `serve` remains the default. To choose persistent mode for a new MCP registration, use:
