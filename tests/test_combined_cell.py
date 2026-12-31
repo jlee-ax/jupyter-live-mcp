@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import os
+import uuid
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, cast
 
@@ -19,7 +20,10 @@ from test_tool_notifications import host  # pyright: ignore[reportImplicitRelati
 
 from jupyter_live_mcp._cell_completion import same_json_value
 from jupyter_live_mcp.backend import reply_tool
-from jupyter_live_mcp.controller import Controller
+from jupyter_live_mcp.controller import (
+    Controller,
+    _share_readback,  # pyright: ignore[reportPrivateUsage]
+)
 from jupyter_live_mcp.document_profile import DOCUMENT_CHILD_TOOL, DOCUMENT_PROFILE
 from jupyter_live_mcp.document_recovery import (
     PreparedDocument,
@@ -55,7 +59,7 @@ def anyio_backend() -> str:
 class _Peer:
     """Supply only the selected session and the two private transport boundaries."""
 
-    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, *, state: Path | None = None) -> None:
         self.trace: list[str] = []
         self.fault: str = ""
         self.size: int = 2
@@ -64,12 +68,13 @@ class _Peer:
         self.transport_lost: bool = False
         self.recovered_replies: int = 0
         self.document_owner: str = "owner"
+        self.token: str = uuid.uuid4().hex
         self.epoch: int = 1
         self.info: SessionInfo = SessionInfo(
             project=".",
             prefix=".",
             python="python",
-            state_dir=".",
+            state_dir=str(state) if state else ".",
             token_file="",
             url="http://127.0.0.1",
             kernel_id="k",
@@ -99,6 +104,10 @@ class _Peer:
 
     def listed(self) -> bool:
         return any(t.name == _TOOL for t in self.ctrl.tools())
+
+    def receipt_state(self, path: Path) -> Path:
+        assert str(path) == self.info.state_dir
+        return path
 
     async def tracked_context(self) -> SessionInfo:
         return self.info
@@ -213,7 +222,9 @@ class _Peer:
             ],
         }
 
-    async def run(self, *, follow: bool = True) -> dict[str, JsonValue]:
+    async def run(
+        self, *, follow: bool = True, compact: bool | None = None
+    ) -> dict[str, JsonValue]:
         args: dict[str, JsonValue] = {
             "cell_index": 0,
             "cell_source": "main()",
@@ -222,6 +233,8 @@ class _Peer:
         }
         if follow:
             args["followup_code"] = "check()"
+        if compact is not None:
+            args["compact_outputs"] = compact
         reply = await self.ctrl.call(_TOOL, args)
         data: dict[str, JsonValue] = reply.structuredContent or {}
         assert isinstance(reply.content[0], TextContent)
@@ -378,6 +391,129 @@ async def test_large_numeric_and_boolean_outputs_must_not_share_a_reference(peer
     assert isinstance(outputs, list)
     assert isinstance(outputs[0], dict)
     assert outputs[0]["value"] is True
+
+
+@pytest.mark.anyio
+@pytest.mark.skipif(os.name != "posix", reason="Notebook journal requires private POSIX state")
+async def test_compact_followup_receipt_recovers_the_same_answer_without_repeating(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(_FLAG, "1")
+    client = _Peer(monkeypatch, state=tmp_path)
+    await client.connect("nb")
+    assert client.listed()
+    client.size = 30_000
+    operation = str(uuid.uuid4())
+    request: dict[str, JsonValue] = {
+        "cell_index": 0,
+        "cell_source": "main()",
+        "expected_revision": "a" * 32,
+        "timeout": 30,
+        "followup_code": "check()",
+        "compact_outputs": True,
+        "operation_id": operation,
+    }
+    original = await client.ctrl.call(_TOOL, request)
+    data: dict[str, JsonValue] = original.structuredContent or {}
+    assert not original.isError
+    assert data
+    assert data["status"] == "OK"
+    read, after = data["readback"], data["followup"]
+    assert isinstance(after, dict)
+    assert after["status"] == "OK"
+    assert isinstance(read, dict)
+    assert "revision" not in read
+    cells = read["cells"]
+    assert isinstance(cells, list)
+    assert len(cells) == 1
+    assert isinstance(cells[0], dict)
+    assert cells[0]["outputs_from_execution"] is True
+    assert "outputs" not in cells[0]
+    execution = data["execution"]
+    assert isinstance(execution, dict)
+    assert execution["outputs"] == [{"value": 1, "text": "x" * client.size}]
+    trace = list(client.trace)
+    assert trace.count("main()") == trace.count("check()") == 1
+    replay = await client.ctrl.call(_TOOL, request)
+    assert replay.structuredContent == data
+    assert replay.content == original.content
+    historical = await client.ctrl.call(
+        "read_execution_receipt",
+        {"kind": "notebook", "state_dir": client.info.state_dir, "operation_id": operation},
+    )
+    assert not historical.isError
+    assert isinstance(historical.content[0], TextContent)
+    record = cast("dict[str, JsonValue]", json.loads(historical.content[0].text))
+    assert record["operation_id"] == operation
+    assert record["state"] == "RETURNED"
+    assert record["tool"] == _TOOL
+    assert record["output_omitted"] is False
+    restored = record["response"]
+    assert isinstance(restored, dict)
+    assert restored["structuredContent"] == data
+    assert client.trace == trace
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("flag", [None, False, True])
+async def test_early_reference_only_by_request(peer: _Peer, *, flag: bool | None) -> None:
+    peer.size = 30_000
+    data = await peer.run(follow=False, compact=flag)
+    assert data["status"] == "OK"
+    assert peer.trace.count("main()") == 1
+    assert data["execution"] == {
+        "status": "ok",
+        "execution_count": 1,
+        "outputs": [{"value": 1, "text": "x" * peer.size}],
+    }
+    read = data["readback"]
+    assert isinstance(read, dict)
+    cells = read["cells"]
+    assert isinstance(cells, list)
+    assert isinstance(cells[0], dict)
+    assert read["revision"] == "d" * 32
+    if flag:
+        assert cells[0]["outputs_from_execution"] is True
+        assert "outputs" not in cells[0]
+    else:
+        assert cells[0]["outputs"] == [{"value": 1.0, "text": "x" * peer.size}]
+        assert "outputs_from_execution" not in cells[0]
+
+
+@pytest.mark.anyio
+async def test_compact_never_hides_mismatch_or_failure(peer: _Peer) -> None:
+    peer.fault = "boolean"
+    data = await peer.run(compact=True)
+    assert data["status"] == "READBACK_MISMATCH"
+    assert "outputs_from_execution" not in json.dumps(data)
+    assert "check()" not in peer.trace
+
+
+@pytest.mark.anyio
+async def test_bad_compaction_choice_is_rejected_before_edit(peer: _Peer) -> None:
+    with pytest.raises(SessionRuntimeError, match="Invalid combined request"):
+        _ = await peer.ctrl.call(
+            _TOOL,
+            {
+                "cell_index": 0,
+                "cell_source": "main()",
+                "expected_revision": "a" * 32,
+                "compact_outputs": 1,
+            },
+        )
+    assert not peer.trace
+
+
+def test_signed_zero_in_readback_is_never_silently_replaced() -> None:
+    data: dict[str, JsonValue] = {
+        "publication": "OUTPUT_APPLIED",
+        "cell_id": "one",
+        "execution": {"execution_count": 2, "outputs": [{"data": [0]}]},
+        "readback": {
+            "cells": [{"id": "one", "execution_count": 2.0, "outputs": [{"data": [-0.0]}]}]
+        },
+    }
+    assert _share_readback(data) is data
 
 
 def test_crdt_numeric_readback_preserves_json_value_types() -> None:
