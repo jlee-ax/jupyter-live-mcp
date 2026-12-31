@@ -52,6 +52,7 @@ if TYPE_CHECKING:
         flags: _ArrayFlags
         __array_interface__: dict[str, object]
 
+        def any(self) -> bool: ...
         def copy(self, *, order: str) -> _Array: ...
         def __getitem__(self, item: slice | int) -> _Array: ...
         def transpose(self) -> _Array: ...
@@ -88,6 +89,7 @@ if TYPE_CHECKING:
         def get_loc(self, key: object) -> object: ...
         def copy(self, *, deep: bool) -> _Axis: ...
         def isna(self) -> _Array: ...
+        def __len__(self) -> int: ...
         def __getitem__(self, position: int) -> object: ...
 
         def to_numpy(self, *, na_value: object = ...) -> _Array: ...
@@ -469,6 +471,16 @@ class _Fingerprint:
             raise TypeError(_UNSUPPORTED)
         self._array(values)
 
+    def _index_mask(self, value: object, axis: _Axis) -> _Array:
+        mask = cast("_Array", value)
+        if (
+            type(mask) is not getattr(self._numpy, "ndarray", None)
+            or mask.dtype.kind != "b"
+            or mask.shape != (len(axis),)
+        ):
+            raise _InconsistentTableError(_UNSUPPORTED)
+        return mask
+
     def _check_range(self, axis: _Axis) -> None:
         # Keep a lazy RangeIndex lazy. Once pandas has materialized its labels,
         # a writable NumPy view can disagree with start/stop/step. Check every
@@ -476,6 +488,10 @@ class _Fingerprint:
         cache = cast("dict[str, object] | None", vars(axis).get("_cache"))
         if cache is None:
             raise TypeError(_UNSUPPORTED)
+        # isna() can expose a writable, cached mask even when the labels
+        # are still lazy. Every label in a RangeIndex is nonmissing.
+        if "_isnan" in cache and self._index_mask(cache["_isnan"], axis).any():
+            raise _InconsistentTableError(_UNSUPPORTED)
         if "_data" not in cache:
             return
         values = cast("_Array", cache["_data"])
@@ -531,7 +547,7 @@ class _Fingerprint:
             if any(cache[k] != getattr(fresh, k) for k in properties if k in cache):
                 raise _InconsistentTableError(_UNSUPPORTED)
             if "_isnan" in cache and not cast("_Numpy", self._numpy).array_equal(
-                cast("_Array", cache["_isnan"]), fresh.isna()
+                self._index_mask(cache["_isnan"], axis), fresh.isna()
             ):
                 raise _InconsistentTableError(_UNSUPPORTED)
             if "_engine" in cache:

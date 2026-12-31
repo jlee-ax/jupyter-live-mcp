@@ -740,16 +740,16 @@
         "sha256": "3558b8416119d37e9708fa1990188bcf79fc7e8fd69eb63fd72e2c72922d482d"
       },
       "README.ko.md": {
-        "bytes": 60183,
-        "git": "e841642069d2f643849bfe2bc6de0841e40cb5d5",
+        "bytes": 60406,
+        "git": "b4a22811d1b80f7e1f0da1a21093f8ee32ed2f7a",
         "mode": "100644",
-        "sha256": "b4f319b030de737a587a59220071d99f8d1d97f6c2aec785fedbac2b8bb66374"
+        "sha256": "f06815db9c90856c93bf4ea9955391ecdd1ba53b8722c9d2ddad40cca2f0e30d"
       },
       "README.md": {
-        "bytes": 50525,
-        "git": "d272e9ad0a3921e42704e7999ace7077dd1cf1f1",
+        "bytes": 50687,
+        "git": "52cf933e8e0192d3af4d4098724a20d7a683e77f",
         "mode": "100644",
-        "sha256": "b24f160b004c91384168743fe06ef071431043198268e832822cde4e40f8b4da"
+        "sha256": "bc0359df1f896abd3492d7b5796970b40c873c00b021b837bf9d8919412ae81c"
       },
       "VERIFICATION.ko.md": {
         "bytes": 11420,
@@ -860,10 +860,10 @@
         "sha256": "e151939384eb5c0077dce8faa6afd30e4945a10358c334106d576c240f4203bd"
       },
       "src/jupyter_live_mcp/analysis.py": {
-        "bytes": 35490,
-        "git": "155be34f7df57e1fe089c0b31fd08cd82f5f71f2",
+        "bytes": 36200,
+        "git": "eac088900f4e7132bce5b641e1cf72d0d1ca87d5",
         "mode": "100644",
-        "sha256": "536029ff262a2c4bbdc6a8bbac96d0dac818bed4dc79f5fcc4ee7d4a82c7f004"
+        "sha256": "6980eaf2ba1d2f827b72eb9fee71e44e812a1e674001cfef3efe0ee3e696670a"
       },
       "src/jupyter_live_mcp/backend.py": {
         "bytes": 24041,
@@ -1034,10 +1034,10 @@
         "sha256": "d7e4b9c99db067f2214ace8960d229c094374d7c72b4797f226e8caab48e1c41"
       },
       "tests/test_analysis.py": {
-        "bytes": 38045,
-        "git": "6e93229ffb0a171f1beb73610667dc939a6036bc",
+        "bytes": 41230,
+        "git": "0dd1cc13f100084bd5b87f39311a25b4bc50db34",
         "mode": "100644",
-        "sha256": "5f277f964c6cc1fad87b26f9ba6a5c5658b8cc12371d7a3170089516a63ee457"
+        "sha256": "c8ff89132f5563d8d72b23868dbe1ce0957b4ca5f914df2be9462ea83eac494b"
       },
       "tests/test_automatic_lifecycle.py": {
         "bytes": 70453,
@@ -1196,12 +1196,12 @@
         "sha256": "a9a87fe8874777415340bfa6b08492be4ce3c2b18362d653f2ca3df20b19cef4"
       }
     },
-    "source": "0d84db4c4233b48090a3e9aaae0549fd940fb43f",
-    "tree": "b50651f0e27f18548c39d720120a2d5af106c145"
+    "source": "c07b155e86d49b8056b13a23dd85b0fb0bb99324",
+    "tree": "f347d9a9d2910adeb29a6e5d2769fa7e4462c3c2"
   },
   "diagnostics": {
     ".github/workflows/analyst-win-validation.yml": "36bdd8c994df73e192460e3edfc9131225a2c807cc7aa0cd4cdd3dcec37449d7",
-    "ci/analyst-win/runner.py": "a2cd184d5964af70a333154d7ebb27a833bea6f3f96d98ef45b9c47f2830dbab",
+    "ci/analyst-win/runner.py": "0a7259491dae2939c9bad6b3b4200036edcd51376e3ce2b1390d2a35cf87bd6a",
     "ci/analyst-win/smoke.py": "d01ad7d64b49635f9e105ea5378355c7e55f410109ab56b9cd46e280e4a0fdcd",
     "ci/analyst-win/windows-extra.txt": "7241cad06fbcf1d09a5dc759f48969195d6fc875f73a04a9d78c84980985ae03"
   }

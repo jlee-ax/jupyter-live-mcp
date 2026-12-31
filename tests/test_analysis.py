@@ -38,8 +38,13 @@ if TYPE_CHECKING:
         def __setitem__(self, key: int, value: int) -> None: ...
         def tolist(self) -> list[int]: ...
 
+    class _Mask(_Labels, Protocol):
+        shape: tuple[int, ...]
+        dtype: object
+
     class _Index(Protocol):
         def to_numpy(self) -> _Labels: ...
+        def isna(self) -> _Mask: ...
 
     class _IndexMap(Protocol):
         values: object
@@ -80,6 +85,7 @@ if TYPE_CHECKING:
 
     class _Table(Protocol):
         index: object
+        columns: object
 
         def __getitem__(self, name: str | float) -> _Series: ...
         def copy(self) -> _Table: ...
@@ -551,6 +557,74 @@ if importlib.util.find_spec("pandas") is not None:
             _ = as_answer.read(generation=1)
         with pytest.raises(TypeError):
             _ = Checkpoint(weighted_total(), rows=rows)
+
+    @pytest.mark.parametrize("axis", ["series", "rows", "columns", "named"])
+    def test_range_mask_must_match_the_visible_selection(axis: str) -> None:
+        pandas = importlib.import_module("pandas")
+        table = cast("_TableConstructor", pandas.DataFrame)
+        amounts = [10, 20, 30]
+        frame = table([amounts]) if axis == "columns" else table({"x": amounts})
+        rows = frame["x"] if axis == "series" else frame
+
+        def labels() -> _Index:
+            if axis == "columns":
+                return cast("_Index", frame.columns)
+            if axis == "named":
+                return cast("_Index", frame["x"].index)
+            return cast("_Index", rows.index)
+
+        def total() -> int:
+            missing = labels().isna().tolist()
+            return sum(v for v, skip in zip(amounts, missing, strict=True) if not skip)
+
+        assert total() == 60
+        saved = Checkpoint(total(), rows=rows)
+        held = Checkpoint(rows, generation=1)
+        if axis == "named":
+            # The named column can keep a separate, equivalent RangeIndex.
+            frame["x"].index = cast("Callable[[int], object]", pandas.RangeIndex)(3)
+        mask = labels().isna()
+        assert saved.read(rows=rows) == total() == 60
+        assert held.read(generation=1) is rows
+        mask[1] = True
+        assert total() == 40
+        with pytest.raises(StaleResultError, match="input"):
+            _ = saved.read(rows=rows)
+        with pytest.raises(StaleResultError, match="result"):
+            _ = held.read(generation=1)
+        with pytest.raises(TypeError):
+            _ = Checkpoint(total(), rows=rows)
+        with pytest.raises(TypeError):
+            _ = Checkpoint(rows, generation=1)
+        # The serialized range contains labels, not the mutated mask.
+        assert saved.read(rows=_reload(rows)) == 60
+        mask[1] = False
+        assert saved.read(rows=rows) == total() == 60
+        assert held.read(generation=1) is rows
+
+    @pytest.mark.parametrize("ordinary", [False, True])
+    @pytest.mark.parametrize("change", ["shape", "dtype"])
+    def test_index_mask_requires_one_boolean_per_label(change: str, *, ordinary: bool) -> None:
+        pandas = importlib.import_module("pandas")
+        table = cast("_TableConstructor", pandas.DataFrame)
+        frame = table({"x": [1, 2, 3]})
+        if ordinary:
+            frame.index = [5, 2, 9]
+        saved = Checkpoint(6, rows=frame)
+        mask = cast("_Index", frame.index).isna()
+        assert saved.read(rows=frame) == 6
+        shape, dtype = mask.shape, mask.dtype
+        if change == "shape":
+            mask.shape = (1, 3)
+        else:
+            # Zero bytes may compare equal to False but no longer select as booleans.
+            mask.dtype = "uint8"
+        with pytest.raises(StaleResultError, match="input"):
+            _ = saved.read(rows=frame)
+        with pytest.raises(TypeError):
+            _ = Checkpoint(6, rows=frame)
+        mask.shape, mask.dtype = shape, dtype
+        assert saved.read(rows=frame) == 6
 
     @pytest.mark.parametrize("as_series", [False, True])
     @pytest.mark.parametrize("factory", ["date_range", "timedelta_range"])

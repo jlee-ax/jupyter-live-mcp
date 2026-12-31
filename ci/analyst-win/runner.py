@@ -15,11 +15,13 @@ from pathlib import Path, PurePosixPath
 
 REPO = Path(__file__).resolve().parents[2]
 FIRST = "0a8f30e848101af9f674a1b5fda24e3254b5f174"
-PREVIOUS = "c15574888c960baeffb70d8f487c3bb3d8e681d1"
-PREVIOUS_TREE = "cc9d506a2e2a156da2f58bf243e95f10f580b4a8"
+SECOND = "c15574888c960baeffb70d8f487c3bb3d8e681d1"
+PREVIOUS = "e8828576cf2f8a424f14a962f63708a38cf4ec3b"
+SECOND_TREE = "cc9d506a2e2a156da2f58bf243e95f10f580b4a8"
+PREVIOUS_TREE = "6492a3e67019cc3e89d488d95658dea34564e718"
 BASE = "3d529b89b307c80ffcf49800399092371e14056c"
-PRODUCT = "0d84db4c4233b48090a3e9aaae0549fd940fb43f"
-PRODUCT_TREE = "b50651f0e27f18548c39d720120a2d5af106c145"
+PRODUCT = "c07b155e86d49b8056b13a23dd85b0fb0bb99324"
+PRODUCT_TREE = "f347d9a9d2910adeb29a6e5d2769fa7e4462c3c2"
 PANDAS_LOCK = 'numpy==2.2.6 --hash=sha256:c1f9540be57940698ed329904db803cf7a402f3fc200bfe599334c9bd84a40b2\npandas==2.3.3 --hash=sha256:a16dcec078a01eeef8ee61bf64074b4e524a2a3f4b3be9326420cabe59c4778b\npython-dateutil==4.0.0 --hash=sha256:a5e246f79eb80475e691bf93862cead98decd8a498cf53ba0516fcdc0f50dc1c\nsix==1.17.0 --hash=sha256:4721f391ed90541fddacab5acf947aa0d3dc7d27b2e1e8eda2be8970586c3274\npytz==2026.6 --hash=sha256:7fed3fee8fd6bd4a2b7b75a8d56021d0624127bf69bd5691f115db929ac570b3\ntzdata==2026.6 --hash=sha256:0a10eec6e13ef16b627fabed9a5f2ba61a62b1c67f327305f4e7e412a70b4aec\n'
 BASE_TREE = "9a5f765635317cf8fe81994f21cd7b690b694699"
 WORKFLOW = ".github/workflows/analyst-win-validation.yml"
@@ -100,7 +102,11 @@ def verify():
     require(head == os.environ.get("GITHUB_SHA", head), "not the requested head")
     git(REPO, "merge-base", "--is-ancestor", FIRST, BASE)
     git(REPO, "merge-base", "--is-ancestor", PREVIOUS, head)
-    require(git(REPO, "show", "-s", "--format=%P", PREVIOUS).decode().strip() == FIRST,
+    require(git(REPO, "show", "-s", "--format=%P", SECOND).decode().strip() == FIRST,
+            "diagnostic baseline changed")
+    require(git(REPO, "rev-parse", SECOND + "^{tree}").decode().strip() == SECOND_TREE,
+            "second tree changed")
+    require(git(REPO, "show", "-s", "--format=%P", PREVIOUS).decode().strip() == SECOND,
             "wrong first diagnostic parent")
     require(git(REPO, "rev-parse", PREVIOUS + "^{tree}").decode().strip() == PREVIOUS_TREE,
             "wrong first diagnostic tree")
@@ -328,9 +334,9 @@ def exercise(folder, baseline, candidate):
     suite = run([test, "-I", "-B", "-m", "pytest", "-q", "-p", "no:cacheprovider",
                  "--import-mode=prepend", root / "tests/test_analysis.py"],
                 where, env=env, timeout=300)
-    require(re.search(r"\b87 passed\b", suite) and not re.search(r"\d+ (?:skipped|xfailed)", suite),
+    require(re.search(r"\b95 passed\b", suite) and not re.search(r"\d+ (?:skipped|xfailed)", suite),
             "pandas analysis tests missing")
-    stage("passed pandas analysis tests", count=87, versions=versions)
+    stage("passed pandas analysis tests", count=95, versions=versions)
 
 
 
