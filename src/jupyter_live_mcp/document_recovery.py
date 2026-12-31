@@ -29,6 +29,7 @@ from jupyter_live_mcp.document_profile import (
     DOCUMENT_GROUP_TOOL,
     DOCUMENT_OWNER_HEADER,
     DOCUMENT_PROFILE,
+    DOCUMENT_RESTORE_TOOL,
     DOCUMENT_ROUTE,
     DocumentOwner,
     new_document_owner,
@@ -460,7 +461,7 @@ class DocumentRecovery:
             await self._restore_identity(binding)
             prepared = binding.prepared
             response = await staged.call(
-                "_jupyter_live_restore_selection_v1",
+                DOCUMENT_RESTORE_TOOL,
                 {"name": alias, "path": prepared.path, "kernel_id": prepared.info.kernel_id},
             )
             selected = _Selection.model_validate(response.structuredContent)

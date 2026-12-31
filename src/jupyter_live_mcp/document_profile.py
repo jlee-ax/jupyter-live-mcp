@@ -32,6 +32,8 @@ DOCUMENT_ROUTE: Final = "/_jupyter-live/document-v1"
 DOCUMENT_OWNER_HEADER: Final = "X-Jupyter-Live-Document-Owner"
 DOCUMENT_CHILD_TOOL: Final = "_jupyter_live_document_selection_v1"
 DOCUMENT_GROUP_TOOL: Final = "_jupyter_live_document_selections_v1"
+DOCUMENT_RESTORE_TOOL: Final = "_jupyter_live_restore_selection_v1"
+DOCUMENT_SNAPSHOT_TOOL: Final = "_jupyter_live_execute_snapshot_v1"
 _MAX_OWNER_BYTES: Final = 128
 
 _VERSIONS: Final = {

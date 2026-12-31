@@ -12,6 +12,7 @@ from mcp.shared.exceptions import McpError
 from mcp.types import CallToolResult, ImageContent, TextContent, Tool
 
 from jupyter_live_mcp.backend import reply_tool
+from jupyter_live_mcp.document_profile import DOCUMENT_SNAPSHOT_TOOL
 from jupyter_live_mcp.document_recovery import ExecutionSnapshotError
 from jupyter_live_mcp.runtime_models import SessionRuntimeError
 
@@ -24,7 +25,6 @@ if TYPE_CHECKING:
     from jupyter_live_mcp.document_recovery import DocumentRecovery
     from jupyter_live_mcp.runtime import SessionManager
 
-_SNAPSHOT: Final = "_jupyter_live_execute_snapshot_v1"
 _READS: Final = frozenset({"read_cell", "read_notebook"})
 _EXEC: Final = frozenset({"execute_cell", "insert_execute_code_cell"})
 _WRITES: Final = (
@@ -63,18 +63,22 @@ async def _call_snapshot(
     data: dict[str, JsonValue],
     guard: SnapshotGuard | None,
 ) -> CallToolResult:
-    scope = reply_tool.set(_SNAPSHOT if reply_tool.get() is not None else None)
+    scope = reply_tool.set(DOCUMENT_SNAPSHOT_TOOL if reply_tool.get() is not None else None)
     try:
         if guard is None:
-            return await backend.call(_SNAPSHOT, args)
-        return await backend.call(_SNAPSHOT, args, before_send=partial(guard.send, data))
+            return await backend.call(DOCUMENT_SNAPSHOT_TOOL, args)
+        return await backend.call(
+            DOCUMENT_SNAPSHOT_TOOL, args, before_send=partial(guard.send, data)
+        )
     finally:
         reply_tool.reset(scope)
 
 
 def supports_revisions(backend: BackendConnection) -> bool:
     """Require both the verified managed child and the new private protocol."""
-    return backend.document_observer_ready and any(t.name == _SNAPSHOT for t in backend.tools)
+    return backend.document_observer_ready and any(
+        t.name == DOCUMENT_SNAPSHOT_TOOL for t in backend.tools
+    )
 
 
 def revision_schema(tool: Tool) -> Tool:
