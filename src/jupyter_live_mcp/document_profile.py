@@ -266,6 +266,11 @@ def install_document_sources(state: Path) -> None:
             os.fsync(stream.fileno())
 
 
+def native_documents_enabled() -> bool:
+    """Opt in explicitly while the execution backend is being migrated."""
+    return os.environ.get("JLM_EXPERIMENT_NATIVE_DOCUMENTS") == "1"
+
+
 def document_server_config(state: Path) -> str:
     """Load only the verified bundled adapter bytes in the selected server."""
     provenance = str(state / "document_provenance.py")
@@ -282,11 +287,51 @@ def document_server_config(state: Path) -> str:
             f"{source_digest('document_provenance.py')!r})\n",
             f"_live_document = load_document_module({DOCUMENT_SERVER_MODULE!r}, {adapter!r}, ",
             f"{source_digest('document_server_runtime.py')!r})\n",
-            f"_live_document.configure({str(state)!r})\n",
+            f"_live_document.configure({str(state)!r}, native={native_documents_enabled()!r})\n",
             "c.ServerApp.contents_manager_class = _live_document.DocumentContentsManager\n",
             f"c.ServerApp.jpserver_extensions[{DOCUMENT_SERVER_MODULE!r}] = True\n",
         )
     )
+
+
+# Only the experimental host uses this transitional execution connection.
+# Leave the installed observer byte-identical for pre-upgrade sessions.
+_NATIVE_SNAPSHOT: Final = """
+import os, re
+from uuid import UUID
+import anyio
+
+_channel = None
+def _connect(kernel_id, generation):
+    global _channel
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", generation) or str(UUID(kernel_id)) != kernel_id:
+        raise ValueError("Invalid kernel identity.")
+    if _channel is not None:
+        selected, epoch, client = _channel
+        if (selected, epoch) == (kernel_id, generation):
+            return client
+        _channel = None
+        client.stop(shutdown_kernel=False)
+    client = observer.JupyterKernelClient(server_url=os.environ["JUPYTER_URL"],
+                                          token=os.environ["JUPYTER_TOKEN"], kernel_id=kernel_id)
+    if not client.has_kernel or client.id != kernel_id:
+        raise RuntimeError("Original kernel unavailable.")
+    client.start()
+    _channel = (kernel_id, generation, client)
+    return client
+
+async def _native_snapshot(alias: str, kernel_id: str, source: str, seconds: int,
+                           generation: str) -> observer.SnapshotResult:
+    def run():
+        kernel = _connect(kernel_id, generation)
+        if not alias or kernel.id != kernel_id:
+            raise RuntimeError("The selected kernel changed.")
+        return observer.SnapshotResult.model_validate(kernel.execute(source, timeout=seconds),
+                                                       strict=True)
+    return await anyio.to_thread.run_sync(run)
+
+observer.execute_snapshot = _native_snapshot
+"""
 
 
 def document_child_args(state: Path, *, prepared: bool = False) -> list[str]:
@@ -305,7 +350,11 @@ def document_child_args(state: Path, *, prepared: bool = False) -> list[str]:
     return [
         "-I",
         "-c",
-        completion + "\n" + _CHILD_BOOTSTRAP + entry,
+        completion
+        + "\n"
+        + _CHILD_BOOTSTRAP
+        + (_NATIVE_SNAPSHOT if native_documents_enabled() else "")
+        + entry,
         str(state / "document_backend_observer.py"),
         source_digest("document_backend_observer.py"),
         "start",

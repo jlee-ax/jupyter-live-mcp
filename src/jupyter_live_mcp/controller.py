@@ -19,7 +19,7 @@ from mcp.shared.exceptions import McpError
 from mcp.types import CallToolResult, TextContent, Tool, ToolAnnotations
 from pydantic import BaseModel, JsonValue, ValidationError
 
-from jupyter_live_mcp import notebook_contract
+from jupyter_live_mcp import native_documents, notebook_contract
 from jupyter_live_mcp._cell_completion import same_json_value
 from jupyter_live_mcp.backend import BackendConnection, BackendTransportLostError, reply_tool
 from jupyter_live_mcp.collaboration import (
@@ -183,6 +183,9 @@ def _execution_status(result: CallToolResult, data: dict[str, JsonValue]) -> str
     if answer.get("executed") is not True or not isinstance(execution, dict):
         return "EXECUTION_UNKNOWN"
     data.update(executed=True, execution=execution, publication=answer.get("publication"))
+    if answer.get("storage") == "SAVE_UNVERIFIED":
+        data["storage"] = "SAVE_UNVERIFIED"
+        return "OUTPUT_UNVERIFIED"
     if result.isError or answer.get("publication") != "OUTPUT_APPLIED":
         return (
             "OUTPUT_CONFLICT"
@@ -463,7 +466,9 @@ class Controller:
         ):
             backend.prepare_private_results = True
         self._documents: DocumentRecovery = DocumentRecovery(runtime, backend, shared=self._shared)
-        self._collaboration: Collaboration = Collaboration(self._documents, runtime)
+        self._collaboration: Collaboration = Collaboration(
+            self._documents, runtime, native=self._documents.native
+        )
         self._lock: anyio.Lock = owner_lock or anyio.Lock()
         self._working_dir: Path = connection_working_dir.get() or Path.cwd()
         self._journal_warning: str | None = None
@@ -890,10 +895,13 @@ class Controller:
             }
             if self._receipt_recovery == "observation_unverified":
                 response.structuredContent["receipt_recovery"] = self._receipt_recovery
-        if info is not None and self._restoration == "restart_unverified":
+        if info is not None and (
+            self._restoration == "restart_unverified"
+            or (self._documents.native and self._restoration == "selection_required")
+        ):
             response.structuredContent = {
                 **(response.structuredContent or {}),
-                "notebook_rebind": "restart_unverified",
+                "notebook_rebind": self._restoration,
             }
         if info is not None and self._inflight_reads:
             response.structuredContent = {
@@ -1040,6 +1048,9 @@ class Controller:
             return call.failure
         call.data.update(edit="APPLIED", cell_id=changed["cell_id"])
         call.failure = "EXECUTION_UNSENT"
+        if changed.get("storage") == "SAVE_UNVERIFIED":
+            call.data["storage"] = "SAVE_UNVERIFIED"
+            return call.failure
         call.run["expected_revision"] = changed.get("revision")
         if not call.current() or checks.input_error(call.run_schema, call.run):
             return call.failure
@@ -1305,6 +1316,7 @@ class Controller:
             try:
                 await self._start_backend(info)
                 await self._check_generation()
+                await self._documents.verify_native()
                 if "auto_reconnect" in request.model_fields_set:
                     self._set_reconnect(request)
                 if self._restoration == "restart_unverified":
@@ -1326,6 +1338,7 @@ class Controller:
                 message = "Kernel generation changed during environment verification."
                 raise RuntimeError(message)
             info = self.runtime.record_verified(generation, environment)
+            await self._documents.verify_native()
             self._journal_warning = None
             self._confirm(request)
             success = True
@@ -1353,6 +1366,7 @@ class Controller:
         try:
             await self._start_backend(info)
             await self.runtime.ensure_generation()
+            await self._documents.verify_native()
             if os.name == "posix":
                 await self._recover_journal(info)
             self._confirm(request)
@@ -1402,6 +1416,7 @@ class Controller:
         await self.runtime.ensure_generation()
         await self._start_backend(info)
         await self.runtime.ensure_generation()
+        await self._documents.verify_native()
         if await self.runtime.tracked_context() != info:
             message = "Session identity changed during attachment."
             raise SessionRuntimeError(message)
@@ -1537,6 +1552,16 @@ print('JUPYTER_LIVE_KERNEL_VERIFIED')
         backend = self.backend
         if not backend.failed_epoch(read.epoch):
             await self._ensure_notebook_generation(read.name)
+        if self._documents.native and not backend.failed_epoch(read.epoch):
+            answer = await self._documents.live_read(read.name, read.args, pending=read)
+            if backend.failed_epoch(read.epoch):
+                if not backend.retired_failed_epoch(read.epoch) or not self._can_finish_read(
+                    backend
+                ):
+                    message = "The selected session changed during the original read."
+                    raise SessionRuntimeError(message)
+                self._inflight_reads += 1
+            return answer
         if not backend.failed_epoch(read.epoch):
             try:
                 return await backend.call(read.name, read.args.copy())
@@ -1579,6 +1604,11 @@ print('JUPYTER_LIVE_KERNEL_VERIFIED')
             return result
         if name in {"use_notebook", "execute_code"}:
             self._bind_kernel(forwarded, info.kernel_id)
+        if self._documents.native:
+            return await self._native_notebook(name, forwarded)
+        return await self._legacy_notebook(name, forwarded)
+
+    async def _legacy_notebook(self, name: str, forwarded: dict[str, JsonValue]) -> CallToolResult:
         if name == "use_notebook":
             self._require_activation()
             return await self._use_notebook(forwarded)
@@ -1587,6 +1617,67 @@ print('JUPYTER_LIVE_KERNEL_VERIFIED')
         if name in _MANAGER_TOOLS:
             return await self._forward_manager(name, forwarded)
         return await self.backend.call(name, forwarded)
+
+    async def _native_notebook(self, name: str, args: dict[str, JsonValue]) -> CallToolResult:
+        documents = self._documents
+        if name == "use_notebook":
+            request = NotebookInput.model_validate(args)
+            response, selected = await documents.select_document(
+                request.notebook_name,
+                request.notebook_path,
+                create=request.mode == "create",
+                before_send=self._require_activation,
+            )
+            if selected and self._unbound:
+                await self._confirm_activation(request)
+            elif selected and self._restoration == "selection_required":
+                self._restoration = "restored"
+            if selected and self._fusion_checks is not None and not self._shared:
+                await documents.confirm_combined(request.notebook_name)
+            return response
+        if name == "list_notebooks":
+            await self._check_generation()
+            return documents.list_documents()
+        if name == "restart_notebook" and isinstance(alias := args.get("notebook_name"), str):
+            return await self._native_restart(alias)
+        if name == "unuse_notebook" and isinstance(alias := args.get("notebook_name"), str):
+            return await documents.release_document(alias)
+        if name in {"read_notebook", "read_cell"}:
+            return await documents.live_read(name, args)
+        if name in {"execute_code", "list_kernels", "list_files"}:
+            return await self.backend.call(name, args)
+        message = "The native notebook operation is unavailable. No action was sent."
+        raise SessionRuntimeError(message)
+
+    async def _native_restart(self, alias: str) -> CallToolResult:
+        sent = False
+        original = self.runtime.info
+
+        def sending() -> None:
+            nonlocal sent
+            self._invalidate_selection()
+            self._restart_proof = None
+            sent = True
+
+        try:
+            rejected = await self._documents.restart_kernel(alias, sending)
+            if rejected is not None:
+                return rejected
+            await self._after_restart()
+            if self.runtime.info is None or self.runtime.info == original:
+                message = "The new kernel generation could not be verified after restart."
+                raise SessionRuntimeError(message)
+            self._restoration = "selection_required"
+            sent = False
+        finally:
+            if sent:
+                self._selection_confirmed = False
+                self._unbound = True
+                self._restoration = "restart_unverified"
+        message = f"Notebook '{alias}' kernel restarted successfully. "
+        return native_documents.text_result(
+            message + "Memory state and imported packages have been cleared."
+        )
 
     @staticmethod
     def _restart_confirmed(alias: JsonValue, result: CallToolResult) -> bool:

@@ -185,9 +185,9 @@ def canonical_notebook_path(root: Path, relative: str) -> Path:
     return result
 
 
-def open_notebook_identity(root: Path, relative: str) -> int:
-    """Hold a no-follow regular notebook descriptor; never read its content."""
-    expected = canonical_notebook_path(root, relative)
+def open_notebook_parent(root: Path, relative: str) -> int:
+    """Return the caller-owned directory descriptor after a no-follow walk."""
+    _ = canonical_notebook_path(root, relative)
     parts = PurePosixPath(relative).parts
     parent = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
@@ -195,7 +195,18 @@ def open_notebook_identity(root: Path, relative: str) -> int:
             child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
             os.close(parent)
             parent = child
-        fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+    except BaseException:
+        os.close(parent)
+        raise
+    return parent
+
+
+def open_notebook_identity(root: Path, relative: str) -> int:
+    """Hold a no-follow regular notebook descriptor; never read its content."""
+    parent = open_notebook_parent(root, relative)
+    try:
+        expected = root / relative
+        fd = os.open(expected.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
         try:
             matched = physical_id(os.fstat(fd)) == physical_id(expected.lstat())
         except BaseException:
@@ -359,6 +370,7 @@ class SourceTicket:
     room: str | None = None
     after_clean: _RetiredSource | None = None
     disk_content: SourceContent | None = None
+    requires_disk_reload: bool = False
 
     def revoke(self) -> None:
         """Irrevocably deny provenance and close any retained descriptor."""
@@ -1087,7 +1099,8 @@ class SourceAuthority:
         # Require the previous complete read through retirement, a new actual
         # read, raw store data before initialization and the final live view.
         if (
-            prior.matched_previous_read
+            not ticket.requires_disk_reload
+            and prior.matched_previous_read
             and prior.content == ticket.disk_content
             and self._loaded_content(room) == ticket.disk_content
         ):
@@ -1186,9 +1199,16 @@ class SourceAuthority:
             proof.revoke()
             return
         if (
-            proof.resync is not None
-            and ticket.stamp is not None
+            ticket.stamp is not None
             and ticket.disk_content is not None
+            and self._loaded_content is not None
+            and (
+                proof.resync is not None
+                or (
+                    ticket.stamp == _stamp(details)
+                    and self._loaded_content(room) == ticket.disk_content
+                )
+            )
         ):
             proof.checked = (ticket.stamp, ticket.disk_content)
             proof.moved = ticket.after_clean is not None and ticket.after_clean.moved

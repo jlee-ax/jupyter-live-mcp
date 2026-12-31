@@ -24,6 +24,7 @@ from mcp.shared.exceptions import McpError
 from mcp.types import CallToolResult, ImageContent, TextContent
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, TypeAdapter, ValidationError
 
+from jupyter_live_mcp import native_documents
 from jupyter_live_mcp.document_profile import (
     DOCUMENT_CHILD_TOOL,
     DOCUMENT_GROUP_TOOL,
@@ -32,6 +33,7 @@ from jupyter_live_mcp.document_profile import (
     DOCUMENT_RESTORE_TOOL,
     DOCUMENT_ROUTE,
     DocumentOwner,
+    native_documents_enabled,
     new_document_owner,
     revoke_document_owner,
 )
@@ -42,7 +44,7 @@ from jupyter_live_mcp.document_provenance import (
     valid_file_id,
 )
 from jupyter_live_mcp.kernel_identity import KernelBusyError
-from jupyter_live_mcp.runtime_models import SessionInfo, SessionRuntimeError
+from jupyter_live_mcp.runtime_models import KernelInfo, SessionInfo, SessionRuntimeError
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping
@@ -57,6 +59,7 @@ _EDIT_REPLY: Final = TypeAdapter(dict[str, JsonValue])
 _MAX_BINDINGS: Final = 32
 _MAX_REPLY: Final = 4 * 1024 * 1024
 _DOCUMENT_DEADLINE: Final = 2.0
+_OPEN_DEADLINE: Final = 15.0
 _MAX_REQUEST: Final = 16 * 1024
 _MAX_EDIT: Final = 512 * 1024
 _MAX_PORT: Final = 65535
@@ -115,6 +118,13 @@ class _BindReply(_Message):
     handle: str = Field(pattern=r"^[A-Za-z0-9_-]{32}$")
     file_id: str
     path: str
+
+
+class _Preview(_Message):
+    path: str
+    file_id: str
+    total: int = Field(ge=0)
+    table: str
 
 
 class _ReadReply(_Message):
@@ -234,7 +244,9 @@ def _document_ssl_context() -> SSLContext:
     return httpx2.create_ssl_context(trust_env=False)
 
 
-def _private_client(url: str, token: str) -> httpx2.AsyncClient:
+def _private_client(
+    url: str, token: str, deadline: float = _DOCUMENT_DEADLINE
+) -> httpx2.AsyncClient:
     """One bounded fixed local document operation; no inherited proxy or retry."""
     return httpx2.AsyncClient(
         transport=httpx2.AsyncHTTPTransport(
@@ -242,7 +254,7 @@ def _private_client(url: str, token: str) -> httpx2.AsyncClient:
         ),
         base_url=url,
         headers={"Authorization": f"token {token}"},
-        timeout=httpx2.Timeout(_DOCUMENT_DEADLINE),
+        timeout=httpx2.Timeout(deadline),
         trust_env=False,
         follow_redirects=False,
     )
@@ -344,10 +356,14 @@ class DocumentRecovery:
     ) -> None:
         """Use the controller's lifetime and actual backend, never a new owner."""
         self._shared: bool = shared
+        self.native: bool = native_documents_enabled()
         self._host: tuple[Path, DocumentOwner] | None = None
         self._runtime: SessionManager = runtime
         self._backend: BackendConnection = backend
         self._bound: dict[str, _BoundDocument] = {}
+        # After a successful restart a client may still release its aliases.
+        # Names alone never grant a path, binding, revision or read authority.
+        self._inactive: set[str] = set()
         self._current: str | None = None
         self._schemas: list[Tool] = []
         self._restored: set[str] = set()
@@ -459,6 +475,8 @@ class DocumentRecovery:
         for alias in sorted(self._bound, key=lambda key: key == self._current):
             binding = self._bound[alias]
             await self._restore_identity(binding)
+            if self.native:
+                continue
             prepared = binding.prepared
             response = await staged.call(
                 DOCUMENT_RESTORE_TOOL,
@@ -543,6 +561,21 @@ class DocumentRecovery:
             else []
         )
 
+    async def _editing_binding(self, alias: JsonValue, *, named: bool = False) -> _BoundDocument:
+        name = self._current if alias is None else alias
+        binding = self._bound.get(name) if isinstance(name, str) else None
+        if not binding or (not named and self._current != name):
+            message = "Select the open live notebook explicitly with use_notebook before editing."
+            raise SessionRuntimeError(message)
+        prepared = binding.prepared
+        selected = await self._selection(prepared.name)
+        if not self._selection_matches(prepared, selected, named=named) or not await self._healthy(
+            prepared
+        ):
+            message = "The selected notebook changed. Select it again before editing."
+            raise SessionRuntimeError(message)
+        return binding
+
     async def edit_request(
         self,
         action: str,
@@ -553,16 +586,29 @@ class DocumentRecovery:
         before_send: Callable[[], None] | None = None,
     ) -> dict[str, JsonValue]:
         """Require the original live selection, including its private path and lease."""
-        name = self._current if alias is None else alias
-        binding = self._bound.get(name) if isinstance(name, str) else None
-        if not binding or self._current != name:
-            message = "Select the open live notebook explicitly with use_notebook before editing."
-            raise SessionRuntimeError(message)
+        # Ordinary non-execution tools can explicitly address another open
+        # alias. Snapshots, revisions and publication require the active one.
+        named = (
+            self.native
+            and isinstance(alias, str)
+            and (
+                action == "peers"
+                or (
+                    action == "ordinary"
+                    and args.get("action")
+                    in (
+                        "overwrite_cell_source",
+                        "edit_cell_source",
+                        "clear_cell_output",
+                        "move_cell",
+                        "insert_cell",
+                        "delete_cell",
+                    )
+                )
+            )
+        )
+        binding = await self._editing_binding(alias, named=named)
         prepared = binding.prepared
-        selected = await self._selection(prepared.name)
-        if not self._selection_matches(prepared, selected) or not await self._healthy(prepared):
-            message = "The selected notebook changed. Select it again before editing."
-            raise SessionRuntimeError(message)
         # These two actions consume revisions, without changing the notebook.
         # A final kernel check must follow the read-only document reply.
         snapshot = preflight is not None and action in {"execute_cell", "followup_guard_v1"}
@@ -583,6 +629,18 @@ class DocumentRecovery:
             else await self._request(body, editing=True, before_send=before_send)
         )
         data = _EDIT_REPLY.validate_python(reply, strict=True)
+        if (
+            self.native
+            and action == "ordinary"
+            and args.get("action") in ("execute_cell", "insert_execute_code_cell")
+            and not any(key in data for key in ("error", "conflict", "storage"))
+        ):
+            self._confirm_snapshot(data, args.get("input"))
+            await self._runtime.ensure_generation()
+            if not self._current_owner(prepared) or self._current != prepared.name:
+                message = "Execution selection changed. Nothing was sent to the kernel."
+                raise SessionRuntimeError(message)
+            data["alias"] = prepared.name
         if snapshot and not data.get("conflict"):
             if preflight is None or not await self._healthy(prepared):
                 message = "The session changed before the execution snapshot was confirmed."
@@ -594,6 +652,23 @@ class DocumentRecovery:
         if action in {"execute_cell", "insert_execute_code_cell", "followup_guard_v1"}:
             data["alias"] = prepared.name
         return data
+
+    @staticmethod
+    def _confirm_snapshot(data: dict[str, JsonValue], request: JsonValue) -> None:
+        snapshot = _ExecutionSource.model_validate(data)
+        if (
+            not isinstance(request, dict)
+            or request.get("cell_index") not in (-1, snapshot.cell_index)
+            or request.get("cell_source", snapshot.source) != snapshot.source
+            or len(snapshot.source.encode()) > _MAX_EDIT
+        ):
+            message = "Unconfirmed execution source. Nothing was sent to the kernel."
+            raise SessionRuntimeError(message)
+
+    @staticmethod
+    def rendered_output(raw: JsonValue) -> CallToolResult:
+        """Return only checked text and image blocks from the published cell."""
+        return CallToolResult(content=[*_read_content(raw).content])
 
     def _capability(self, info: SessionInfo, parent: str) -> str:
         # A scoped request also needs a live child lock. Older adapters will
@@ -650,14 +725,22 @@ class DocumentRecovery:
         try:
             # Absolute elapsed budget over the whole streamed response, not just
             # per-read idle timeout. Closing the client is part of cleanup.
-            with anyio.fail_after(_DOCUMENT_DEADLINE):
+            native_route = self.native and (
+                editing or body.get("op") in ("open", "preview", "revoke", "capabilities")
+            )
+            deadline = _OPEN_DEADLINE if native_route else _DOCUMENT_DEADLINE
+            route = "/native" if native_route else "/edits" if editing else ""
+            client_context = (
+                _private_client(info.url, self._runtime.token, deadline)
+                if native_route
+                else _private_client(info.url, self._runtime.token)
+            )
+            with anyio.fail_after(deadline):
                 async with (
-                    _observe_dispatch(
-                        _private_client(info.url, self._runtime.token), before_send
-                    ) as client,
+                    _observe_dispatch(client_context, before_send) as client,
                     client.stream(
                         "POST",
-                        DOCUMENT_ROUTE + ("/edits" if editing else ""),
+                        DOCUMENT_ROUTE + route,
                         json=body,
                         headers={
                             DOCUMENT_OWNER_HEADER: self._capability(info, owner),
@@ -693,16 +776,19 @@ class DocumentRecovery:
         except (httpx2.HTTPError, ValueError, TimeoutError):
             raise _failed_observation(body.get("op"), editing=editing) from None
 
-    async def _discard(self, binding: _BoundDocument) -> None:
-        # Local authority is removed even if metadata-only revoke cannot
-        # reach Jupyter. An uncertain handle is fenced by owner rotation.
+    async def _discard(self, binding: _BoundDocument) -> bool:
+        # An uncertain handle is fenced by owner rotation. Native revocation
+        # can also wait for a clean room's last disk check and loader teardown.
         binding.prepared.close()
         owner = binding.prepared.owner
         if self._runtime.document_owner != owner:
-            return
+            return False
         confirmed = False
         try:
-            with anyio.CancelScope(shield=True), anyio.move_on_after(2):
+            with (
+                anyio.CancelScope(shield=True),
+                anyio.move_on_after(_OPEN_DEADLINE if self.native else _DOCUMENT_DEADLINE),
+            ):
                 confirmed = await self._request(
                     {"op": "revoke", "handle": binding.reply.handle}
                 ) == {"revoked": True}
@@ -710,13 +796,14 @@ class DocumentRecovery:
             pass
         if not confirmed and self._runtime.document_owner == owner:
             self.clear(rotate=True)
+        return confirmed and self._runtime.document_owner == owner
 
     async def drop(self, name: str) -> None:
         """Revoke named recovery before an uncertain explicit use/unuse."""
         self._current = None
         binding = self._bound.pop(name, None)
         if binding is not None:
-            await self._discard(binding)
+            _ = await self._discard(binding)
 
     def clear(self, *, rotate: bool = False, expected_owner: str | None = None) -> None:
         """Revoke all local/remote authority before owner/generation transitions."""
@@ -727,6 +814,7 @@ class DocumentRecovery:
             () if pending is None else tuple(pending.bindings.values())
         )
         self._bound.clear()
+        self._inactive.clear()
         self._restored.clear()
         self._current = None
         self._schemas = []
@@ -884,7 +972,228 @@ class DocumentRecovery:
             with anyio.CancelScope(shield=True):
                 for alias, binding in {**change.bindings, **invalid}.items():
                     if self._bound.get(alias) is not binding:
-                        await self._discard(binding)
+                        _ = await self._discard(binding)
+
+    async def _preview(self, binding: _BoundDocument) -> _Preview:
+        prepared = binding.prepared
+        result = _Preview.model_validate(
+            await self._request({"op": "preview", "handle": binding.reply.handle})
+        )
+        await self._runtime.ensure_generation()
+        fd = prepared.descriptor
+        if (
+            fd is None
+            or result.path != prepared.path
+            or result.file_id != binding.reply.file_id
+            or not await self._healthy(prepared)
+            or not self._reply_matches(prepared, binding.reply, physical_id(os.fstat(fd)))
+        ):
+            message = "The selected document changed during activation."
+            raise SessionRuntimeError(message)
+        return result
+
+    async def _acquire(
+        self, prepared: PreparedDocument, before_send: Callable[[], None]
+    ) -> tuple[_BoundDocument, _Preview]:
+        reply = None
+        attempted = success = False
+        try:
+            fd = prepared.descriptor
+            if fd is None or not await self._healthy(prepared):
+                message = "The selected notebook owner changed."
+                raise SessionRuntimeError(message)
+            device, inode = physical_id(os.fstat(fd))
+            await self._runtime.ensure_generation()
+            attempted = True
+            reply = _BindReply.model_validate(
+                await self._request(
+                    {
+                        "op": "open",
+                        "path": prepared.path,
+                        "device": device,
+                        "inode": inode,
+                        "kernel_id": prepared.info.kernel_id,
+                        "generation": prepared.info.kernel_generation,
+                    },
+                    before_send=before_send,
+                )
+            )
+            binding = _BoundDocument(prepared, reply)
+            preview = await self._preview(binding)
+        except _DocumentRefusedError:
+            # An explicit rejection of the open itself grants no handle.
+            # Preserve every unrelated alias. Ambiguous transport loss still
+            # fences the whole owner, and a failed preview revokes its handle.
+            attempted = False
+            raise
+        else:
+            success = True
+            return binding, preview
+        finally:
+            if not success:
+                await self._failed_selection(prepared, reply, bind_attempted=attempted)
+
+    async def verify_native(self) -> None:
+        """Confirm the live server mode before accepting a saved selection."""
+        if not self.native:
+            return
+        info = self._runtime.info
+        message = (
+            "The selected server does not confirm native notebook support. No notebook was created."
+        )
+        if info is None or not self._backend.document_observer_ready or not info.kernel_generation:
+            raise SessionRuntimeError(message)
+        try:
+            capabilities = await self._request({"op": "capabilities"})
+        except SessionRuntimeError as exc:
+            raise SessionRuntimeError(message) from exc
+        if capabilities != {
+            "documents": "native-v1",
+            "kernel_id": info.kernel_id,
+            "generation": info.kernel_generation,
+        }:
+            raise SessionRuntimeError(message)
+
+    async def select_document(
+        self, name: str, path: str, *, create: bool, before_send: Callable[[], None]
+    ) -> tuple[CallToolResult, bool]:
+        """Activate only a verified original handle, committing selection after the preview."""
+        info, owner = self._runtime.info, self._runtime.document_owner
+        if (
+            not self.native
+            or not self.unambiguous(name)
+            or info is None
+            or not owner
+            or not self._backend.document_observer_ready
+            or info.document_profile != DOCUMENT_PROFILE
+        ):
+            message = "A verified local notebook name and document runtime are required."
+            raise SessionRuntimeError(message)
+        binding = self._bound.get(name)
+        previous = None
+        if binding is not None:
+            original = binding.prepared.path
+            if original != path:
+                message = f"The path '{path}' is not the correct path for notebook '{name}'. "
+                return native_documents.text_result(
+                    message + f"Do you mean connect to '{original}'?"
+                ), False
+            if create:
+                message = "Notebook path already exists. Use connect instead of create."
+                raise SessionRuntimeError(message)
+            preview = await self._preview(binding)
+            previous = self._current
+        else:
+            if len(self._bound) >= _MAX_BINDINGS:
+                message = "Release an open notebook before connecting another one."
+                raise SessionRuntimeError(message)
+            before_send()
+            open_file = native_documents.create_document if create else open_notebook_identity
+            try:
+                fd = await run_sync(open_file, Path(info.project), path)
+            except FileNotFoundError:
+                if create:
+                    raise
+                message = f"'{path}' not found in jupyter server, "
+                return native_documents.text_result(
+                    message + "please check the notebook already exists."
+                ), False
+            prepared = PreparedDocument(name, path, fd, info, self._backend.epoch, owner)
+            binding, preview = await self._acquire(prepared, before_send)
+        self._inactive.discard(name)
+        self._bound[name] = binding
+        self._current = name
+        self._manager_epoch += 1
+        self.remember_tools()
+        return native_documents.activation(
+            name, info.kernel_id, previous, preview.total, preview.table
+        ), True
+
+    async def release_document(self, name: str) -> CallToolResult:
+        """Release just this host's handle and retain the other verified aliases."""
+        binding = self._bound.pop(name, None)
+        if binding is None:
+            if name in self._inactive:
+                self._inactive.remove(name)
+                message = f"Notebook '{name}' unused successfully."
+                if not self._inactive and not self._bound:
+                    message += " No notebooks remaining."
+                return native_documents.text_result(message)
+            return native_documents.disconnected(name, list(self._bound))
+        self._manager_epoch += 1
+        self._restored.discard(name)
+        current = self._current == name
+        if current:
+            self._current = None
+        if not await self._discard(binding):
+            message = "Notebook release was not confirmed. Select the notebooks again."
+            raise SessionRuntimeError(message)
+        message = f"Notebook '{name}' unused successfully."
+        if current:
+            next_name = next(iter(self._bound), None)
+            if next_name is None:
+                message += " No notebooks remaining."
+            else:
+                _ = await self._preview(self._bound[next_name])
+                self._current = next_name
+                message += f" Current notebook switched to '{next_name}'."
+        return native_documents.text_result(message)
+
+    async def restart_kernel(
+        self, name: str, before_send: Callable[[], None]
+    ) -> CallToolResult | None:
+        """Restart the already verified kernel once for an existing native alias."""
+        binding = self._bound.get(name)
+        if binding is None:
+            return native_documents.disconnected(name, list(self._bound))
+        info = binding.prepared.info
+        if not self.native or not _fixed_loopback(info.url) or not valid_file_id(info.kernel_id):
+            message = "The selected local kernel could not be established."
+            raise SessionRuntimeError(message)
+        _ = await self._preview(binding)
+        async with _private_client(info.url, self._runtime.token, 30) as client:
+            await self._runtime.ensure_generation()
+            if not self._current_owner(binding.prepared):
+                message = "The selected kernel changed. Restart was not sent."
+                raise SessionRuntimeError(message)
+            aliases = set(self._bound)
+            before_send()
+            response = await client.post(f"/api/kernels/{info.kernel_id}/restart")
+            _ = response.raise_for_status()
+            observed = KernelInfo.model_validate_json(response.content)
+            if observed.id != info.kernel_id or observed.name != info.kernel_name:
+                message = "Restart outcome is unknown. Verify the selected kernel."
+                raise SessionRuntimeError(message)
+            self._inactive = aliases
+        return None
+
+    def list_documents(self) -> CallToolResult:
+        """Report this controller's own aliases, never the child notebook manager."""
+        paths = {name: binding.prepared.path for name, binding in self._bound.items()}
+        self._check_paths(set(paths))
+        info = self._runtime.info
+        if info is None:
+            message = "No selected runtime is available."
+            raise SessionRuntimeError(message)
+        return native_documents.inventory(paths, self._current, info.kernel_id)
+
+    async def live_read(
+        self, name: str, args: dict[str, JsonValue], *, pending: PendingRead | None = None
+    ) -> CallToolResult:
+        """Read an already open room without changing the active alias."""
+        alias, request = self._read_request(name, args)
+        if alias is None:
+            return native_documents.tool_error(name, "quote_from_bytes() expected bytes")
+        binding = self._bound.get(alias)
+        if binding is None:
+            if name == "read_cell":
+                return native_documents.tool_error(name, f"Notebook '{alias}' is not connected.")
+            return native_documents.disconnected(alias, list(self._bound))
+        try:
+            return await self._verified_read(name, request, binding, retired=False, pending=pending)
+        except _DocumentRefusedError:
+            await self._withdraw_refused_read(alias, binding)
+            raise
 
     async def prepare(self, name: str, path: str) -> PreparedDocument | None:
         """Capture physical identity before an explicit healthy notebook use."""
@@ -926,6 +1235,15 @@ class DocumentRecovery:
         return {item.name: item for item in entries}
 
     async def _selection(self, name: str) -> _Selection:
+        if self.native:
+            binding = self._bound.get(name)
+            return _Selection(
+                name=name,
+                exists=binding is not None,
+                current=self._current,
+                path=binding.prepared.path if binding else None,
+                kernel_id=binding.prepared.info.kernel_id if binding else None,
+            )
         actual = await self._backend.call(DOCUMENT_CHILD_TOOL, {"name": name})
         if actual.isError or actual.structuredContent is None:
             message = "The selected notebook could not be independently established."
@@ -954,10 +1272,13 @@ class DocumentRecovery:
         return observed == prepared.info and self._current_owner(prepared)
 
     @staticmethod
-    def _selection_matches(prepared: PreparedDocument, selected: _Selection) -> bool:
+    def _selection_matches(
+        prepared: PreparedDocument, selected: _Selection, *, named: bool = False
+    ) -> bool:
         return (
             selected.exists
-            and selected.current == prepared.name
+            and selected.name == prepared.name
+            and (named or selected.current == prepared.name)
             and selected.path == prepared.path
             and selected.kernel_id == prepared.info.kernel_id
             and prepared.info.kernel_generation is not None
@@ -979,7 +1300,7 @@ class DocumentRecovery:
         prepared.close()
         with anyio.CancelScope(shield=True):
             if reply is not None:
-                await self._discard(_BoundDocument(prepared, reply))
+                _ = await self._discard(_BoundDocument(prepared, reply))
             elif bind_attempted and prepared.owner == self._runtime.document_owner:
                 # A canceled/lost response may hide an allocated handle.
                 # Fence that owner's whole bounded scope before reuse.
@@ -1075,8 +1396,32 @@ class DocumentRecovery:
             "include_outputs": cell.include_outputs,
         }
 
+    async def _read_owner(
+        self, binding: _BoundDocument, pending: PendingRead | None, *, retired: bool
+    ) -> bool:
+        # An already admitted native read is independent of the execution
+        # child. If it exits mid-response, retire exactly that epoch before
+        # accepting the one response. Never issue the document request twice.
+        if pending is not None and self._backend.failed_epoch(pending.epoch):
+            if not self.native or pending.binding is not binding:
+                return False
+            if not self._backend.retired_failed_epoch(pending.epoch):
+                with anyio.fail_after(15):
+                    await self._backend.stop()
+                    await self._runtime.ensure_generation()
+                    if await self._runtime.tracked_context() != binding.prepared.info:
+                        return False
+            return self._same_read(pending)
+        return self._current_owner(binding.prepared, retired=retired)
+
     async def _verified_read(
-        self, name: str, request: dict[str, JsonValue], binding: _BoundDocument
+        self,
+        name: str,
+        request: dict[str, JsonValue],
+        binding: _BoundDocument,
+        *,
+        retired: bool = True,
+        pending: PendingRead | None = None,
     ) -> CallToolResult:
         prepared = binding.prepared
         fd = prepared.descriptor
@@ -1084,13 +1429,13 @@ class DocumentRecovery:
         if (
             fd is None
             or observed != prepared.info
-            or not self._current_owner(prepared, retired=True)
+            or not await self._read_owner(binding, pending, retired=retired)
         ):
             message = "The original document owner or runtime changed."
             raise SessionRuntimeError(message)
         identity = physical_id(os.fstat(fd))
         await self._runtime.ensure_generation()
-        if not self._current_owner(prepared, retired=True):
+        if not await self._read_owner(binding, pending, retired=retired):
             message = "The original document owner or runtime changed."
             raise SessionRuntimeError(message)
         request["handle"] = binding.reply.handle
@@ -1102,7 +1447,7 @@ class DocumentRecovery:
         observed = await self._runtime.tracked_context()
         if (
             observed != prepared.info
-            or not self._current_owner(prepared, retired=True)
+            or not await self._read_owner(binding, pending, retired=retired)
             or not matching_identity(Path(prepared.info.project), reply.path, identity)
         ):
             message = "The original document binding changed during the read."
@@ -1115,7 +1460,7 @@ class DocumentRecovery:
                 _ = self._bound.pop(alias, None)
                 if self._current == alias:
                     self._current = None
-                await self._discard(binding)
+                _ = await self._discard(binding)
             else:
                 self.clear(rotate=True, expected_owner=binding.prepared.owner)
 

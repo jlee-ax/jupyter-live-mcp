@@ -5,24 +5,34 @@
 # for actual runtime classes. They allow strict controller type checking without
 # installing the optional selected Jupyter packages in the tool environment.
 
-# ruff: noqa: A002, N802, D, ARG001, ARG002, FBT001, FBT002
+# ruff: noqa: A002, D, ARG001, ARG002, FBT001, FBT002
 # pyright: reportUninitializedInstanceVariable=false, reportUnusedParameter=false, reportMissingSuperCall=false
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    import asyncio
     from collections.abc import Callable, Iterator, Mapping
+    from contextlib import AbstractAsyncContextManager
     from contextlib import AbstractContextManager as ContextManager
     from typing import BinaryIO, Protocol, TypeVar
 
-    from mcp.types import ImageContent
     from pydantic import JsonValue
 
     # Optional selected-runtime APIs are typed explicitly; those packages are
     # deliberately not required in the separate controller environment.
     class AsyncLargeFileManager:
         root_dir: str
+
+        def mark_trusted_cells(self, nb: object, path: str = "") -> None: ...
+
+        async def _save_notebook(
+            self,
+            os_path: str,
+            nb: object,
+            capture_validation_error: dict[str, object] | None = None,
+        ) -> None: ...
 
         async def rename_file(self, old_path: str, new_path: str) -> None:
             raise NotImplementedError
@@ -93,6 +103,7 @@ if TYPE_CHECKING:
 
     class _YDocument(Protocol):
         _ymeta: Map
+        dirty: bool
         path: str | None
         ycells: Array
 
@@ -104,7 +115,35 @@ if TYPE_CHECKING:
         path: str
         number_of_subscriptions: int
 
+    class _RoomStore(Protocol):
+        lock: AbstractAsyncContextManager[object]
+
+        async def stop(self) -> None: ...
+
     class DocumentRoom:
+        def __init__(  # noqa: PLR0913, PLR0917 - pinned RTC constructor
+            self,
+            room_id: str,
+            file_format: str,
+            file_type: str,
+            file: _FileLoader,
+            event_logger: object,
+            ystore: object,
+            log: object,
+            *,
+            exception_handler: object,
+            save_delay: float | None,
+        ) -> None: ...
+        async def initialize(self) -> None: ...
+        async def stop(self) -> None: ...
+        def _emit(self, level: object, action: str, msg: str) -> None: ...
+
+        cleaner: asyncio.Task[None] | None
+        ystore: _RoomStore | None
+        _saving_document: asyncio.Task[None] | None
+
+        def _save_to_disc(self) -> asyncio.Task[None] | None: ...
+
         clients: set[object]
         room_id: str
         file_format: str
@@ -115,17 +154,50 @@ if TYPE_CHECKING:
         _update_lock: _Lock
 
     class ArbitraryFileIdManager:
+        def index(self, path: str) -> str | None: ...
+
         def get_id(self, path: str) -> str | None:
             raise NotImplementedError
 
         def get_path(self, file_id: str) -> str | None:
             raise NotImplementedError
 
+    class LogLevel:
+        INFO: object
+
     class _WebSocketServer(Protocol):
         rooms: Mapping[str, object]
+        started: asyncio.Event
+
+        async def start(self) -> None: ...
+        async def start_room(self, room: DocumentRoom) -> None: ...
+        async def delete_room(self, *, room: DocumentRoom) -> None: ...
+        def add_room(self, path: str, room: DocumentRoom) -> None: ...
+        def ystore_class(self, *, path: str, log: object) -> object: ...
+
+    def exception_logger(exception: Exception, log: object) -> bool:
+        raise NotImplementedError
+
+    def from_dict(data: dict[str, object]) -> object:
+        raise NotImplementedError
+
+    def writes(nb: object, *, capture_validation_error: dict[str, object] | None) -> str:
+        raise NotImplementedError
+
+    def rejoin_lines(book: object) -> None:
+        raise NotImplementedError
+
+    class _FileLoaders(Protocol):
+        def __contains__(self, file_id: str) -> bool: ...
+        def __getitem__(self, file_id: str) -> _FileLoader: ...
+        async def remove(self, file_id: str) -> None: ...
 
     class YDocExtension:
         ywebsocket_server: _WebSocketServer
+        log: object
+        _room_locks: dict[str, asyncio.Lock]
+        file_loaders: _FileLoaders
+        document_save_delay: float | None
 
     class _ExtensionPoint(Protocol):
         app: object
@@ -168,30 +240,4 @@ if TYPE_CHECKING:
         raise NotImplementedError
 
     def url_path_join(*paths: str) -> str:
-        raise NotImplementedError
-
-    class Cell:
-        cell_type: str
-        execution_count: int | None
-
-        def __init__(
-            self,
-            *,
-            cell_type: str,
-            source: JsonValue,
-            execution_count: int | None,
-            outputs: JsonValue,
-        ) -> None:
-            raise NotImplementedError
-
-        def get_source(self, response_format: str) -> str:
-            raise NotImplementedError
-
-        def get_overview(self) -> str:
-            raise NotImplementedError
-
-        def get_outputs(self, response_format: str) -> list[str | ImageContent]:
-            raise NotImplementedError
-
-    def format_TSV(headers: list[str], rows: list[list[str]]) -> str:
         raise NotImplementedError
