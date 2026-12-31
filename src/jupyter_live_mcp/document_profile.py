@@ -31,6 +31,7 @@ DOCUMENT_PROVENANCE_MODULE: Final = "jupyter_live_document_provenance_v1"
 DOCUMENT_ROUTE: Final = "/_jupyter-live/document-v1"
 DOCUMENT_OWNER_HEADER: Final = "X-Jupyter-Live-Document-Owner"
 DOCUMENT_CHILD_TOOL: Final = "_jupyter_live_document_selection_v1"
+DOCUMENT_GROUP_TOOL: Final = "_jupyter_live_document_selections_v1"
 _MAX_OWNER_BYTES: Final = 128
 
 _VERSIONS: Final = {
@@ -175,6 +176,19 @@ class ManagedCell(cells.ExecuteCellTool):
             return outputs
 
 observer.upstream.ExecuteCellTool = ManagedCell
+
+# Read all withheld aliases in a single event-loop turn. This private operation
+# calls the original typed observer without creating a client, moving the
+# pointer or touching an open notebook. Saved observer bytes remain unchanged.
+class SelectionGroup(observer.BaseModel):
+    entries: list[dict[str, str | bool | None]]
+
+@observer.mcp.tool(name="_jupyter_live_document_selections_v1",
+                   annotations=observer.ToolAnnotations(readOnlyHint=True, openWorldHint=False))
+async def selection_group(names: list[str]) -> SelectionGroup:
+    if not 1 < len(names) <= 32 or len(set(names)) != len(names):
+        raise ValueError("Invalid selection count")
+    return SelectionGroup(entries=[observer.selection(name).model_dump() for name in names])
 """
 )
 _CHILD_VALIDATION: Final = """
@@ -194,7 +208,8 @@ class _PreparedValidation:
     def validate(self, *args, **kwargs):
         if (not args and kwargs.keys() == {"instance", "schema"}
                 and isinstance(kwargs["schema"], dict)
-                and kwargs["schema"].get("title") in ("SelectionEvidence","SnapshotResult")):
+                and kwargs["schema"].get("title") in (
+                    "SelectionEvidence", "SelectionGroup", "SnapshotResult")):
             try:
                 if self.checks.accepts(kwargs["schema"], kwargs["instance"]):
                     return None

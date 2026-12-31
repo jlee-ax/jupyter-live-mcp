@@ -3,13 +3,17 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
 import sqlite3
 import stat
+import sys
+import tempfile
 import uuid
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
+from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar, Final, Literal, cast
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError, model_validator
@@ -18,7 +22,6 @@ from jupyter_live_mcp.runtime_models import SessionRuntimeError
 
 if TYPE_CHECKING:
     from collections.abc import Generator
-    from pathlib import Path
 
     from jupyter_live_mcp.runtime_models import SessionInfo
 
@@ -223,12 +226,12 @@ class ExecutionSummary(ExecutionIntent):
     terminal_status: TerminalStatus | None = None
 
 
-def _private_regular(path: Path) -> os.stat_result:
+def _private_regular(path: Path, *, links: int = 1) -> os.stat_result:
     details = path.lstat()
     if (
         not stat.S_ISREG(details.st_mode)
         or details.st_size > MAX_DB_BYTES
-        or details.st_nlink != 1
+        or details.st_nlink != links
         or getattr(details, "st_file_attributes", 0)
         & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
         or (
@@ -239,6 +242,63 @@ def _private_regular(path: Path) -> os.stat_result:
         message = "Tracked receipt storage is not private regular managed state."
         raise SessionRuntimeError(message)
     return details
+
+
+def _move_exclusive(source: Path, destination: Path) -> None:
+    """Move the complete schema without replacing a file or creating a second link."""
+    # A hard link followed by unlink leaves both names after process death.
+    # The next owner must never have to accept a multi-link receipt file.
+    try:
+        import ctypes  # noqa: PLC0415
+
+        libc = ctypes.CDLL(None, use_errno=True)
+        src, dst = os.fsencode(source), os.fsencode(destination)
+        if sys.platform == "darwin":
+            rename = libc.renamex_np
+            rename.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint)
+            rename.restype = ctypes.c_int
+            status = cast("int", rename(src, dst, 0x00000004))  # RENAME_EXCL
+        elif sys.platform == "linux":
+            rename = libc.renameat2
+            pair = (ctypes.c_int, ctypes.c_char_p)
+            rename.argtypes = (*pair, *pair, ctypes.c_uint)
+            rename.restype = ctypes.c_int
+            status = cast("int", rename(-100, src, -100, dst, 1))  # AT_FDCWD, RENAME_NOREPLACE
+        else:
+            raise OSError(errno.ENOSYS, "Exclusive rename unavailable.")
+    except (AttributeError, ImportError) as exc:
+        raise OSError(errno.ENOSYS, "Exclusive rename unavailable.") from exc
+    if status != 0:
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err))
+
+
+_INSTALL_LINKS: Final = 2
+_NEW_FILE: Final = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
+
+
+def _install_link(path: Path, info: os.stat_result) -> Path:
+    # Reserve this exact name for the unclaimed, complete schema. A crash
+    # before the final link may leave a staging inode, never a partial DB.
+    return path.with_name(f".{path.name}.install-{info.st_dev:x}-{info.st_ino:x}")
+
+
+def _publish_exclusive(source: Path, destination: Path) -> None:
+    """Publish a verified empty schema without taking over any existing file."""
+    try:
+        _move_exclusive(source, destination)
+    except OSError as exc:
+        if exc.errno not in {errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS, errno.EINVAL}:
+            raise
+        # Never open the final path for copying. Both links are exclusive.
+        # When the final name appears it already has the entire schema.
+        pending = _install_link(destination, source.lstat())
+        os.link(source, pending)
+        try:
+            source.unlink()
+            os.link(pending, destination)
+        finally:
+            pending.unlink()
 
 
 class PrivateReceiptStore:
@@ -263,24 +323,76 @@ class PrivateReceiptStore:
             raise SessionRuntimeError(message)
         self.path: Path = state / self.filename
 
-    def _verify_files(self, *, writable: bool) -> os.stat_result:
-        created = False
+    def _create_store(self) -> None:
+        # A failed CREATE must not turn a never-used journal into a permanently
+        # ambiguous empty file. Prepare only the empty schema, with no request
+        # or output data. Existing stores (even empty ones) are never repaired.
         marker = self.path.with_suffix(".initialized")
-        if writable and not os.path.lexists(self.path) and os.path.lexists(marker):
+        if os.path.lexists(marker):
             message = "A previously initialized receipt store is missing."
             raise SessionRuntimeError(message)
-        if writable:
-            flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
-            try:
-                descriptor = os.open(self.path, flags, 0o600)
-            except FileExistsError:
-                pass
-            else:
-                os.close(descriptor)
-                created = True
-                os.close(os.open(marker, flags, 0o600))
-        before = _private_regular(self.path)
-        if not created and not before.st_size:
+        if any(
+            os.path.lexists(self.path.with_name(self.path.name + suffix))
+            for suffix in ("-wal", "-shm", "-journal")
+        ):
+            message = "A missing receipt store has prior journal files."
+            raise SessionRuntimeError(message)
+        with tempfile.TemporaryDirectory(prefix=".receipt-init-", dir=self.path.parent) as folder:
+            ready = Path(folder) / self.path.name
+            os.close(os.open(ready, _NEW_FILE, 0o600))
+            with closing(
+                sqlite3.connect(
+                    ready.as_uri() + "?mode=rw", uri=True, isolation_level=None, timeout=5
+                )
+            ) as db:
+                self._configure(db, writable=True, initialize=True)
+                self._schema(db, initialize=False)
+            if not _private_regular(ready).st_size:
+                message = "The new receipt schema is unavailable."
+                raise SessionRuntimeError(message)
+            _publish_exclusive(ready, self.path)
+
+    def _finish_link(self, details: os.stat_result) -> None:
+        # The owner may have stopped between linking the new DB and removing
+        # its private staging name. No claim can precede .initialized.
+        pending = _install_link(self.path, details)
+        if (
+            not os.path.lexists(pending)
+            or os.path.lexists(self.path.with_suffix(".initialized"))
+            or any(
+                os.path.lexists(self.path.with_name(self.path.name + suffix))
+                for suffix in ("-wal", "-shm", "-journal")
+            )
+        ):
+            return
+        original = _private_regular(self.path, links=_INSTALL_LINKS)
+        if not os.path.samestat(original, _private_regular(pending, links=_INSTALL_LINKS)):
+            return
+        # Check the pristine schema without creating sidecars or running
+        # recovery on an unknown file. Never unlink the final pathname.
+        with closing(
+            sqlite3.connect(pending.as_uri() + "?mode=ro&immutable=1", uri=True, timeout=5)
+        ) as db:
+            _ = db.execute("PRAGMA trusted_schema=OFF")
+            self._schema(db, initialize=False)
+            if db.execute("SELECT 1 FROM op LIMIT 1").fetchone() is not None:
+                return
+        if os.path.samestat(
+            original, _private_regular(pending, links=_INSTALL_LINKS)
+        ) and os.path.samestat(original, _private_regular(self.path, links=_INSTALL_LINKS)):
+            pending.unlink()
+
+    def _verify_files(self, *, writable: bool) -> os.stat_result:
+        if writable and not os.path.lexists(self.path):
+            self._create_store()
+        try:
+            before = _private_regular(self.path)
+        except SessionRuntimeError:
+            if not writable or (current := self.path.lstat()).st_nlink != _INSTALL_LINKS:
+                raise
+            self._finish_link(current)
+            before = _private_regular(self.path)
+        if not before.st_size:
             message = "Existing receipt storage is empty. No new request was sent."
             raise SessionRuntimeError(message)
         for suffix in ("-wal", "-shm", "-journal"):
@@ -293,8 +405,23 @@ class PrivateReceiptStore:
                 raise SessionRuntimeError(message)
         return before
 
-    def _configure(self, connection: sqlite3.Connection, *, writable: bool) -> None:
+    def _mark_initialized(self) -> None:
+        # No claim can be written without this fence. If space runs out
+        # creating the marker, the next explicit attempt keeps the same DB.
+        # Never mark an unknown or malformed existing schema as ours.
+        marker = self.path.with_suffix(".initialized")
+        try:
+            _ = _private_regular(marker)
+        except FileNotFoundError:
+            os.close(os.open(marker, _NEW_FILE, 0o600))
+            _ = _private_regular(marker)
+
+    def _configure(
+        self, connection: sqlite3.Connection, *, writable: bool, initialize: bool = False
+    ) -> None:
         _ = connection.execute("PRAGMA trusted_schema=OFF")
+        if not initialize:
+            self._schema(connection, initialize=False)
         if writable:
             _ = connection.execute("PRAGMA synchronous=EXTRA")
             mode = cast(
@@ -306,15 +433,11 @@ class PrivateReceiptStore:
             if (mode, durability) != ("delete", 3):
                 message = "Unsupported receipt database durability mode."
                 raise SessionRuntimeError(message)
-            version = cast("tuple[object]", connection.execute("PRAGMA user_version").fetchone())[0]
-            if version == 0:
+            if initialize:
                 with self._transaction(connection):
                     self._schema(connection, initialize=True)
-            else:
-                self._schema(connection, initialize=False)
         else:
             _ = connection.execute("PRAGMA query_only=ON")
-            self._schema(connection, initialize=False)
 
     @contextmanager
     def _connection(self, *, writable: bool) -> Generator[sqlite3.Connection]:
@@ -331,6 +454,8 @@ class PrivateReceiptStore:
             if (before.st_dev, before.st_ino) != (after.st_dev, after.st_ino):
                 message = "Receipt storage identity changed."
                 raise SessionRuntimeError(message)
+            if writable:
+                self._mark_initialized()
             yield connection
         except (OSError, sqlite3.Error, ValidationError, ValueError):
             # No SQL or parser details, code, credentials or notebook outputs in error strings.

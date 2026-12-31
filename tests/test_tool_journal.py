@@ -4,8 +4,12 @@
 from __future__ import annotations
 
 import asyncio
+import errno
+import json
 import os
 import sqlite3
+import subprocess
+import sys
 import uuid
 from contextlib import asynccontextmanager, closing
 from pathlib import Path
@@ -25,9 +29,11 @@ from test_execution_receipts import (  # pyright: ignore[reportImplicitRelativeI
     selected,
 )
 
+from jupyter_live_mcp import execution_ledger
 from jupyter_live_mcp.backend import BackendConnection
 from jupyter_live_mcp.controller import NOTEBOOK_TOOLS, Controller
 from jupyter_live_mcp.document_profile import DOCUMENT_CHILD_TOOL
+from jupyter_live_mcp.document_recovery import DocumentRecovery, ExecutionSnapshotError
 from jupyter_live_mcp.execution_ledger import MAX_OUTPUT_BYTES
 from jupyter_live_mcp.runtime import SessionManager
 from jupyter_live_mcp.runtime_models import SessionRuntimeError
@@ -118,6 +124,81 @@ async def test_all_notebook_tools_recover_exact_results_without_redispatch(
             "read_execution_receipt", {**options, "operation_id": first.operation_id}
         )
         assert ToolRecord.model_validate_json(text(stored)).tool == first.tool
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("failure", ["loss", "refused", "wrong_type", "partial"])
+async def test_lost_execution_snapshot_is_retained_without_redispatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    """A retained pre-execution error is a reply, even after the controller detaches."""
+    trace: list[str] = []
+
+    def ready(_backend: BackendConnection) -> bool:
+        return True
+
+    async def snapshot(
+        _docs: DocumentRecovery, action: str, alias: JsonValue, args: dict[str, JsonValue]
+    ) -> None:
+        trace.append(action)
+        assert alias is None
+        assert args == {"cell_index": 0, "expected_revision": "a" * 32}
+        if failure == "loss":
+            message = "No code sent."
+            raise ExecutionSnapshotError(message)
+        _ = await _docs._request(  # pyright: ignore[reportPrivateUsage]
+            {"op": action, "args": args}, editing=True
+        )
+        pytest.fail("an unconfirmed source cannot reach execution")
+
+    async def response(
+        _docs: DocumentRecovery, body: dict[str, JsonValue], **_kwargs: object
+    ) -> object:
+        assert body["op"] == "execute_cell"
+        if failure == "refused":
+            message = "The original live document could not be verified."
+            raise SessionRuntimeError(message)
+        if failure == "wrong_type":
+            return []
+        return {"source": "never_run()"}
+
+    async def unexpected(name: str, _args: dict[str, JsonValue]) -> None:
+        trace.append(name)
+        pytest.fail("no code or output should be sent")
+
+    async with _controller(tmp_path, monkeypatch) as (controller, info):
+        monkeypatch.setattr(BackendConnection, "document_observer_ready", property(ready))
+        monkeypatch.setattr(DocumentRecovery, "edit_request", snapshot)
+        monkeypatch.setattr(DocumentRecovery, "_document_reply", response)
+        monkeypatch.setattr(controller.backend, "call", unexpected)
+        controller.backend.tools = [
+            Tool(name=name, inputSchema={"type": "object"})
+            for name in ("execute_cell", "_jupyter_live_execute_snapshot_v1")
+        ]
+        op = str(uuid.uuid4())
+        request: dict[str, JsonValue] = {
+            "cell_index": 0,
+            "expected_revision": "a" * 32,
+            "operation_id": op,
+        }
+        reply = await controller.call("execute_cell", request)
+        assert reply.isError
+        assert reply.structuredContent
+        assert reply.structuredContent["status"] == "EXECUTION_UNSENT"
+        assert reply.structuredContent["executed"] is False
+        assert await controller.call("execute_cell", request) == reply
+        _ = await controller.runtime.detach()
+        receipt = await controller.call(
+            "read_execution_receipt",
+            {"kind": "notebook", "state_dir": info.state_dir, "operation_id": op},
+        )
+        record = await run_sync(ToolJournal(Path(info.state_dir)).read, op)
+        assert record.state == "ERROR"
+        assert record.response == reply
+        # Compare every public JSON field directly. The 1.29 SDK treats a
+        # decoded "meta": null as an extra field instead of the "_meta" alias.
+        assert json.loads(text(receipt)) == record.model_dump(mode="json")
+        assert trace == ["execute_cell"]
 
 
 @pytest.mark.anyio
@@ -260,6 +341,387 @@ async def test_waiting_execution_cannot_follow_a_new_owner_or_generation(
                 )
         assert not sent
         assert not await anyio.Path(ToolJournal(Path(info.state_dir)).path).exists()
+
+
+def test_first_create_full_never_publishes_an_empty_journal(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    real = sqlite3.connect
+    calls: list[str] = []
+
+    def limited(database: str, **options: object) -> sqlite3.Connection:
+        connection = real(database, uri=True, isolation_level=None)
+        assert options.get("uri") is True
+        assert connection.execute("PRAGMA max_page_count=2").fetchone() == (2,)
+        calls.append(database)
+        return connection
+
+    with peer() as fixture:
+        info, _ = selected(tmp_path / "root", fixture)
+        journal = ToolJournal(Path(info.state_dir))
+        intent = _intent(str(uuid.uuid4()), "execute_cell", {}, info)
+        with monkeypatch.context() as patch:
+            patch.setattr("jupyter_live_mcp.execution_ledger.sqlite3.connect", limited)
+            with pytest.raises(SessionRuntimeError, match="unavailable or damaged"):
+                _ = journal.claim(intent)
+        assert len(calls) == 1
+        assert not journal.path.exists()
+        assert not journal.path.with_suffix(".initialized").exists()
+        assert not list(journal.path.parent.glob(".receipt-init-*"))
+        assert journal.claim(intent) is None
+        journal.finish(intent, _reply("exactly once"), TOKEN)
+        prior = journal.claim(intent)
+        assert prior is not None
+        assert prior.state == "RETURNED"
+
+
+@pytest.mark.parametrize("suffix", ["-journal", "-wal", "-shm", ".initialized"])
+def test_refuse_new_journal_over_prior_storage_evidence(tmp_path: Path, suffix: str) -> None:
+    with peer() as fixture:
+        info, _ = selected(tmp_path / "root", fixture)
+        journal = ToolJournal(Path(info.state_dir))
+        path = journal.path
+        old = (
+            path.with_suffix(suffix)
+            if suffix.startswith(".")
+            else path.with_name(path.name + suffix)
+        )
+        _ = old.write_bytes(b"prior")
+        old.chmod(0o600)
+        with pytest.raises(SessionRuntimeError, match=r"missing|prior|[Uu]nexpected"):
+            _ = journal.claim(_intent(str(uuid.uuid4()), "read_cell", {}, info))
+        assert old.read_bytes() == b"prior"
+        assert not path.exists()
+
+
+@pytest.mark.parametrize("error", ["ENOSPC", "ENOTSUP", "EOPNOTSUPP", "ENOSYS", "EINVAL", "EEXIST"])
+def test_initial_publication_error_never_overwrites_or_rearms(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    error: str,
+) -> None:
+    reason = {
+        "ENOSPC": errno.ENOSPC,
+        "ENOTSUP": errno.ENOTSUP,
+        "EOPNOTSUPP": errno.EOPNOTSUPP,
+        "ENOSYS": errno.ENOSYS,
+        "EINVAL": errno.EINVAL,
+        "EEXIST": errno.EEXIST,
+    }[error]
+    with peer() as fixture:
+        info, _ = selected(tmp_path / "root", fixture)
+        journal = ToolJournal(Path(info.state_dir))
+        intent = _intent(str(uuid.uuid4()), "read_cell", {}, info)
+
+        def blocked(_source: Path, dest: Path) -> None:
+            assert dest == journal.path
+            if reason == errno.EEXIST:
+                _ = dest.write_bytes(b"prior")
+            raise OSError(reason, "simulated publication failure")
+
+        with monkeypatch.context() as patch:
+            patch.setattr("jupyter_live_mcp.execution_ledger._move_exclusive", blocked)
+            if error in {"ENOTSUP", "EOPNOTSUPP", "ENOSYS", "EINVAL"}:
+                assert journal.claim(intent) is None
+            else:
+                with pytest.raises(SessionRuntimeError, match="unavailable"):
+                    _ = journal.claim(intent)
+        if reason == errno.EEXIST:
+            assert journal.path.read_bytes() == b"prior"
+            return
+        if reason == errno.ENOSPC:
+            assert not journal.path.with_suffix(".initialized").exists()
+            assert not journal.path.exists()
+            assert journal.claim(intent) is None
+        assert journal.path.with_suffix(".initialized").exists()
+        journal.finish(intent, _reply("one"), TOKEN)
+        assert journal.claim(intent) is not None
+        assert not list(journal.path.parent.glob(".receipt-init-*"))
+        journal.path.unlink()
+        with pytest.raises(SessionRuntimeError, match="missing"):
+            _ = journal.claim(intent)
+
+
+_STOP_AFTER_PUBLICATION = """
+import os, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from jupyter_live_mcp import execution_ledger as ledger
+from jupyter_live_mcp.tool_journal import ToolJournal
+
+store = ToolJournal(Path(sys.argv[2]))
+publish = ledger._publish_exclusive
+
+def interrupted(source, destination):
+    publish(source, destination)
+    assert destination == store.path and destination.stat().st_size
+    os._exit(73)
+
+ledger._publish_exclusive = interrupted
+with store._connection(writable=True):
+    raise AssertionError("missed interruption")
+"""
+
+
+def test_crash_after_publication_preserves_single_unclaimed_journal(tmp_path: Path) -> None:
+    with peer() as fixture:
+        info, _ = selected(tmp_path / "root", fixture)
+        state = Path(info.state_dir)
+        journal = ToolJournal(state)
+        child = subprocess.run(  # noqa: S603
+            [
+                sys.executable,
+                "-IB",
+                "-c",
+                _STOP_AFTER_PUBLICATION,
+                str(Path(execution_ledger.__file__).parents[1]),
+                str(state),
+            ],
+            check=False,
+            timeout=30,
+        )
+        assert child.returncode == 73
+        before = journal.path.stat()
+        assert before.st_nlink == 1
+        assert not journal.path.with_suffix(".initialized").exists()
+        intent = _intent(str(uuid.uuid4()), "read_cell", {}, info)
+        assert journal.claim(intent) is None
+        assert os.path.samestat(before, journal.path.stat())
+        journal.finish(intent, _reply("published once"), TOKEN)
+        assert ToolJournal(state).claim(intent) is not None
+
+
+@pytest.mark.parametrize(
+    "fallback",
+    [
+        pytest.param(None, id="native"),
+        pytest.param(errno.ENOSYS, id="ENOSYS"),
+        pytest.param(errno.ENOTSUP, id="ENOTSUP"),
+    ],
+)
+def test_publication_never_replaces_an_existing_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fallback: int | None
+) -> None:
+    link = os.link
+    linked: list[Path] = []
+
+    def attempt(source: Path, destination: Path) -> None:
+        linked.append(destination)
+        link(source, destination)
+
+    def unsupported(_source: Path, _destination: Path) -> None:
+        assert fallback is not None
+        raise OSError(fallback, "exclusive rename unavailable")
+
+    monkeypatch.setattr(os, "link", attempt)
+    if fallback is not None:
+        monkeypatch.setattr("jupyter_live_mcp.execution_ledger._move_exclusive", unsupported)
+    incoming, original = tmp_path / "candidate", tmp_path / "existing"
+    _ = incoming.write_bytes(b"empty schema")
+    _ = original.write_bytes(b"previous receipts")
+    before = original.stat()
+    with pytest.raises(FileExistsError):
+        execution_ledger._publish_exclusive(incoming, original)  # pyright: ignore[reportPrivateUsage]
+    assert os.path.samestat(before, original.stat())
+    assert original.stat().st_nlink == before.st_nlink == 1
+    assert original.read_bytes() == b"previous receipts"
+    # The link fallback consumes the candidate before trying the final name.
+    # The existing journal and the absence of a pending link are invariant.
+    assert not list(tmp_path.glob(".existing.install-*"))
+    if fallback is not None:
+        assert linked
+    if linked:
+        assert len(linked) == 2
+        assert linked[-1] == original
+        assert not incoming.exists()
+    else:
+        assert incoming.read_bytes() == b"empty schema"
+
+
+def test_failed_fallback_link_never_installs_a_partial_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    incoming, path = tmp_path / "candidate", tmp_path / "new"
+    original = os.link
+
+    def unsupported(_source: Path, _destination: Path) -> None:
+        raise OSError(errno.ENOSYS, "no exclusive rename")
+
+    def limited(source: Path, target: Path) -> None:
+        if target == path:
+            raise OSError(errno.ENOSPC, "no space for final link")
+        original(source, target)
+
+    monkeypatch.setattr("jupyter_live_mcp.execution_ledger._move_exclusive", unsupported)
+    with monkeypatch.context() as patch:
+        _ = incoming.write_bytes(b"published once")
+        patch.setattr(os, "link", limited)
+        with pytest.raises(OSError, match="no space for final link"):
+            execution_ledger._publish_exclusive(incoming, path)  # pyright: ignore[reportPrivateUsage]
+    assert not path.exists()
+    _ = incoming.write_bytes(b"published once")
+    execution_ledger._publish_exclusive(incoming, path)  # pyright: ignore[reportPrivateUsage]
+    assert path.read_bytes() == b"published once"
+    _ = incoming.write_bytes(b"wrong")
+    with pytest.raises(FileExistsError):
+        execution_ledger._publish_exclusive(incoming, path)  # pyright: ignore[reportPrivateUsage]
+    assert path.read_bytes() == b"published once"
+
+
+_STOP_DURING_LINK = """
+import errno, os, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from jupyter_live_mcp import execution_ledger as ledger
+from jupyter_live_mcp.tool_journal import ToolJournal
+
+store = ToolJournal(Path(sys.argv[2]))
+link = os.link
+
+def unsupported(*args):
+    raise OSError(errno.ENOTSUP, "exclusive rename unsupported")
+
+def interrupted(src, dst):
+    if dst == store.path and sys.argv[3] == "before":
+        os._exit(73)
+    link(src, dst)
+    if dst == store.path:
+        assert dst.stat().st_size > 0 and dst.stat().st_nlink == 2
+        os._exit(74)
+
+ledger._move_exclusive = unsupported
+os.link = interrupted
+with store._connection(writable=True):
+    raise AssertionError("missed publication")
+"""
+
+
+@pytest.mark.parametrize("point", ["before", "after"])
+def test_fallback_death_only_leaves_an_unclaimed_schema(tmp_path: Path, point: str) -> None:
+    with peer() as fixture:
+        info, _ = selected(tmp_path / "root", fixture)
+        state = Path(info.state_dir)
+        journal = ToolJournal(state)
+        attempt = subprocess.run(  # noqa: S603
+            [
+                sys.executable,
+                "-IB",
+                "-c",
+                _STOP_DURING_LINK,
+                str(Path(execution_ledger.__file__).parents[1]),
+                str(state),
+                point,
+            ],
+            check=False,
+            timeout=20,
+        )
+        assert attempt.returncode == (73 if point == "before" else 74)
+        assert journal.path.exists() is (point == "after")
+        assert not journal.path.with_suffix(".initialized").exists()
+        previous = journal.path.stat() if point == "after" else None
+        intent = _intent(str(uuid.uuid4()), "read_cell", {}, info)
+        assert journal.claim(intent) is None
+        if previous is not None:
+            assert previous.st_nlink == 2
+            assert os.path.samestat(previous, journal.path.stat())
+        assert journal.path.stat().st_nlink == 1
+        journal.finish(intent, _reply("published once"), TOKEN)
+        assert journal.claim(intent) is not None
+
+
+def test_existing_empty_sqlite_is_not_a_new_receipt_store(tmp_path: Path) -> None:
+    with peer() as fixture:
+        info, _ = selected(tmp_path / "root", fixture)
+        journal = ToolJournal(Path(info.state_dir))
+        with closing(sqlite3.connect(journal.path)) as db:
+            _ = db.execute("VACUUM")
+        journal.path.chmod(0o600)
+        before = journal.path.read_bytes()
+        assert before
+        with pytest.raises(SessionRuntimeError, match="unsupported schema"):
+            _ = journal.claim(_intent(str(uuid.uuid4()), "read_cell", {}, info))
+        assert journal.path.read_bytes() == before
+        assert not journal.path.with_suffix(".initialized").exists()
+
+
+@pytest.mark.parametrize("blocker", ["claimed", "marker", "sidecar", "foreign", "extra"])
+def test_crash_recovery_does_not_unlink_an_unproven_store(tmp_path: Path, blocker: str) -> None:
+    journal = ToolJournal(tmp_path)
+    path = journal.path
+    journal._create_store()  # pyright: ignore[reportPrivateUsage]
+    if blocker == "claimed":
+        with closing(sqlite3.connect(path)) as db:
+            _ = db.execute("INSERT INTO op VALUES ('a','read_cell','digest','RUNNING',0,NULL,NULL)")
+            db.commit()
+    if blocker == "marker":
+        path.with_suffix(".initialized").touch(mode=0o600)
+    if blocker == "sidecar":
+        path.with_name(path.name + "-journal").touch(mode=0o600)
+    pending = execution_ledger._install_link(path, path.stat())  # pyright: ignore[reportPrivateUsage]
+    if blocker in {"foreign", "extra"}:
+        (tmp_path / "extra").hardlink_to(path)
+    if blocker == "foreign":
+        _ = pending.write_text("other", encoding="utf-8")
+        pending.chmod(0o600)
+    else:
+        pending.hardlink_to(path)
+    before = {f.name: f.read_bytes() for f in tmp_path.iterdir()}
+    with pytest.raises(SessionRuntimeError, match="private regular"):
+        _ = journal._verify_files(writable=True)  # pyright: ignore[reportPrivateUsage]
+    assert before == {f.name: f.read_bytes() for f in tmp_path.iterdir()}
+
+
+def test_existing_linked_journal_is_never_adopted_or_repaired(tmp_path: Path) -> None:
+    with peer() as fixture:
+        info, _ = selected(tmp_path / "root", fixture)
+        journal = ToolJournal(Path(info.state_dir))
+        op = str(uuid.uuid4())
+        intent = _intent(op, "read_cell", {}, info)
+        assert journal.claim(intent) is None
+        journal.finish(intent, _reply("retained"), TOKEN)
+        prior = journal.path.read_bytes()
+        alias = journal.path.with_suffix(".copy")
+        alias.hardlink_to(journal.path)
+        with pytest.raises(SessionRuntimeError, match="private regular"):
+            _ = journal.claim(intent)
+        with pytest.raises(SessionRuntimeError, match="private regular"):
+            _ = journal.read(op)
+        assert alias.samefile(journal.path)
+        assert alias.read_bytes() == prior
+        alias.unlink()
+        assert journal.read(op).state == "RETURNED"
+
+
+def test_marker_failure_preserves_unclaimed_database(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    real = os.open
+    with peer() as fixture:
+        info, _ = selected(tmp_path / "root", fixture)
+        journal = ToolJournal(Path(info.state_dir))
+        marker = journal.path.with_suffix(".initialized")
+        intent = _intent(str(uuid.uuid4()), "read_cell", {}, info)
+
+        def full(
+            path: str | Path, flags: int, mode: int = 0o777, *, dir_fd: int | None = None
+        ) -> int:
+            if path == marker:
+                raise OSError(errno.ENOSPC, "no space for marker")
+            return real(path, flags, mode, dir_fd=dir_fd)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "open", full)
+            with pytest.raises(SessionRuntimeError, match="unavailable"):
+                _ = journal.claim(intent)
+        assert not marker.exists()
+        initial = journal.path.stat()
+        assert not journal.summaries()
+        assert journal.claim(intent) is None
+        assert marker.is_file()
+        assert os.path.samestat(initial, journal.path.stat())
+        assert journal.claim(intent) is not None
 
 
 def test_zero_length_database_does_not_rearm_a_claim(tmp_path: Path) -> None:

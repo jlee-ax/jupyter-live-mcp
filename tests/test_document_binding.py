@@ -44,7 +44,7 @@ from test_execution_receipts import (  # pyright: ignore[reportImplicitRelativeI
 
 from jupyter_live_mcp.backend import BackendConnection, BackendTransportLostError, reply_tool
 from jupyter_live_mcp.controller import Controller
-from jupyter_live_mcp.document_profile import DOCUMENT_PROFILE
+from jupyter_live_mcp.document_profile import DOCUMENT_GROUP_TOOL, DOCUMENT_PROFILE
 from jupyter_live_mcp.document_provenance import owner_lock_format
 from jupyter_live_mcp.document_recovery import (
     DocumentRecovery,
@@ -246,9 +246,70 @@ async def test_unknown_or_conflict_binding_response_fences_exact_owner(
 
 
 @pytest.mark.anyio
+async def test_group_observer_requires_the_exact_complete_ordered_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An advertised group must never widen authority via a per-name retry."""
+    names = [f"book-{i}" for i in range(32)]
+    rows = [
+        _Selection(
+            name=name, exists=True, path=f"{name}.ipynb", current=names[-1], kernel_id=GEN
+        ).model_dump()
+        for name in names
+    ]
+    async with anyio.create_task_group() as tasks:
+        backend = BackendConnection(tasks)
+        doc = DocumentRecovery(SessionManager(tmp_path), backend)
+        observe = doc._selection_group  # pyright: ignore[reportPrivateUsage]
+        replies: list[CallToolResult] = []
+        sent: list[str] = []
+
+        async def reply(name: str, args: dict[str, JsonValue]) -> CallToolResult:
+            assert name == DOCUMENT_GROUP_TOOL
+            assert args == {"names": names}
+            sent.append(name)
+            return replies.pop()
+
+        monkeypatch.setattr(backend, "call", reply)
+        assert await observe(names) is None
+        assert not sent
+        backend.tools = [Tool(name=DOCUMENT_GROUP_TOOL, inputSchema={"type": "object"})]
+        replies.append(CallToolResult(content=[], structuredContent={"entries": rows}))
+        verified = await observe(names)
+        assert verified
+        assert list(verified) == names
+        assert [item.model_dump() for item in verified.values()] == rows
+        invalid = [
+            CallToolResult(content=[], isError=True, structuredContent={"entries": rows}),
+            CallToolResult(content=[]),
+            CallToolResult(content=[], structuredContent={"entries": rows, "extra": True}),
+            *[
+                CallToolResult(content=[], structuredContent={"entries": bad})
+                for bad in (
+                    rows[:-1],
+                    [*rows, rows[0]],
+                    rows[::-1],
+                    [rows[1], *rows[1:]],
+                    [{**rows[0], "name": "unknown"}, *rows[1:]],
+                    [{**rows[0], "current": None}, *rows[1:]],
+                    [{**rows[0], "exists": 1}, *rows[1:]],
+                    [{**rows[0], "extra": 1}, *rows[1:]],
+                )
+            ],
+        ]
+        for result in invalid:
+            replies.append(result)
+            with pytest.raises((SessionRuntimeError, ValueError)):
+                _ = await observe(names)
+        assert not replies
+        assert len(sent) == len(invalid) + 1
+
+
+@pytest.mark.anyio
 @pytest.mark.parametrize("loss", [False, True])
+@pytest.mark.parametrize("group", [False, True])
 async def test_manager_mutation_withholds_stale_alias_even_when_original_generation_survives(  # noqa: PLR0915, C901
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, loss: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, loss: bool, group: bool
 ) -> None:
     monkeypatch.setattr("jupyter_live_mcp.runtime.kernel_generation", fake_generation)
     monkeypatch.setattr("jupyter_live_mcp.runtime.document_profile_supported", _supported)
@@ -269,6 +330,9 @@ async def test_manager_mutation_withholds_stale_alias_even_when_original_generat
                 Tool(name=name, inputSchema={"type": "object"})
                 for name in ("read_cell", "use_notebook", "execute_cell")
             ]
+            batch_proofs: list[list[str]] = []
+            if group:
+                backend.tools.append(Tool(name=DOCUMENT_GROUP_TOOL, inputSchema={"type": "object"}))
             monkeypatch.setattr(
                 BackendConnection, "ready", BackendConnection.document_observer_ready
             )
@@ -316,6 +380,20 @@ async def test_manager_mutation_withholds_stale_alias_even_when_original_generat
 
             async def toy_backend(name: str, args: dict[str, JsonValue]) -> CallToolResult:
                 nonlocal current
+                if name == DOCUMENT_GROUP_TOOL:
+                    assert group
+                    names = args["names"]
+                    assert isinstance(names, list)
+                    assert names == ["clone", ALIAS]
+                    batch_proofs.append([str(alias) for alias in names])
+                    return CallToolResult(
+                        content=[],
+                        structuredContent={
+                            "entries": [
+                                (await toy_selection(str(alias))).model_dump() for alias in names
+                            ]
+                        },
+                    )
                 ordinary_calls.append(name)
                 if name == "use_notebook":
                     current = str(args["notebook_name"])
@@ -376,6 +454,7 @@ async def test_manager_mutation_withholds_stale_alias_even_when_original_generat
                 assert result.content[0].type == "text"
                 assert len([x for x in calls if x["op"] == "bind"]) == 2
                 assert ordinary_calls == ["use_notebook", "use_notebook", "execute_cell"]
+                assert batch_proofs == ([["clone", ALIAS]] if group and not loss else [])
                 assert len(tickets) == 1
                 assert tickets[0].operation == "execute_cell"
                 prior_count = len(calls)

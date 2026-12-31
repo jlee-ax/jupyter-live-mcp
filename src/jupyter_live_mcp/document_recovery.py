@@ -26,6 +26,7 @@ from pydantic import BaseModel, ConfigDict, Field, JsonValue, TypeAdapter, Valid
 
 from jupyter_live_mcp.document_profile import (
     DOCUMENT_CHILD_TOOL,
+    DOCUMENT_GROUP_TOOL,
     DOCUMENT_OWNER_HEADER,
     DOCUMENT_PROFILE,
     DOCUMENT_ROUTE,
@@ -61,6 +62,10 @@ _MAX_PORT: Final = 65535
 _READ_TOOLS: Final = frozenset({"read_notebook", "read_cell"})
 
 
+class ExecutionSnapshotError(SessionRuntimeError):
+    """The revision-only document request failed before kernel dispatch."""
+
+
 class _DocumentRefusedError(SessionRuntimeError):
     """The adapter refused; a bind may already have allocated an unseen handle."""
 
@@ -69,12 +74,40 @@ class _Message(BaseModel):
     model_config: ClassVar[ConfigDict] = ConfigDict(extra="forbid", strict=True)
 
 
+class _ExecutionSource(_Message):
+    cell_id: str = Field(min_length=1, max_length=64, pattern=r"^[^\x00]+$")
+    cell_index: int = Field(ge=0)
+    source: str
+    revision: str = Field(pattern=r"^[a-f0-9]{32}$")
+
+
+def _check_source_reply(value: object, args: JsonValue) -> None:
+    """Check the complete revision-only reply before the kernel can run."""
+    reply = _EDIT_REPLY.validate_python(value, strict=True)
+    if len(reply) == 1 and reply.get("conflict") is True:
+        return
+    snapshot = _ExecutionSource.model_validate(reply)
+    index = args.get("cell_index") if isinstance(args, dict) else None
+    # Mirror the adapter's UTF-8 budget before the private handoff.
+    if (
+        type(index) is not int
+        or index != snapshot.cell_index
+        or len(snapshot.source.encode()) > _MAX_EDIT
+    ):
+        message = "Unconfirmed execution source."
+        raise ValueError(message)
+
+
 class _Selection(_Message):
     name: str
     exists: bool
     path: str | None
     current: str | None
     kernel_id: str | None
+
+
+class _SelectionGroup(_Message):
+    entries: list[_Selection] = Field(min_length=2, max_length=_MAX_BINDINGS)
 
 
 class _BindReply(_Message):
@@ -164,6 +197,22 @@ def _unique_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
 def _reject_constant(_value: str) -> object:
     msg = "Nonfinite document response number"
     raise ValueError(msg)
+
+
+def _failed_observation(action: JsonValue, *, editing: bool) -> SessionRuntimeError:
+    if not editing:
+        msg = "Document continuity is unverified; no repair or execution was attempted."
+        return SessionRuntimeError(msg)
+    # This route only reads source and issues a revision. The separate
+    # insert-and-run route may already have modified the document.
+    if action == "execute_cell":
+        msg = (
+            "This call did not send code to the kernel. Earlier edits may remain. "
+            "Read the current cell with for_edit=true before deciding what to run."
+        )
+        return ExecutionSnapshotError(msg)
+    msg = "Edit outcome is UNKNOWN. Inspect the live notebook before continuing."
+    return SessionRuntimeError(msg)
 
 
 def _bounded_document_json(raw: bytes) -> object:
@@ -568,6 +617,24 @@ class DocumentRecovery:
         editing: bool = False,
         before_send: Callable[[], None] | None = None,
     ) -> object:
+        if not editing or body.get("op") != "execute_cell":
+            return await self._document_reply(body, editing=editing, before_send=before_send)
+        # Only this source request is read-only with respect to the notebook.
+        # Its revision can be consumed, but kernel dispatch is still separate.
+        try:
+            reply = await self._document_reply(body, editing=True, before_send=before_send)
+            _check_source_reply(reply, body.get("args"))
+        except (SessionRuntimeError, ValueError):
+            raise _failed_observation(body.get("op"), editing=True) from None
+        return reply
+
+    async def _document_reply(
+        self,
+        body: dict[str, JsonValue],
+        *,
+        editing: bool = False,
+        before_send: Callable[[], None] | None = None,
+    ) -> object:
         info, owner = self._runtime.info, self._runtime.document_owner
         if (
             info is None
@@ -623,12 +690,7 @@ class DocumentRecovery:
                     raise SessionRuntimeError(msg)
                 return _bounded_document_json(bytes(data))
         except (httpx2.HTTPError, ValueError, TimeoutError):
-            msg = (
-                "Edit outcome is UNKNOWN. Inspect the live notebook before continuing."
-                if editing
-                else "Document continuity is unverified; no repair or execution was attempted."
-            )
-            raise SessionRuntimeError(msg) from None
+            raise _failed_observation(body.get("op"), editing=editing) from None
 
     async def _discard(self, binding: _BoundDocument) -> None:
         # Local authority is removed even if metadata-only revoke cannot
@@ -768,8 +830,10 @@ class DocumentRecovery:
         observed_current: set[str | None],
     ) -> None:
         """Inspect independently affected current/alias evidence without creating a binding."""
-        for alias, binding in {**self._bound, **change.bindings}.items():
-            actual = await self._selection(alias)
+        bindings = {**self._bound, **change.bindings}
+        group = await self._selection_group(list(bindings)) if len(bindings) > 1 else None
+        for alias, binding in bindings.items():
+            actual = group[alias] if group is not None else await self._selection(alias)
             observed_current.add(actual.current)
             if self._binding_matches(binding, actual, change):
                 if alias in change.bindings:
@@ -844,6 +908,21 @@ class DocumentRecovery:
             # An unsupported original selection still uses the original
             # explicit healthy route. It cannot acquire recovery authority.
             return None
+
+    async def _selection_group(self, names: list[str]) -> dict[str, _Selection] | None:
+        # Fall back only on a child that never advertised the batch operation.
+        # A missing, malformed or partial answer cannot re-enable an alias.
+        if not any(tool.name == DOCUMENT_GROUP_TOOL for tool in self._backend.tools):
+            return None
+        actual = await self._backend.call(DOCUMENT_GROUP_TOOL, {"names": [*names]})
+        if actual.isError or actual.structuredContent is None:
+            message = "The selected notebooks could not be independently established."
+            raise SessionRuntimeError(message)
+        entries = _SelectionGroup.model_validate(actual.structuredContent).entries
+        if [item.name for item in entries] != names or len({item.current for item in entries}) != 1:
+            message = "The selection group does not match the requested notebooks."
+            raise SessionRuntimeError(message)
+        return {item.name: item for item in entries}
 
     async def _selection(self, name: str) -> _Selection:
         actual = await self._backend.call(DOCUMENT_CHILD_TOOL, {"name": name})

@@ -47,7 +47,8 @@ def with_operation_id(tool: Tool) -> Tool:
             "pattern": "^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$",
             "description": (
                 "Optional unique UUID. Save this call and its bounded result privately. "
-                "Reuse only to recover the same request. Unknown outcomes are never replayed."
+                "Recover only that original response, even if notebook data changed. "
+                "Use a fresh ID for a new request. Never retry an uncertain operation."
             ),
         },
     }
