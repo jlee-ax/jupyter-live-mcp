@@ -8,10 +8,11 @@ import os
 import stat
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass
 from datetime import timedelta
 from functools import cached_property
 from pathlib import Path
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Final, cast
 from uuid import uuid4
 from weakref import WeakValueDictionary
 
@@ -27,10 +28,14 @@ from typing_extensions import override
 
 from jupyter_live_mcp.document_profile import (
     DOCUMENT_CHILD_TOOL,
+    DOCUMENT_GROUP_TOOL,
+    DOCUMENT_RESTORE_TOOL,
+    DOCUMENT_SNAPSHOT_TOOL,
     document_child_args,
     source_digest,
 )
-from jupyter_live_mcp.execution_ledger import MAX_OUTPUT_BYTES
+from jupyter_live_mcp.execution_ledger import MAX_OUTPUT_BYTES, canonical
+from jupyter_live_mcp.notebook_contract import notebook_tools
 from jupyter_live_mcp.schema_checks import SchemaChecks
 
 if TYPE_CHECKING:
@@ -50,6 +55,9 @@ if TYPE_CHECKING:
 
 
 LOSS_DRAIN_GRACE: Final = 0.25
+_OBSERVER_TOOLS: Final = frozenset(
+    {DOCUMENT_CHILD_TOOL, DOCUMENT_GROUP_TOOL, DOCUMENT_RESTORE_TOOL, DOCUMENT_SNAPSHOT_TOOL}
+)
 
 
 def _backend_environment(info: SessionInfo | BackendTarget, token: str) -> dict[str, str]:
@@ -219,6 +227,92 @@ class _FinalReply:
         except (ValidationError, RuntimeError, RecursionError):
             return None
         return result
+
+
+@dataclass(frozen=True, slots=True)
+class _StdioCall:
+    """One negotiated call. Only this adapter sends MCP progress metadata."""
+
+    session: ClientSession
+    name: str
+    reply: _FinalReply | None
+
+    async def send(self, arguments: dict[str, JsonValue]) -> CallToolResult:
+        """Send once, with a private reply copy only for opted-in requests."""
+        if self.reply is None:
+            return await self.session.call_tool(self.name, arguments)
+        return await self.session.call_tool(
+            self.name,
+            arguments,
+            progress_callback=self.reply.receive,
+            meta={"jupyter-live/final-v1": self.reply.nonce},
+        )
+
+    async def recover(self) -> CallToolResult | None:
+        """Inspect the received copy without contacting the retired transport."""
+        if self.reply is None:
+            return None
+        return await self.reply.recover(self.session, self.name)
+
+
+def _preserve_help(local: Tool, remote: Tool) -> None:
+    """Keep the installed runtime's help while the original transport is in use."""
+    local.description = remote.description
+    for schema, peer in (
+        (local.inputSchema, remote.inputSchema),
+        (local.outputSchema, remote.outputSchema),
+    ):
+        if schema is None or peer is None:
+            continue
+        fields = cast("dict[str, dict[str, object]]", schema["properties"])
+        properties = cast("object", peer.get("properties"))
+        if not isinstance(properties, dict):
+            continue
+        for key, field in fields.items():
+            other = cast("dict[str, object]", properties).get(key)
+            if isinstance(other, dict):
+                description = cast("dict[str, object]", other).get("description")
+                if isinstance(description, str):
+                    field["description"] = description
+
+
+def _validation_order(tool: Tool) -> tuple[tuple[str, ...], ...]:
+    # The shape has already matched our flat argument schemas. Field order and
+    # the order of tests within each field select the first error. Help does not.
+    def checks(schema: dict[str, object]) -> tuple[str, ...]:
+        return tuple(key for key in schema if key not in {"title", "description", "default"})
+
+    fields = cast("dict[str, dict[str, object]]", tool.inputSchema["properties"])
+    return (checks(tool.inputSchema), tuple(fields), *(checks(v) for v in fields.values()))
+
+
+def bind_document_tools(advertised: list[Tool]) -> list[Tool]:
+    """Bind a pinned document transport without publishing its routing controls."""
+    available = {tool.name: tool for tool in notebook_tools()}
+    bound: list[Tool] = []
+    seen: set[str] = set()
+    for peer in advertised:
+        local = available.get(peer.name)
+        if local is None and peer.name not in _OBSERVER_TOOLS:
+            continue
+        if peer.name in seen:
+            message = "Notebook backend advertised a duplicate operation."
+            raise RuntimeError(message)
+        seen.add(peer.name)
+        if local is None:
+            bound.append(peer)
+            continue
+        _preserve_help(local, peer)
+        # Compare typed values (including False versus 0) and error precedence.
+        same_shape = canonical(local.model_dump()) == canonical(peer.model_dump())
+        if not same_shape or _validation_order(local) != _validation_order(peer):
+            message = f"The selected runtime has an incompatible {local.name} contract."
+            raise RuntimeError(message)
+        bound.append(local)
+    if not seen.issuperset(available):
+        message = "The selected document runtime is missing required notebook tools."
+        raise RuntimeError(message)
+    return bound
 
 
 class _BackendSession(ClientSession):
@@ -476,7 +570,14 @@ class BackendConnection:
                     ) as session:
                         session.private = self.prepare_private_results and self._document_observer
                         _ = await session.initialize()
-                        self.tools = (await session.list_tools()).tools
+                        # Only the verified document profile pins this contract.
+                        # Older sessions still negotiate their original SDK schemas.
+                        advertised = (await session.list_tools()).tools
+                        self.tools = (
+                            bind_document_tools(advertised)
+                            if self._document_observer
+                            else advertised
+                        )
                         if self.transport_lost:
                             message = "Backend transport closed during initialization."
                             raise RuntimeError(message)
@@ -498,7 +599,7 @@ class BackendConnection:
             self.tools = []
             self._closed.set()
 
-    def _admit(self, name: str) -> ClientSession:
+    def _admit(self, name: str) -> _StdioCall:
         session = self._session
         if self.transport_lost or self._closing:
             message = "Notebook backend transport is unavailable; no operation was replayed."
@@ -509,7 +610,8 @@ class BackendConnection:
         if not any(tool.name == name for tool in self.tools):
             message = "The active notebook backend does not advertise this operation."
             raise RuntimeError(message)
-        return session
+        capture = reply_tool.get() == name and self.document_observer_ready
+        return _StdioCall(session, name, _FinalReply(name) if capture else None)
 
     async def call(
         self,
@@ -519,13 +621,10 @@ class BackendConnection:
         before_send: Callable[[], None] | None = None,
     ) -> CallToolResult:
         """Forward one tool call only within the current healthy transport epoch."""
-        session = self._admit(name)
+        request = self._admit(name)
         epoch = self._epoch
         if not self._active:
             self._drained = anyio.Event()
-        reply = (
-            _FinalReply(name) if reply_tool.get() == name and self.document_observer_ready else None
-        )
         self._active += 1
         try:
             with anyio.CancelScope() as waiter:
@@ -533,14 +632,7 @@ class BackendConnection:
                 try:
                     if before_send is not None:
                         before_send()
-                    if reply is None:
-                        return await session.call_tool(name, arguments)
-                    return await session.call_tool(
-                        name,
-                        arguments,
-                        progress_callback=reply.receive,
-                        meta={"jupyter-live/final-v1": reply.nonce},
-                    )
+                    return await request.send(arguments)
                 except (anyio.BrokenResourceError, anyio.ClosedResourceError):
                     self._signal_loss(epoch)
                 except McpError as error:
@@ -556,8 +648,8 @@ class BackendConnection:
             # Only an interrupted local waiter reaches here. External
             # cancellation must still win, even if a copy already arrived.
             await anyio.lowlevel.checkpoint_if_cancelled()
-            if reply is not None and self.failed_epoch(epoch) and not self._closing:
-                recovered = await reply.recover(session, name)
+            if self.failed_epoch(epoch) and not self._closing:
+                recovered = await request.recover()
                 if recovered is not None:
                     self.recovered_replies += 1
                     return recovered

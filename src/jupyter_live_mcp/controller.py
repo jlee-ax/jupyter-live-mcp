@@ -19,6 +19,7 @@ from mcp.shared.exceptions import McpError
 from mcp.types import CallToolResult, TextContent, Tool, ToolAnnotations
 from pydantic import BaseModel, JsonValue, ValidationError
 
+from jupyter_live_mcp import notebook_contract
 from jupyter_live_mcp._cell_completion import same_json_value
 from jupyter_live_mcp.backend import BackendConnection, BackendTransportLostError, reply_tool
 from jupyter_live_mcp.collaboration import (
@@ -69,28 +70,9 @@ if TYPE_CHECKING:
     from jupyter_live_mcp.runtime import SessionManager
     from jupyter_live_mcp.runtime_models import SessionInfo
 
-NOTEBOOK_TOOLS: Final = frozenset(
-    {
-        "list_files",
-        "list_kernels",
-        "list_notebooks",
-        "use_notebook",
-        "unuse_notebook",
-        "read_notebook",
-        "insert_cell",
-        "overwrite_cell_source",
-        "edit_cell_source",
-        "execute_cell",
-        "insert_execute_code_cell",
-        "read_cell",
-        "delete_cell",
-        "clear_cell_output",
-        "move_cell",
-        "execute_code",
-        "restart_notebook",
-    }
-)
-
+NOTEBOOK_TOOLS: Final = notebook_contract.NOTEBOOK_TOOLS
+UNBOUND_TOOLS: Final = notebook_contract.UNBOUND_TOOLS
+READ_ONLY_NOTEBOOK_TOOLS: Final = notebook_contract.READ_ONLY_NOTEBOOK_TOOLS
 
 _FUSION: Final = "replace_execute_read_cell"
 _PARTS: Final = frozenset({"overwrite_cell_source", "execute_cell", "read_cell"})
@@ -311,12 +293,6 @@ class _CombinedCall:
 MAX_RECONNECTIONS: Final = 3
 MAX_OBSERVATION_FAILURES: Final = 3
 RECONNECT_DELAYS: Final = (0.0, 0.5, 2.0, 5.0, 10.0)
-UNBOUND_TOOLS: Final = frozenset(
-    {"list_files", "list_kernels", "list_notebooks", "use_notebook", "execute_code"}
-)
-READ_ONLY_NOTEBOOK_TOOLS: Final = frozenset(
-    {"list_files", "list_kernels", "list_notebooks", "read_notebook", "read_cell"}
-)
 
 
 def result(value: BaseModel | Sequence[BaseModel] | dict[str, JsonValue]) -> CallToolResult:
