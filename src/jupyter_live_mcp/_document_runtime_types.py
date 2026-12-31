@@ -24,6 +24,9 @@ if TYPE_CHECKING:
     class AsyncLargeFileManager:
         root_dir: str
 
+        async def rename_file(self, old_path: str, new_path: str) -> None:
+            raise NotImplementedError
+
         async def get(
             self,
             path: str,
@@ -89,6 +92,7 @@ if TYPE_CHECKING:
             raise NotImplementedError
 
     class _YDocument(Protocol):
+        _ymeta: Map
         path: str | None
         ycells: Array
 

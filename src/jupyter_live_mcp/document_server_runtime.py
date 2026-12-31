@@ -25,7 +25,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, ClassVar, Protocol, cast
+from typing import TYPE_CHECKING, ClassVar, Literal, Protocol, cast
 
 from mcp.types import ImageContent, TextContent
 from typing_extensions import override
@@ -59,6 +59,7 @@ if TYPE_CHECKING:
         PhysicalID,
         RoomProof,
         SourceAuthority,
+        SourceContent,
         SourceMappingUnavailableError,
         SourceTicket,
         lease_lock_held,
@@ -71,6 +72,7 @@ if TYPE_CHECKING:
 else:
     from jupyter_live_document_provenance_v1 import (
         SourceAuthority,
+        SourceContent,
         SourceMappingUnavailableError,
         lease_lock_held,
         matching_identity,
@@ -92,7 +94,9 @@ else:
     from tornado.web import HTTPError, authenticated
 
 _CURRENT: ContextVar[SourceTicket | None] = ContextVar("live_doc_source", default=None)
-_RAW_READ: ContextVar[bool] = ContextVar("live_doc_raw_read", default=False)
+_RAW_READ: ContextVar[Literal["file", "notebook"] | None] = ContextVar(
+    "live_doc_raw_read", default=None
+)
 _state_directory: Path | None = None
 _PROFILE = "local-document-v1"
 _ROUTE = "/_jupyter-live/document-v1"
@@ -131,10 +135,39 @@ def configure(state: str) -> None:
     _state_directory = path
 
 
+def _file_path(manager: ArbitraryFileIdManager, file_id: str) -> str | None:
+    try:
+        value = cast("object", manager.get_path(file_id))
+    except (RuntimeError, OSError, ValueError, TypeError, AttributeError, sqlite3.Error):
+        raise SourceMappingUnavailableError from None
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value or len(value) > _MAX_MAPPED_PATH or "\x00" in value:
+        raise SourceMappingUnavailableError
+    return value
+
+
+def _indexed_room_path(room: object) -> str | None:
+    if type(room) is not DocumentRoom:
+        return None
+    loader = room._file
+    manager = loader._file_id_manager
+    if type(manager) is not ArbitraryFileIdManager:
+        raise SourceMappingUnavailableError
+    return _file_path(manager, loader.file_id)
+
+
 class DocumentContentsManager(AsyncLargeFileManager):
     """Observe actual stock reads; preserve stock upload/repair/save behavior."""
 
     authority: ClassVar[SourceAuthority | None] = None
+
+    @override
+    async def rename_file(self, old_path: str, new_path: str) -> None:
+        """Observe successful stock file and folder moves before the next await."""
+        await super().rename_file(old_path, new_path)
+        if self.authority is not None:
+            self.authority.renamed(old_path, new_path, indexed_path=_indexed_room_path)
 
     @override
     async def get(
@@ -154,7 +187,7 @@ class DocumentContentsManager(AsyncLargeFileManager):
             raw = content and type != "directory"
             if raw:
                 _ = authority.raw_read(relative)
-            raw_token = _RAW_READ.set(raw)
+            raw_token = _RAW_READ.set("file" if raw else None)
             # Metadata/hash paths cannot be mistaken for a source open even
             # inside a parent task's full content read.
             metadata_token = _CURRENT.set(None) if not content else None
@@ -167,7 +200,7 @@ class DocumentContentsManager(AsyncLargeFileManager):
         ticket = authority.begin(relative, _CURRENT.get())
         token = _CURRENT.set(ticket)
         # A rejected/cap-exhausted full read still revokes by its actual open.
-        raw_token = _RAW_READ.set(True)
+        raw_token = _RAW_READ.set("notebook")
         try:
             model = await super().get(path, content, type, format, require_hash)
             if ticket is not None:
@@ -175,6 +208,8 @@ class DocumentContentsManager(AsyncLargeFileManager):
                     ticket,
                     notebook=model.get("type") == "notebook" and model.get("content") is not None,
                 )
+                if ticket.eligible and ticket.after_clean is not None:
+                    ticket.disk_content = _source_content(model.get("content"))
         except BaseException:
             if ticket is not None:
                 ticket.revoke()
@@ -193,7 +228,11 @@ class DocumentContentsManager(AsyncLargeFileManager):
             ticket, authority = _CURRENT.get(), self.authority
             if ticket is None or authority is None:
                 if authority is not None and _RAW_READ.get():
-                    authority.raw_opened(file.fileno())
+                    authority.raw_opened(
+                        file.fileno(),
+                        untracked_notebook=_RAW_READ.get() == "notebook",
+                        path=Path(os_path),
+                    )
                 yield file
                 return
             authority.opened(ticket, Path(os_path), file.fileno())
@@ -525,12 +564,12 @@ class _ConflictError(RuntimeError):
 class _Revision:
     """Watch one cell or the entire layout, including edits followed by undo."""
 
-    def __init__(self, handle: str, cells: Array, index: int | None) -> None:
+    def __init__(self, handle: str, cells: Array, index: int | None, fingerprint: bytes) -> None:
         self.handle: str = handle
         self.index: int | None = index
         self.dirty: bool = False
         self.cells: Array = cells
-        self.fingerprint: bytes = _fingerprint(cells, index)
+        self.fingerprint: bytes = fingerprint
         self.output_only: bool = False
         self._subscription: object = cells.observe_deep(self._changed)
 
@@ -561,6 +600,12 @@ def _target(cells: Array, index: int) -> Map:
 
 
 def _inspect_cells(cells: Array, index: int | None) -> list[JsonValue]:
+    # One synchronous read transaction. No document facts survive across calls.
+    with cells.doc.transaction():
+        return _checked_snapshot(cells, index)
+
+
+def _checked_snapshot(cells: Array, index: int | None) -> list[JsonValue]:
     if len(cells) > _MAX_CELLS:
         raise _ConflictError
     ids: set[str] = set()
@@ -583,9 +628,8 @@ def _inspect_cells(cells: Array, index: int | None) -> list[JsonValue]:
     return result
 
 
-def _fingerprint(cells: Array, index: int | None) -> bytes:
-    # Independently recheck ID, source, outputs and metadata at the write boundary.
-    raw = json.dumps(_inspect_cells(cells, index), sort_keys=True, allow_nan=False)
+def _fingerprint(snapshot: list[JsonValue]) -> bytes:
+    raw = json.dumps(snapshot, sort_keys=True, allow_nan=False)
     return hashlib.sha256(raw.encode()).digest()
 
 
@@ -613,6 +657,99 @@ def _change_source(cell: Map, action: str, args: dict[str, object]) -> None:
 
 
 _MAX_SAFE_INTEGER = 2**53 - 1
+
+
+class _SourceBudget(_Budget):
+    """Compare JSON numbers exactly in Yjs's representable numeric domain."""
+
+    @override
+    def _scalar(self, *, value: object) -> JsonValue:
+        if type(value) is int:
+            if abs(value) > _MAX_SAFE_INTEGER:
+                raise _UnavailableError
+            return float(value)
+        return super()._scalar(value=value)
+
+
+def _source_trust(cell: dict[str, JsonValue]) -> bool | None:
+    # The pinned ContentsManager recomputes this boolean on every read.
+    # A newly inserted code cell has no flag yet. Separate it only on the
+    # private copy, recording presence and value per code cell. The fresh
+    # read and reopened room must match every flag, including its position.
+    metadata = cell.get("metadata")
+    if not isinstance(metadata, dict) or "trusted" not in metadata:
+        return None
+    trusted = metadata["trusted"]
+    if not isinstance(trusted, bool):
+        raise _UnavailableError
+    del metadata["trusted"]
+    return trusted
+
+
+def _validate_source_cells(cells: list[JsonValue], *, live: bool) -> tuple[bool | None, ...]:
+    flags: list[bool | None] = []
+    ids: set[str] = set()
+    for cell in cells:
+        if not isinstance(cell, dict) or not isinstance(cell.get("source"), str):
+            raise _UnavailableError
+        identity = _string(cell.get("id"), 64)
+        if identity in ids:
+            raise _UnavailableError
+        ids.add(identity)
+        if live and cell.get("cell_type") == "code":
+            if cell.pop("execution_state", None) != "idle":
+                raise _UnavailableError
+        elif "execution_state" in cell:
+            raise _UnavailableError
+        if cell.get("cell_type") == "code":
+            flags.append(_source_trust(cell))
+    return tuple(flags)
+
+
+def _source_content(value: object, *, live: bool = False) -> SourceContent | None:
+    # Preserve metadata, hidden results and cell order. Never deduplicate
+    # cells or use the YNotebook repairing getter.
+    try:
+        book = _SourceBudget().copy(value)
+        if not isinstance(book, dict):
+            return None
+        cells = book.get("cells")
+        if not isinstance(cells, list) or not 0 < len(cells) <= _MAX_CELLS:
+            return None
+        flags = _validate_source_cells(cells, live=live)
+        return SourceContent(_fingerprint([book]), flags)
+    except (
+        AttributeError,
+        KeyError,
+        IndexError,
+        RuntimeError,
+        TypeError,
+        ValueError,
+        OverflowError,
+    ):
+        return None
+
+
+def _reloaded_content(room: object) -> SourceContent | None:
+    if type(room) is not DocumentRoom:
+        return None
+    try:
+        document = room._document
+        with document.ycells.doc.transaction():
+            meta = _Budget().copy(document._ymeta)
+            if not isinstance(meta, dict) or "cells" in meta:
+                return None
+            return _source_content({**meta, "cells": document.ycells}, live=True)
+    except (
+        AttributeError,
+        KeyError,
+        IndexError,
+        RuntimeError,
+        TypeError,
+        ValueError,
+        OverflowError,
+    ):
+        return None
 
 
 def _check_output(value: JsonValue) -> None:
@@ -721,7 +858,9 @@ def _change_structure(
     return {"cell_id": data["id"], "cell_index": pos}
 
 
-def _snapshot_cells(cells: Array, index: int | None, args: dict[str, object]) -> list[JsonValue]:
+def _snapshot_cells(
+    cells: Array, index: int | None, args: dict[str, object]
+) -> tuple[list[JsonValue], bytes]:
     # The proof covers the full contents, including suppressed outputs. Only
     # the caller's projection may enter the reply and operation journal.
     if index is None and (_int(args.get("start_index", 0)) or _int(args.get("limit", 0))):
@@ -729,6 +868,7 @@ def _snapshot_cells(cells: Array, index: int | None, args: dict[str, object]) ->
     include = index is not None and _bool(args.get("include_outputs", True))
     brief = index is None and args.get("response_format", "brief") == "brief"
     snapshot = _inspect_cells(cells, index)
+    fingerprint = _fingerprint(snapshot)
     for item in snapshot:
         if not isinstance(item, dict) or not isinstance(source := item.get("source"), str):
             raise _ConflictError
@@ -736,7 +876,7 @@ def _snapshot_cells(cells: Array, index: int | None, args: dict[str, object]) ->
             _ = item.pop("outputs", None)
         if brief:
             item["source"] = source.partition("\n")[0]
-    return snapshot
+    return snapshot, fingerprint
 
 
 class _Revisions:
@@ -750,11 +890,21 @@ class _Revisions:
             if rev.dirty or rev.handle not in bindings:
                 self._live.pop(token).close()
 
-    def _issue(self, handle: str, cells: Array, index: int | None, *, output: bool = False) -> str:
+    def _issue(
+        self,
+        handle: str,
+        cells: Array,
+        index: int | None,
+        *,
+        output: bool = False,
+        fingerprint: bytes | None = None,
+    ) -> str:
         if len(self._live) >= _MAX_REVISIONS:
             self._live.pop(next(iter(self._live))).close()
         token = secrets.token_hex(16)
-        rev = _Revision(handle, cells, index)
+        if fingerprint is None:
+            fingerprint = _fingerprint(_inspect_cells(cells, index))
+        rev = _Revision(handle, cells, index, fingerprint)
         rev.output_only = output
         self._live[token] = rev
         return token
@@ -786,7 +936,7 @@ class _Revisions:
             raise _UnavailableError from None  # The source may have changed already.
         return result
 
-    def _claim(self, handle: str, cells: Array, action: str, args: dict[str, object]) -> int | None:
+    def _claim(self, handle: str, cells: Array, action: str, args: dict[str, object]) -> _Revision:
         token = _string(args.get("expected_revision"), 32)
         rev = self._live.get(token)
         layout = action in {"insert_cell", "delete_cell", "move_cell", "insert_execute_code_cell"}
@@ -797,11 +947,12 @@ class _Revisions:
             or rev.handle != handle
             or rev.cells is not cells
             or rev.output_only != (action in {"publish", "publish_read_v1"})
-            or rev.fingerprint != _fingerprint(cells, rev.index)
+            # Re-read full content and verify every ID at each write boundary.
+            or rev.fingerprint != _fingerprint(_inspect_cells(cells, rev.index))
         ):
             raise _ConflictError
         self._live.pop(token).close()
-        return rev.index
+        return rev
 
     def apply(
         self,
@@ -816,13 +967,14 @@ class _Revisions:
             return {"shared": bool(room.clients)}
         if action in {"read_cell", "read_notebook"}:
             index = _index(args.get("cell_index"), len(cells)) if action == "read_cell" else None
-            snapshot = _snapshot_cells(cells, index, args)
+            snapshot, digest = _snapshot_cells(cells, index, args)
             return {
                 "cells": snapshot,
                 "cell_index": index,
-                "revision": self._issue(handle, cells, index),
+                "revision": self._issue(handle, cells, index, fingerprint=digest),
             }
-        index = self._claim(handle, cells, action, args)
+        claim = self._claim(handle, cells, action, args)
+        index = claim.index
         if index is None:
             result = _change_structure(room, action, args)
             if action != "insert_execute_code_cell":
@@ -832,16 +984,16 @@ class _Revisions:
             raise _ConflictError
         if action in {"edit_cell_source", "overwrite_cell_source", "replace_code_revision_v1"}:
             return self._source(handle, cells, index, action, args)
-        return self._apply_cell(handle, cells, index, action, args)
+        return self._apply_cell(claim, index, action, args)
 
     def _apply_cell(
         self,
-        handle: str,
-        cells: Array,
+        claim: _Revision,
         index: int,
         action: str,
         args: dict[str, object],
     ) -> dict[str, JsonValue]:
+        cells, handle = claim.cells, claim.handle
         cell = _target(cells, index)
         identity = _string(cell.get("id"), 64)
         if action == "publish_read_v1":
@@ -857,11 +1009,14 @@ class _Revisions:
             if cell.get("cell_type") != "code":
                 raise _ConflictError
             source = _Budget().copy(cell.get("source"))
+            # The claim just checked all IDs and the full contents in this same
+            # synchronous turn. Inserting a new cell requires a new proof.
+            digest = claim.fingerprint if action == "execute_cell" else None
             return {
                 "cell_id": identity,
                 "cell_index": index,
                 "source": _source_text(source),
-                "revision": self._issue(handle, cells, index, output=True),
+                "revision": self._issue(handle, cells, index, output=True, fingerprint=digest),
             }
         else:
             raise _ConflictError
@@ -874,14 +1029,14 @@ class _Revisions:
         try:
             if _target(cells, index).get("id") != identity:
                 raise _UnavailableError
-            snapshot = _snapshot_cells(cells, index, {"include_outputs": True})
+            snapshot, digest = _snapshot_cells(cells, index, {"include_outputs": True})
         except _ConflictError:
             raise _UnavailableError from None
         return {
             "cell_id": identity,
             "cell_index": index,
             "cells": snapshot,
-            "revision": self._issue(handle, cells, index),
+            "revision": self._issue(handle, cells, index, fingerprint=digest),
         }
 
 
@@ -890,7 +1045,7 @@ class _Adapter:
         self.app: _App = app
         self.root: Path = Path(app.root_dir)
         self.authority: SourceAuthority = SourceAuthority(
-            self.root, self._lookup, self._ready, self._affected
+            self.root, self._lookup, self._ready, self._affected, _reloaded_content
         )
         self.owner_digest: str | None = None
         self.bindings: dict[str, _Binding] = {}
@@ -926,21 +1081,10 @@ class _Adapter:
         if not self.authority.mapping_available:
             raise _UnavailableError
         try:
-            value = cast("object", manager.get_path(file_id))
-        except (RuntimeError, OSError, ValueError, TypeError, AttributeError, sqlite3.Error):
+            return _file_path(manager, file_id)
+        except SourceMappingUnavailableError:
             self.authority.mapping_unavailable()
             raise _UnavailableError from None
-        if value is None:
-            return None
-        if (
-            not isinstance(value, str)
-            or not value
-            or len(value) > _MAX_MAPPED_PATH
-            or "\x00" in value
-        ):
-            self.authority.mapping_unavailable()
-            raise _UnavailableError
-        return value
 
     def _lookup(self, room_id: str) -> object | None:
         point = self.app.extension_manager.extension_points.get("jupyter_server_ydoc")
@@ -1178,10 +1322,43 @@ class _Adapter:
             "content": [cast("JsonValue", item.model_dump(mode="json")) for item in content],
         }
 
+    def _restore_moved_path(self, room_id: object, path: object) -> None:
+        # The YStore can restore an empty path over the loader's new name.
+        # Only repair this transient state during a verified initialization,
+        # before the update lock is released. Never replace a competing path.
+        if not isinstance(room_id, str) or not isinstance(path, str):
+            return
+        room = self.authority.reopened_move(room_id, path)
+        if type(room) is not DocumentRoom:
+            return
+        try:
+            if (
+                room._document.path is not None
+                or not room._update_lock.locked()
+                or self._lookup(room_id) is not room
+            ):
+                return
+            loader = room._file
+            manager = self._manager()
+            if (
+                loader._file_id_manager is manager
+                and loader.number_of_subscriptions == 1
+                and room.file_type == "notebook"
+                and room.file_format == "json"
+                and room.room_id == room_id == "json:notebook:" + loader.file_id
+                and self._mapped_id(manager, path) == loader.file_id
+                and self._mapped_path(manager, loader.file_id) == path
+            ):
+                room._document.path = path
+        except (AttributeError, RuntimeError, TypeError, ValueError, OSError):
+            self.authority.invalidate(room_id)
+
     def event(self, schema_id: str, data: dict[str, object]) -> dict[str, object]:
-        """Modify only internal synchronous evidence, not event payloads."""
+        """Record room evidence synchronously without changing the event payload."""
         if schema_id == _EVENT_SCHEMA:
             self.authority.event(data)
+            if data.get("action") == "initialize" and data.get("msg") == "Room initialized":
+                self._restore_moved_path(data.get("room"), data.get("path"))
             self._purge_revoked()
         return data
 

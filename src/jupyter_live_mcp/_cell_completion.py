@@ -291,7 +291,7 @@ def _display_slot(output: object) -> object:
     return {key: value for key, value in fields.items() if key != "transient"}
 
 
-def same_json_value(left: object, right: object) -> bool:
+def same_json_value(left: object, right: object, *, signed_zero: bool = False) -> bool:
     """Compare finite JSON trees, keeping CRDT numbers distinct from booleans."""
     if isinstance(left, bool) or isinstance(right, bool):
         return left is right
@@ -301,10 +301,21 @@ def same_json_value(left: object, right: object) -> bool:
         return False
     if isinstance(left, dict) and isinstance(right, dict):
         a, b = cast("dict[str, object]", left), cast("dict[str, object]", right)
-        return a.keys() == b.keys() and all(same_json_value(v, b[k]) for k, v in a.items())
+        return a.keys() == b.keys() and all(
+            same_json_value(v, b[k], signed_zero=signed_zero) for k, v in a.items()
+        )
     if isinstance(left, list) and isinstance(right, list):
         x, y = cast("list[object]", left), cast("list[object]", right)
-        return len(x) == len(y) and all(same_json_value(v, y[i]) for i, v in enumerate(x))
+        return len(x) == len(y) and all(
+            same_json_value(v, y[i], signed_zero=signed_zero) for i, v in enumerate(x)
+        )
+    if (
+        signed_zero
+        and isinstance(left, int | float)
+        and isinstance(right, int | float)
+        and left == right == 0
+    ):
+        return math.copysign(1, left) == math.copysign(1, right)
     return left == right
 
 

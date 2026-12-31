@@ -108,7 +108,7 @@ def _fusion_tool() -> Tool:
                 "read back that current code cell. Partial changes are possible. Inspect status, "
                 "publication, execution and readback. Optional followup_code runs once as a "
                 "separate kernel command only after successful publication and readback. The "
-                "timeout applies to each execution. For large identical outputs, "
+                "timeout applies to each execution. For large or compact outputs, "
                 "readback.cells[0].outputs_from_execution means its outputs equal "
                 "execution.outputs. If exceeds_receipt_limit is true, "
                 "retain this response locally. Never retry an uncertain result."
@@ -121,6 +121,14 @@ def _fusion_tool() -> Tool:
                     "cell_index": {"type": "integer", "minimum": 0},
                     "cell_source": {"type": "string"},
                     "followup_code": {"type": "string", "minLength": 1, "maxLength": 16384},
+                    "compact_outputs": {
+                        "type": "boolean",
+                        "default": False,
+                        "description": (
+                            "After verified success, keep identical outputs once. Resolve "
+                            "readback.cells[0].outputs_from_execution from execution.outputs."
+                        ),
+                    },
                     "expected_revision": {"type": "string", "pattern": "^[a-f0-9]{32}$"},
                     "timeout": {"type": "integer", "minimum": 0, "maximum": 3600, "default": 0},
                 },
@@ -149,7 +157,7 @@ def _share_readback(data: dict[str, JsonValue]) -> dict[str, JsonValue]:
         or cell.get("id") != data.get("cell_id")
         or type(execution.get("execution_count")) is not int
         or not same_json_value(cell.get("execution_count"), execution["execution_count"])
-        or not same_json_value(cell.get("outputs"), output)
+        or not same_json_value(cell.get("outputs"), output, signed_zero=True)
     ):
         return data
     observed = cell.copy()
@@ -403,7 +411,8 @@ def management_tools(working_dir: Path | None = None) -> list[Tool]:
             "read_execution_receipt",
             (
                 "Read a private result in a managed session directory. Set kind=notebook for "
-                "an operation_id supplied to a notebook tool. Use kind=queued for queue_execution."
+                "an operation_id supplied to a notebook tool. This is historical evidence, "
+                "never a check of current data. Use kind=queued for queue_execution."
             ),
             ReceiptLookup,
             True,
@@ -1116,6 +1125,8 @@ class Controller:
             followup = args.get("followup_code")
             if status == "OK" and isinstance(followup, str):
                 status = await self._combined_followup(call, followup)
+            if status == "OK" and args.get("compact_outputs") is True:
+                return _fusion_result(_share_readback(call.data), status)
             return _fusion_result(call.data, status)
         except (OSError, RuntimeError, ValueError, McpError, httpx2.HTTPError):
             # The next stage is never attempted if its predecessor's outcome is uncertain.
