@@ -1,4 +1,31 @@
-# Integration CI dependencies
+# Required checks
+
+One [read-only workflow](../.github/workflows/ci.yml) runs on pull requests to `main` and on the merged branch. All three checks are required. The owner opens the PR directly and publishes the independent reviewer’s full assessment as a review comment. See [AGENTS.md](../AGENTS.md) for merge and release approval.
+
+| Check | What must pass | Evidence |
+| --- | --- | --- |
+| `quality` | Ruff, formatting, basedpyright, non-integration tests and a wheel build on Python 3.12 | `quality-results` with `test-results/unit.xml` and the wheel in `dist/` |
+| `integration` | Verifier self-tests and the real cumulative Jupyter suite on Python 3.12 | `integration-results` with base, selection and JUnit reports |
+| `test-validator` | Installation of the same wheel on Python 3.11, dependency and CLI checks, package bytes, release identity, bilingual architecture and the unit report | `validator-results` with `validator.xml` |
+
+## Reproduce the distribution check
+
+Use a clean checkout with one wheel. Run [the development checks](../README.md#development-and-verification) with `--junitxml=test-results/unit.xml` on the non-integration pytest command. To inspect a hosted build, extract its `quality-results` artifact at the matching checkout root instead. Keep the installed environment separate from the editable project.
+
+```sh
+(
+  export UV_PROJECT_ENVIRONMENT="$(mktemp -d)/installed"
+  uv sync --locked --group dev --no-install-project --python 3.11
+  uv pip install --python "$UV_PROJECT_ENVIRONMENT/bin/python" --offline --no-deps dist/*.whl
+  uv pip check --python "$UV_PROJECT_ENVIRONMENT/bin/python"
+  "$UV_PROJECT_ENVIRONMENT/bin/jupyter-live-mcp" --help
+  "$UV_PROJECT_ENVIRONMENT/bin/python" -I -m pytest ci/test_distribution.py --junitxml=test-results/validator.xml
+)
+```
+
+Compare the tested source with the built and installed modules. An editable import, mismatched release, duplicate wheel member, missing module, empty report or skipped unit case fails validation. Only Python modules are currently distributed in this package. Review any new runtime data files together with the packaging contract.
+
+## Integration CI dependencies
 
 The hosted integration job uses Linux x86_64 and Python 3.12. Project and development dependencies come from the existing `uv.lock`; the additional Jupyter dependencies are pinned by `integration-requirements.txt` (including artifact hashes). The test job also constrains shared packages to the project lock and uses `uv pip check` to detect conflicts.
 

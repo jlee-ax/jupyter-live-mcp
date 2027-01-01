@@ -11,3 +11,5 @@ build/
 token
 *.log
 
+
+/test-results/
