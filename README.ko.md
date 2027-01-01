@@ -364,7 +364,11 @@ uv run --locked --no-sync pytest ci/test_integration_inventory.py
 uv build --wheel --no-sources
 ```
 
-통합 테스트 준비·실행 방법과 검증 범위는 [검증 기록](VERIFICATION.ko.md)을 참고하세요. [CI 워크플로](.github/workflows/ci.yml)는 호스팅 러너에서 품질 및 보호된 누적 통합 검사를 실행하고, [검증기 워크플로](.github/workflows/grace-approval-validator-tests.yml)는 별도의 필수 gate 테스트를 실행합니다. 성공 표시만으로 판단하지 않고 실제 테스트 식별자와 증거 파일을 확인하는 방법은 [통합 CI 설명](ci/README.md)을 참고하세요.
+[CI 워크플로](.github/workflows/ci.yml)의 필수 검사는 세 가지입니다. `quality`는 소스 시험과 wheel 빌드를, `integration`은 실제 Jupyter 누적 통합 시험을 실행합니다. `test-validator`는 같은 wheel을 Python 3.11에 설치해 명령, 패키지 내용, 버전 정보와 단위 시험 결과를 확인합니다. 재현 방법과 범위는 [CI 안내](ci/README.md)와 [검증 기록](VERIFICATION.ko.md)을 참고하세요.
+
+## 기여자
+
+[jlee-ax](https://github.com/jlee-ax)가 프로젝트를 관리합니다. [Codex](https://github.com/codex)는 코드, 시험과 문서에 기여합니다. 독립 검토와 소유자 승인 절차는 [기여 지침](AGENTS.md)에 있습니다.
 
 ## 라이선스
 

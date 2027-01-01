@@ -73,3 +73,37 @@ jobs:
             test-results/integration-baseline.json
             test-results/integration-selected.json
           if-no-files-found: ignore
+
+  test-validator:
+    needs: quality
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Require a successful build
+        run: test "${{ needs.quality.result }}" = success
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+        with:
+          version: "0.13.15"
+          python-version: "3.11"
+          enable-cache: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: quality-results
+      - name: Install the exact wheel on the minimum supported Python
+        run: |
+          uv sync --locked --group dev --no-install-project
+          uv pip install --offline --no-deps dist/*.whl
+          uv pip check
+          .venv/bin/jupyter-live-mcp --help
+      - name: Verify the installed distribution and quality report
+        run: .venv/bin/python -I -m pytest ci/test_distribution.py --junitxml=test-results/validator.xml
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: validator-results
+          path: test-results/validator.xml
+          if-no-files-found: error

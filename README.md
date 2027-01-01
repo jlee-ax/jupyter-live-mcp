@@ -364,7 +364,11 @@ uv run --locked --no-sync pytest ci/test_integration_inventory.py
 uv build --wheel --no-sources
 ```
 
-See [Verification](VERIFICATION.md) for integration test setup, execution, and validation scope. The [CI workflow](.github/workflows/ci.yml) runs quality and protected cumulative integration checks, and the [validator workflow](.github/workflows/grace-approval-validator-tests.yml) runs the separate required gate tests on a hosted runner. See [the integration dependency and inventory policy](ci/README.md) for the exact expected test identities and proof artifacts, not merely a green status.
+The [CI workflow](.github/workflows/ci.yml) runs three required checks. `quality` tests the source and builds the wheel. `integration` runs the cumulative Jupyter suite. `test-validator` installs that wheel on Python 3.11 and checks the command, package contents, release metadata and unit report. See the [CI instructions](ci/README.md) and [verification record](VERIFICATION.md) for reproduction steps and coverage.
+
+## Contributors
+
+[jlee-ax](https://github.com/jlee-ax) maintains this project. [Codex](https://github.com/codex) contributes code, tests and documentation. The [contribution guide](AGENTS.md) explains independent review and owner approval.
 
 ## License
 

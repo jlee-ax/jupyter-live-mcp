@@ -4,17 +4,30 @@
     "src/jupyter_live_mcp/saved_sessions.py": [
       "tests/test_session_control.py"
     ],
-    ".github/scripts/grace-merge-gate.cjs": [
-      ".github/scripts/grace-approval-gate.test.cjs"
-    ],
-    ".github/workflows/grace-*.yml": [
-      ".github/scripts/grace-approval-gate.test.cjs"
-    ],
     "README.md": [
-      ".github/scripts/grace-approval-gate.test.cjs"
+      "ci/test_distribution.py"
     ],
     "README.ko.md": [
-      ".github/scripts/grace-approval-gate.test.cjs"
+      "ci/test_distribution.py"
+    ],
+    "pyproject.toml": [
+      "ci/test_distribution.py"
+    ],
+    "VERSION": [
+      "ci/test_distribution.py"
+    ],
+    ".codex-plugin/plugin.json": [
+      "ci/test_distribution.py"
+    ],
+    "src/jupyter_live_mcp/__init__.py": [
+      "ci/test_distribution.py"
+    ],
+    "uv.lock": [
+      "ci/test_distribution.py"
+    ],
+    ".github/workflows/ci.yml": [
+      "ci/test_integration_inventory.py",
+      "ci/test_distribution.py"
     ]
   }
 }
