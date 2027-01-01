@@ -201,6 +201,392 @@ async def actual_mapping(root_dir, notebooks, *, reopen=False):
     return app, manager, cm, adapter, rooms, seen, events
 
 
+async def shutdown_check():
+    r = root / "shutdown"
+    name = "selected.ipynb"
+    other = "other.ipynb"
+    _, manager, _, adapter, rooms, _, _ = await actual_mapping(
+        r, {name: nb(("first", "a"), ("second", "b")), other: nb(("keep", "c"))}
+    )
+    owner = product._Owner("fixture", "fixture", "fixture")
+    for room in rooms.values():
+        proof = adapter.authority._rooms[room.room_id]
+        adapter.bindings[proof.path] = product._Binding(
+            owner, room._file.file_id, room, proof, proof.identity
+        )
+    query = {"op": "save_status_v1", "handles": [other, name]}
+    def status():
+        return adapter.request(query, owner)["status"]
+    try:
+        original = (r / name).read_bytes()
+        unrelated = (r / other).read_bytes()
+        current = adapter.bindings[name].room
+        assert status() == "saved"
+        # Autosave is off. A status request must not save or discard a pending edit.
+        del current._document.ycells[0]
+        assert status() == "pending"
+        await current._saving_document
+        assert status() == "unverified"
+        assert (r / name).read_bytes() == original
+        assert len(current._document.ycells) == 1
+        await current._save_to_disc()
+        assert status() == "saved"
+        assert [cell["id"] for cell in json.loads((r / name).read_bytes())["cells"]] == ["second"]
+        # Replacing the saved content at the same path invalidates the previous success.
+        write(r / name, nb(("second", "z")))
+        assert status() == "unverified"
+        assert current._document.get_cell(0)["source"] == "b"
+        assert (r / other).read_bytes() == unrelated
+        return {"shutdown_observed_without_writes": True}
+    finally:
+        manager.con.close()
+        adapter.close()
+
+
+async def layout_reads():
+    book = nb(("first", "a\nb"), ("second", "c"), ("third", "d"), ("last", "e"))
+    book["cells"][2]["outputs"] = [{"output_type": "stream", "name": "stdout", "text": "old"}]
+    large = nb(*[(f"row{i}", str(i)) for i in range(17)])
+    _, manager, _, adapter, rooms, _, _ = await actual_mapping(
+        root / "multi-read", {"batch.ipynb": book, "large.ipynb": large}
+    )
+    by_name = {room._document.path: room for room in rooms.values()}
+    room = by_name["batch.ipynb"]
+    watch = adapter.revisions
+    cells = room._document.ycells
+
+    def read(form="detailed"):
+        return watch.apply(room, "primary", "read_notebook", {"response_format": form})
+
+    def replace(index, token, value, owner="primary"):
+        return watch.apply(room, owner, "overwrite_cell_source", {
+            "cell_index": index, "expected_revision": token, "cell_source": value
+        })
+
+    def refused(index, token, owner="primary"):
+        try:
+            replace(index, token, "forbidden", owner)
+        except product._ConflictError:
+            return
+        raise AssertionError("stale, foreign or incorrectly scoped edit was accepted")
+
+    try:
+        assert "cell_revisions" not in read("brief")
+        bigger = watch.apply(
+            by_name["large.ipynb"], "large", "read_notebook", {"response_format": "detailed"}
+        )
+        assert len(bigger["cells"]) == 17 and "cell_revisions" not in bigger
+        view = read()
+        assert [c["source"] for c in view["cells"]] == ["a\nb", "c", "d", "e"]
+        assert all("outputs" not in c for c in view["cells"])
+        tokens = view["cell_revisions"]
+        assert len(set([view["revision"], *tokens])) == 5
+        refused(1, view["revision"])
+        refused(0, tokens[0], owner="other")
+        assert replace(0, tokens[0], "updated")["cell_id"] == "first"
+        refused(0, tokens[0])
+        # A peer changes and undoes a different cell. The hidden output on
+        # the third cell changes independently. Neither proof remains valid.
+        text = cells[1].get("source")
+        text.insert(0, "x")
+        del text[0]
+        assert str(text) == "c"
+        del cells[2].get("outputs")[0]
+        refused(1, tokens[1])
+        refused(2, tokens[2])
+        assert replace(3, tokens[3], "checked")["cell_id"] == "last"
+        moved = read()["cell_revisions"]
+        del cells[0]
+        refused(1, moved[1])
+        assert [str(cell.get("source")) for cell in cells] == ["c", "d", "checked"]
+        # Additional convenience watches may never evict a requested proof.
+        ordinary = watch.apply(room, "primary", "read_cell", {"cell_index": 0})["revision"]
+        for _ in range(product._MAX_REVISIONS // 2):
+            _ = read()
+        assert len(watch._live) <= product._MAX_REVISIONS
+        assert replace(0, ordinary, "retained")["cell_id"] == "second"
+        return "independent watches"
+    finally:
+        manager.con.close()
+        adapter.close()
+
+
+async def disabled_autosave(kind):
+    r = root / ("no-autosave-" + kind)
+    name = "sales.ipynb"
+    book = nb(("first", "1"), ("second", "2"))
+    if kind == "legacy":
+        book["nbformat_minor"] = 4
+        for cell in book["cells"]:
+            del cell["id"]
+    _, manager, _, adapter, rooms, _, _ = await actual_mapping(r, {name: book}, reopen=True)
+    owner = product._Owner("fixture", "fixture", "fixture")
+    room, = rooms.values()
+    proof = adapter.authority._rooms[room.room_id]
+    handle = "h" * 32
+    adapter.bindings[handle] = product._Binding(
+        owner, room._file.file_id, room, proof, proof.identity
+    )
+    def status(actor=owner):
+        try:
+            return adapter.request({"op": "save_status_v1", "handles": [handle]}, actor)["status"]
+        except product._UnavailableError:
+            return "unavailable"
+    try:
+        original = (r / name).read_bytes()
+        room.awareness.set_local_state_field("autosave", False)
+        assert status() == "saved"
+        if kind == "late":
+            # An editor may stay connected across controller changes, even
+            # when the file was fully saved at the instant of handoff.
+            adapter._retire_owner()
+            later = product._Owner("new", "fixture", "fixture")
+            query = {"op": "save_session_v1", "handles": []}
+            assert adapter.request(query, later)["status"] == "saved"
+        del room._document.ycells[0]
+        await asyncio.sleep(0)
+        assert not room._document.dirty and room._saving_document is None
+        if kind == "late":
+            assert handle not in adapter.bindings
+            assert adapter.request(query, later)["status"] == "unverified"
+            assert (r / name).read_bytes() == original
+            await room._save_to_disc()
+            assert adapter.request(query, later)["status"] == "saved"
+            # A second edit after a successful poll must be visible too.
+            del room._document.ycells[0]
+            assert adapter.request(query, later)["status"] == "unverified"
+            await room._save_to_disc()
+            assert adapter.request(query, later)["status"] == "saved"
+            del rooms[room.room_id]
+            await room.stop()
+            adapter.event(JUPYTER_COLLABORATION_EVENTS_URI, {
+                "room": room.room_id, "action": "clean", "path": name, "msg": "Room deleted."
+            })
+            assert not adapter._released and proof.revoked
+            assert adapter.request(query, later)["status"] == "saved"
+            return kind
+        assert status() == "unverified"
+        assert (r / name).read_bytes() == original
+        if kind in ("rotated", "released"):
+            next_owner = owner
+            if kind == "rotated":
+                adapter._retire_owner()
+                next_owner = product._Owner("new", "fixture", "fixture")
+            else:
+                adapter.request({"op": "revoke", "handle": handle}, owner)
+            assert handle not in adapter.bindings
+            query = {"op": "save_session_v1", "handles": []}
+            assert adapter.request(query, next_owner)["status"] == "unverified"
+            try:
+                adapter.request(query, product._Owner("new", "fixture", "fixture", "shared"))
+            except product._UnavailableError:
+                pass
+            else:
+                raise AssertionError("shared client observed another host")
+            assert (r / name).read_bytes() == original
+            await room._save_to_disc()
+            assert adapter.request(query, next_owner)["status"] == "saved"
+            assert [c["id"] for c in json.loads((r / name).read_bytes())["cells"]] == ["second"]
+            assert status(next_owner) != "saved" and handle not in adapter.bindings
+            return kind
+        if kind != "unsaved":
+            await room._save_to_disc()
+            saved = (r / name).read_bytes()
+            expected = json.loads(saved)
+            assert len(expected["cells"]) == 1
+            assert ("id" not in expected["cells"][0]) == (kind == "legacy")
+            assert status() == "saved"
+            changed = json.loads(saved)
+            changed["cells"][0]["source" if kind == "legacy" else "id"] = "different"
+            write(r / name, changed)
+            assert status() == "unverified"
+            (r / name).write_bytes(saved)
+            assert status() == "saved"
+        del rooms[room.room_id]
+        await room.stop()
+        adapter.event(JUPYTER_COLLABORATION_EVENTS_URI, {
+            "room": room.room_id, "action": "clean", "path": name, "msg": "Room deleted."
+        })
+        assert proof.revoked and handle not in adapter.bindings
+        assert status(product._Owner("other", "fixture", "fixture")) != "saved"
+        assert (status() == "saved") == (kind != "unsaved")
+        assert handle not in adapter.bindings
+        write(r / name, nb(("later", "3")))
+        assert status() != "saved"
+        return kind
+    finally:
+        manager.con.close()
+        adapter.close()
+
+
+async def closed_save_trial(kind):
+    """A closed room can leave an outstanding save, or be replaced by a live one."""
+    r = root / ("closed-save-" + kind)
+    path = "sales.ipynb"
+    _, manager, cm, adapter, rooms, _, events = await actual_mapping(
+        r, {path: nb(("income", "100"), ("note", "200"))}, reopen=True
+    )
+    room, = rooms.values()
+    room_id = room.room_id
+    proof = adapter.authority._rooms[room_id]
+    owner = product._Owner("first", "fixture", "fixture")
+    later = product._Owner("later", "fixture", "fixture")
+    fid = room._file.file_id
+    handle = "t" * 32
+    adapter.bindings[handle] = product._Binding(owner, fid, room, proof, proof.identity)
+    def status():
+        guard = {"op": "save_status_v1", "handles": [handle]}
+        aggregate = {"op": "save_session_v1", "handles": []}
+        try:
+            if kind in ("retired", "lost"):
+                return adapter.request(aggregate, later)["status"]
+            if kind == "released":
+                return adapter.request(aggregate, owner)["status"]
+            result = adapter.request(guard, owner)["status"]
+            if kind.startswith("rename"):
+                session = adapter.request({**aggregate, "handles": [handle]}, owner)
+                assert session["status"] == result
+            return result
+        except product._UnavailableError:
+            return "unavailable"
+
+    async def close(live):
+        del rooms[room_id]
+        await live.stop()
+        adapter.event(JUPYTER_COLLABORATION_EVENTS_URI, {
+            "room": room_id, "action": "clean", "path": path, "msg": "Room deleted."
+        })
+        assert handle not in adapter.bindings
+
+    def rotate():
+        adapter._retire_owner()
+        adapter.closed_saves.clear()
+
+    async def rename_to(new_path, live=None):
+        nonlocal path
+        await cm.update({"path": new_path}, path)
+        manager.move(path, new_path)
+        path = new_path
+        if live is not None:
+            await live._file.maybe_notify()
+            assert live._document.path == path
+
+    try:
+        original = (r / path).read_bytes()
+        room.awareness.set_local_state_field("autosave", False)
+        if kind in ("reselected", "reselected_dirty"):
+            rotate()
+            binding = adapter.request(private_bind_body(path, proof.identity, later), later)
+            active = binding["handle"]
+            assert active != handle and handle not in adapter.bindings
+            cell = room._document.get_cell(0)
+            cell["source"] = "146"
+            room._document.set_cell(0, cell)
+            await asyncio.sleep(0)
+            if kind == "reselected":
+                await room._save_to_disc()
+            raw = (r / path).read_bytes()
+            assert (raw == original) == (kind == "reselected_dirty")
+            await close(room)
+            assert proof.revoked and active not in adapter.bindings
+            assert (r / path).read_bytes() == raw
+            return [
+                adapter.request({"op": op, "handles": [active]}, later)["status"]
+                for op in ("save_status_v1", "save_session_v1")
+            ] + [status()]
+        if kind == "lost":
+            del room._document.ycells[0]
+            await asyncio.sleep(0)
+        if kind == "released":
+            adapter.request({"op": "revoke", "handle": handle}, owner)
+        await close(room)
+        assert proof.revoked and (r / path).read_bytes() == original
+        if kind in ("lost", "retired"):
+            rotate()
+        if kind == "lost":
+            return [status()]
+        checks = [status()]
+        if kind == "rename_closed":
+            await rename_to("renamed.ipynb")
+            (r / "sales.ipynb").write_bytes(original)
+            assert not (r / path).samefile(r / "sales.ipynb")
+        if kind in ("reindexed", "reindexed_output"):
+            manager.delete(path)
+            old = fid
+            fid = manager.index(path)
+            room_id = "json:notebook:" + fid
+            assert old != fid and (r / path).read_bytes() == original
+        loader = FileLoader(fid, manager, cm, poll_interval=None)
+        live = DocumentRoom(room_id, "json", "notebook", loader, events, None,
+                            logging.getLogger("reopened"), save_delay=None)
+        rooms[room_id] = live
+        await asyncio.create_task(live.initialize())
+        live.awareness.set_local_state_field("autosave", False)
+        await asyncio.sleep(0)
+        if kind == "rename_live":
+            await rename_to("interim.ipynb", live)
+            await rename_to("final.ipynb", live)
+            # Even an identical copy at the current path is not the saved file.
+            (r / path).rename(r / "parked.ipynb")
+            (r / path).write_bytes(original)
+            assert not (r / path).samefile(r / "parked.ipynb")
+            assert status() == "unverified"
+            (r / "parked.ipynb").replace(r / path)
+        checks.append(status())
+        cell = live._document.get_cell(0)
+        if kind in ("output", "reindexed_output"):
+            cell["outputs"] = [{"output_type": "stream", "name": "stdout", "text": "146\n"}]
+            cell["execution_count"] = 7
+        else:
+            cell["source"] = "146"
+        live._document.set_cell(0, cell)
+        await asyncio.sleep(0)
+        checks.append(status())
+        assert live._document.get_cell(0)["source"] == cell["source"]
+        assert (r / path).read_bytes() == original and handle not in adapter.bindings
+        # The old handle must not authorize edits to this replacement room.
+        try:
+            adapter._selected(handle, owner)
+        except product._UnavailableError:
+            pass
+        else:
+            raise AssertionError("save observation restored edit rights")
+        if kind == "closed_again":
+            await close(live)
+            checks.append(status())
+            rotate()
+            aggregate = {"op": "save_session_v1", "handles": []}
+            checks.append(adapter.request(aggregate, later)["status"])
+            assert (r / path).read_bytes() == original
+            return checks
+        await live._save_to_disc()
+        checks.append(status())
+        saved = (r / path).read_bytes()
+        assert saved != original
+        await close(live)
+        checks.append(status())
+        assert (r / path).read_bytes() == saved
+        if kind == "rename_closed":
+            assert (r / "sales.ipynb").read_bytes() == original
+        return checks
+    finally:
+        manager.con.close()
+        adapter.close()
+
+
+async def closed_save_results():
+    actual = {k: await closed_save_trial(k) for k in
+              ("lost", "reopened", "output", "retired", "released", "closed_again",
+               "reindexed", "reindexed_output", "rename_closed", "rename_live")}
+    assert actual["lost"] == ["unverified"], actual
+    assert actual["closed_again"] == ["saved", "saved"] + ["unverified"] * 3, actual
+    assert await closed_save_trial("reselected") == ["saved", "saved", "unverified"]
+    assert await closed_save_trial("reselected_dirty") == ["unverified"] * 3
+    assert all(v == ["saved", "saved", "unverified", "saved", "saved"]
+               for k, v in actual.items() if k not in ("lost", "closed_again")), actual
+    return True
+
+
 async def fileid_unavailable(kind):
     r = root / ("fileid-" + kind)
     app, manager, cm, adapter, rooms, seen, events = await actual_mapping(
@@ -388,13 +774,14 @@ async def fileid_unavailable(kind):
 def private_call(adapter, owner, body):
     """Actual private handler, isolated exact synthetic owner at admission."""
     adapter.owner = lambda capability: owner
-    result = []
+    result, headers = [], {}
     handler = inspect.unwrap(product._Handler.post)
     dummy = types.SimpleNamespace(
         settings={"jupyter_live_document_adapter_v1": adapter},
         request=types.SimpleNamespace(
             headers={product._OWNER_HEADER: "fixture"}, body=json.dumps(body).encode()
         ),
+        set_header=headers.__setitem__,
         finish=result.append,
     )
     try:
@@ -405,6 +792,8 @@ def private_call(adapter, owner, body):
         assert not result
         return 409, None
     assert len(result) == 1
+    if body.get("op") == "bind":
+        assert headers["X-Jupyter-Live-Saves"] == "1"
     return 200, result[0]
 
 
@@ -1130,6 +1519,11 @@ def exact_handler_parser():
 
 async def main():
     result = {
+        "layout_reads": await layout_reads(),
+        "pending_saves": await shutdown_check(),
+        "autosave_off": [await disabled_autosave(k) for k in ("unsaved", "current", "legacy")],
+        "save_after_release": [await disabled_autosave(k) for k in ("rotated", "released", "late")],
+        "closed_save_checks": await closed_save_results(),
         "ordinary_init": await initial(False),
         "initial_aba": await initial(True),
         "partial_external": await partial_external(),
@@ -1186,6 +1580,11 @@ def test_actual_pinned_document_source_chain_and_stock_compatibility(tmp_path: P
         check=False,
     )
     assert checked.returncode == 0, checked.stderr[-3000:]
+    assert '"layout_reads": "independent watches"' in checked.stdout
+    assert '"shutdown_observed_without_writes": true' in checked.stdout
+    assert '"autosave_off": ["unsaved", "current", "legacy"]' in checked.stdout
+    assert '"save_after_release": ["rotated", "released", "late"]' in checked.stdout
+    assert '"closed_save_checks": true' in checked.stdout
     assert checked.stdout.count('"copy_checked": true') == 88
     assert '"image_exact": true' in checked.stdout
     assert '"cancel_denied_before_apply": true' in checked.stdout

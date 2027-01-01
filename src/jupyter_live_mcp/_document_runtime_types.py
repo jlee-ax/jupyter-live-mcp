@@ -93,6 +93,7 @@ if TYPE_CHECKING:
 
     class _YDocument(Protocol):
         _ymeta: Map
+        dirty: bool | None
         path: str | None
         ycells: Array
 
@@ -113,6 +114,13 @@ if TYPE_CHECKING:
         _file: _FileLoader
         _document: _YDocument
         _update_lock: _Lock
+        _saving_document: _SaveTask | None
+
+    class _SaveTask(Protocol):
+        def done(self) -> bool: ...
+
+    def read_saved_notebook(content: bytes, **kwargs: object) -> object:
+        raise NotImplementedError
 
     class ArbitraryFileIdManager:
         def get_id(self, path: str) -> str | None:
@@ -151,6 +159,8 @@ if TYPE_CHECKING:
 
         def get_json_body(self) -> object:
             raise NotImplementedError
+
+        def set_header(self, name: str, value: str) -> None: ...
 
         def finish(self, data: dict[str, JsonValue]) -> None:
             raise NotImplementedError

@@ -3,10 +3,8 @@
 
 from __future__ import annotations
 
-import hashlib
 import os
-import stat
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import timedelta
@@ -17,12 +15,13 @@ from uuid import uuid4
 from weakref import WeakValueDictionary
 
 import anyio
+from anyio.abc import ObjectSendStream
 from anyio.to_thread import run_sync
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 from mcp.shared.exceptions import McpError
 from mcp.shared.message import SessionMessage
-from mcp.types import CONNECTION_CLOSED, CallToolResult, JSONRPCError
+from mcp.types import CONNECTION_CLOSED, CallToolResult, JSONRPCError, JSONRPCRequest
 from pydantic import ValidationError
 from typing_extensions import override
 
@@ -32,14 +31,14 @@ from jupyter_live_mcp.document_profile import (
     DOCUMENT_RESTORE_TOOL,
     DOCUMENT_SNAPSHOT_TOOL,
     document_child_args,
-    source_digest,
+    matches_document_source,
 )
 from jupyter_live_mcp.execution_ledger import MAX_OUTPUT_BYTES, canonical
 from jupyter_live_mcp.notebook_contract import notebook_tools
 from jupyter_live_mcp.schema_checks import SchemaChecks
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Callable
+    from collections.abc import AsyncGenerator, Awaitable, Callable, Generator
 
     from anyio.abc import TaskGroup, TaskStatus
     from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream
@@ -55,6 +54,7 @@ if TYPE_CHECKING:
 
 
 LOSS_DRAIN_GRACE: Final = 0.25
+_REPLY_TIMEOUT: Final = 120
 _OBSERVER_TOOLS: Final = frozenset(
     {DOCUMENT_CHILD_TOOL, DOCUMENT_GROUP_TOOL, DOCUMENT_RESTORE_TOOL, DOCUMENT_SNAPSHOT_TOOL}
 )
@@ -184,9 +184,65 @@ class BackendTransportLostError(RuntimeError):
     """A proven transport loss interrupted this admitted SDK call without a reply."""
 
 
+class ExecutionNotSentError(RuntimeError):
+    """The host disconnected before this request reached the stdio writer."""
+
+
 # Only public, opted-in calls use the private child channel. Nested manager
 # checks and the interpreter probe during restart are separate requests.
 reply_tool: ContextVar[str | None] = ContextVar("reply_tool", default=None)
+_execution_hook: ContextVar[Callable[[Callable[[], None]], Awaitable[None]] | None] = ContextVar(
+    "execution_hook", default=None
+)
+
+
+class ExecutionDrain:
+    """Allow one dispatched, recorded execution to return after its fixed relay disconnects."""
+
+    def __init__(self) -> None:
+        """Track dispatch for this connection only."""
+        self._closed: bool = False
+        self._active: anyio.CancelScope | None = None
+
+    @contextmanager
+    def observe(self) -> Generator[None]:
+        """Remain cancellable until the transport ends during an actual kernel call."""
+        with anyio.fail_after(None) as scope:
+
+            async def dispatch(handoff: Callable[[], None]) -> None:
+                # Match AnyIO's initial cancellation point. A blocking send would
+                # enqueue code that could still be picked up after host EOF.
+                await anyio.lowlevel.checkpoint()
+                with anyio.fail_after(_REPLY_TIMEOUT):
+                    while not self._closed:
+                        try:
+                            handoff()
+                        except anyio.WouldBlock:
+                            await anyio.sleep(0.005)
+                        else:
+                            # No suspension between checking EOF, handing the
+                            # request to the stdio writer and enabling recovery.
+                            self._active = scope
+                            return
+                message = "The host disconnected before execution. No new code was sent."
+                raise ExecutionNotSentError(message)
+
+            key = _execution_hook.set(dispatch)
+            try:
+                yield
+            finally:
+                _execution_hook.reset(key)
+                if self._active is scope:
+                    self._active = None
+
+    def disconnect(self) -> None:
+        """Do not keep queued requests or start a follow-up after EOF."""
+        if self._closed:
+            return
+        self._closed = True
+        if self._active is not None:
+            self._active.deadline = anyio.current_time() + _REPLY_TIMEOUT
+            self._active.shield = True
 
 
 class _FinalReply:
@@ -315,10 +371,50 @@ def bind_document_tools(advertised: list[Tool]) -> list[Tool]:
     return bound
 
 
+class _ExecutionWriter(ObjectSendStream[SessionMessage]):
+    """Keep backpressured execution requests on the cancellable side of stdio."""
+
+    def __init__(self, writer: MemoryObjectSendStream[SessionMessage]) -> None:
+        self._writer: MemoryObjectSendStream[SessionMessage] = writer
+
+    @override
+    async def send(self, item: SessionMessage) -> None:
+        dispatch = _execution_hook.get()
+        request = item.message.root
+        if (
+            dispatch is not None
+            and isinstance(request, JSONRPCRequest)
+            and request.method == "tools/call"
+            and request.params
+            and request.params.get("name")
+            in (DOCUMENT_SNAPSHOT_TOOL, "execute_cell", "insert_execute_code_cell", "execute_code")
+        ):
+            await dispatch(lambda: self._writer.send_nowait(item))
+            return
+        await self._writer.send(item)
+
+    @override
+    async def aclose(self) -> None:
+        await self._writer.aclose()
+
+
 class _BackendSession(ClientSession):
     """Keep SDK schema refresh, errors and validation of complex outputs unchanged."""
 
     private: bool = False
+
+    def __init__(
+        self,
+        reader: MemoryObjectReceiveStream[SessionMessage | Exception],
+        writer: MemoryObjectSendStream[SessionMessage],
+        read_timeout_seconds: timedelta | None = None,
+    ) -> None:
+        # The SDK annotates the concrete memory stream but only needs its
+        # asynchronous send and context manager protocol.
+        guarded = cast(
+            "MemoryObjectSendStream[SessionMessage]", cast("object", _ExecutionWriter(writer))
+        )
+        super().__init__(reader, guarded, read_timeout_seconds=read_timeout_seconds)
 
     @cached_property
     def _checks(self) -> SchemaChecks:
@@ -460,21 +556,9 @@ class BackendConnection:
         """Choose the optional exact bundled observer before first child startup."""
         if self._session is not None:
             return
-        self._document_observer = False
-        if enabled:
-            try:
-                source = Path(info.state_dir) / "document_backend_observer.py"
-                fd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-                with os.fdopen(fd, "rb") as stream:
-                    details = os.fstat(stream.fileno())
-                    if stat.S_ISREG(details.st_mode) and 0 < details.st_size <= 64 * 1024:
-                        raw = stream.read(64 * 1024 + 1)
-                        self._document_observer = len(raw) == details.st_size and hashlib.sha256(
-                            raw
-                        ).hexdigest() == source_digest("document_backend_observer.py")
-            except (OSError, RuntimeError, ValueError):
-                # No child has started. Ordinary transport remains available.
-                self._document_observer = False
+        self._document_observer = enabled and matches_document_source(
+            Path(info.state_dir), "document_backend_observer.py", 64 * 1024
+        )
 
     @property
     def document_observer_ready(self) -> bool:
@@ -566,7 +650,7 @@ class BackendConnection:
                 _ = relay.start_soon(self._relay_receives, reader, forward, epoch)
                 try:
                     async with _BackendSession(
-                        observed, writer, read_timeout_seconds=timedelta(seconds=120)
+                        observed, writer, read_timeout_seconds=timedelta(seconds=_REPLY_TIMEOUT)
                     ) as session:
                         session.private = self.prepare_private_results and self._document_observer
                         _ = await session.initialize()

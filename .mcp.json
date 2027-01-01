@@ -1,13 +1,8 @@
 {
   "mcpServers": {
     "jupyterLive": {
-      "command": "uvx",
-      "args": [
-        "--from",
-        "git+https://github.com/jlee-ax/jupyter-live-mcp@main",
-        "jupyter-live-mcp",
-        "serve"
-      ]
+      "command": "jupyter-live-mcp",
+      "args": ["serve", "--fixed-tools", "--require-version", "0.2.0b1"]
     }
   }
 }

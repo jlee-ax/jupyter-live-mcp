@@ -1,12 +1,14 @@
 # Copyright (c) 2026 jlee-ax
-"""Expose management tools immediately and notebook tools after selection."""
+"""Serve live notebook capabilities to dynamic and first-list-only clients."""
 
 from __future__ import annotations
 
 import logging
+import sys
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from functools import partial
+from io import TextIOWrapper
 from pathlib import Path
 from typing import TYPE_CHECKING, Final
 
@@ -19,7 +21,7 @@ from pydantic import JsonValue, ValidationError
 from typing_extensions import override
 
 from jupyter_live_mcp import __version__
-from jupyter_live_mcp.backend import BackendConnection
+from jupyter_live_mcp.backend import BackendConnection, ExecutionDrain
 from jupyter_live_mcp.controller import NOTEBOOK_TOOLS, Controller, result
 from jupyter_live_mcp.environments import connection_working_dir
 from jupyter_live_mcp.runtime import SessionManager
@@ -316,18 +318,22 @@ class RelayController(Controller):
 
 @asynccontextmanager
 async def lifespan(
-    _server: Server[Controller, None], *, sessions: SessionPool | None = None
+    _server: Server[Controller, None],
+    *,
+    sessions: SessionPool | None = None,
+    fixed_tools: bool = False,
 ) -> AsyncGenerator[Controller]:
     """Keep the controller and backend transport inside one async lifespan."""
     runtime = SessionManager()
     try:
         async with anyio.create_task_group() as tasks:
             backend = BackendConnection(tasks)
-            controller = (
-                Controller(backend, runtime)
-                if sessions is None
-                else RelayController(backend, runtime, sessions, tasks)
-            )
+            if sessions is not None:
+                controller = RelayController(backend, runtime, sessions, tasks)
+            elif fixed_tools:
+                controller = Controller(backend, runtime, fixed_tools=True)
+            else:
+                controller = Controller(backend, runtime)
             _ = tasks.start_soon(controller.supervise_backend)
             _ = tasks.start_soon(controller.tool_changes.run)
             try:
@@ -345,19 +351,44 @@ async def lifespan(
             await runtime.detach()
 
 
-def create_server(sessions: SessionPool | None = None) -> Server[Controller, None]:
+_FIXED_HINT = (
+    "If a start_session reply is lost, check session_info first. If unselected, check "
+    "list_preserved_sessions. Do not retry startup automatically or guess the session. "
+    "The tool list is fixed. After selecting a session or notebook, check session_info for "
+    "active_notebook_tools and cell_revisions. When supported, read with for_edit=true "
+    "before an edit or cell run. Use read_cell for an existing cell and the full read_notebook "
+    "layout for insert, delete or move. Pass the fresh revision as expected_revision. "
+    "Verify saved changes before a requested stop. If saving is uncertain, keep the session "
+    "open. For supported calls with user-approved "
+    "recording, retain state_dir and a fresh operation_id before dispatch. On reply loss, "
+    "use read_execution_receipt with the original ID and kind=notebook. Never guess from "
+    "the latest entry or tool name, ask the user for an ID, or replay the operation. "
+    "If you cannot match the request, report the uncertainty."
+)
+
+
+def create_server(
+    sessions: SessionPool | None = None,
+    *,
+    fixed_tools: bool = False,
+    drain: ExecutionDrain | None = None,
+) -> Server[Controller, None]:
     """Keep the SDK validation cache and request handlers connection-local."""
+    if fixed_tools and sessions is not None:
+        message = "Fixed tools require a direct connection."
+        raise ValueError(message)
+    inventory_hint = _FIXED_HINT if fixed_tools else "After startup, list tools again."
     server = Server[Controller, None](
         "jupyter-live-mcp",
         version=__version__,
-        lifespan=partial(lifespan, sessions=sessions),
+        lifespan=partial(lifespan, sessions=sessions, fixed_tools=fixed_tools),
         instructions=(
-            "Before starting Jupyter, discover environments and ask the user which Python to use. "
+            "If the user has not chosen Python, discover environments and ask which to use. "
             "Only start or attach after explicit selection of project and Python. To resume, "
             "list preserved sessions, then attach the explicitly selected verified session. "
             "Never replace a session after a failed attach. Creation and package installation "
             "require the user's request. Never stop or restart a kernel unless asked. "
-            "After startup, list tools again. After exact backend retirement only verified "
+            f"{inventory_hint} After exact backend retirement only verified "
             "ordinary reads may remain; do not create a replacement or retry execution. "
             "Use MCP for all notebook edits and read cells before "
             "and after changing them. Default to code cells. Never reveal authentication tokens."
@@ -377,6 +408,8 @@ def create_server(sessions: SessionPool | None = None) -> Server[Controller, Non
         """Return one ordered evaluated inventory and record its actual visible surface."""
         context = server.request_context
         controller = context.lifespan_context
+        if fixed_tools:
+            return list(controller.fixed_catalog.values())
         async with inventory_lock:
             before = controller.tool_changes.watermark
             tools = controller.tools()
@@ -400,13 +433,29 @@ def create_server(sessions: SessionPool | None = None) -> Server[Controller, Non
     @server.call_tool(validate_input=False)
     async def call_tool(name: str, arguments: dict[str, JsonValue]) -> CallToolResult:
         """Return bounded operation errors through MCP without raw process output."""
-        tool = listed.get(name)
-        if tool is not None and (message := checks.input_error(tool.inputSchema, arguments)):
-            return CallToolResult(content=[TextContent(type="text", text=message)], isError=True)
         context = server.request_context
         controller = context.lifespan_context
-        controller.tool_changes.bind(context.session.send_tool_list_changed, controller.tools)
+        if not fixed_tools:
+            controller.tool_changes.bind(context.session.send_tool_list_changed, controller.tools)
         try:
+            tool = controller.resolve_fixed_tool(name) if fixed_tools else listed.get(name)
+            if tool is not None and (message := checks.input_error(tool.inputSchema, arguments)):
+                return CallToolResult(
+                    content=[TextContent(type="text", text=message)], isError=True
+                )
+            if (
+                drain is not None
+                and "operation_id" in arguments
+                and name
+                in {
+                    "execute_cell",
+                    "execute_code",
+                    "insert_execute_code_cell",
+                    "replace_execute_read_cell",
+                }
+            ):
+                with drain.observe():
+                    return await controller.call(name, arguments)
             return await controller.call(name, arguments)
         except (RuntimeError, OSError, TimeoutError, ValidationError) as error:
             return CallToolResult(
@@ -417,14 +466,33 @@ def create_server(sessions: SessionPool | None = None) -> Server[Controller, Non
     return server
 
 
-async def serve() -> None:
+class _HostInput(anyio.AsyncFile[str]):
+    """Observe the end of the host pipe before the SDK cancels outstanding calls."""
+
+    def __init__(self, drain: ExecutionDrain) -> None:
+        super().__init__(TextIOWrapper(sys.stdin.buffer, encoding="utf-8", errors="replace"))
+        self._drain: ExecutionDrain = drain
+
+    @override
+    async def __aiter__(self) -> AsyncGenerator[str]:
+        try:
+            async for line in super().__aiter__():
+                yield line
+        except ConnectionResetError:
+            pass
+        self._drain.disconnect()
+
+
+async def serve(*, fixed_tools: bool = False) -> None:
     """Serve the environment-selection controller over standard input/output."""
-    server = create_server()
-    async with stdio_server() as (reader, writer):
+    drain = ExecutionDrain() if fixed_tools else None
+    server = create_server(fixed_tools=fixed_tools, drain=drain)
+    source = _HostInput(drain) if drain is not None else None
+    async with stdio_server(stdin=source) as (reader, writer):
         await server.run(
             reader,
             writer,
             server.create_initialization_options(
-                notification_options=NotificationOptions(tools_changed=True),
+                notification_options=NotificationOptions(tools_changed=not fixed_tools),
             ),
         )

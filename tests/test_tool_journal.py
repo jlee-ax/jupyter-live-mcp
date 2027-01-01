@@ -13,14 +13,21 @@ import sys
 import uuid
 from contextlib import asynccontextmanager, closing
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import anyio
 import pytest
 from anyio.to_thread import run_sync
 from mcp import ClientSession
 from mcp.shared.message import SessionMessage
-from mcp.types import CallToolResult, TextContent, Tool
+from mcp.types import (
+    CallToolResult,
+    JSONRPCMessage,
+    JSONRPCRequest,
+    JSONRPCResponse,
+    TextContent,
+    Tool,
+)
 from test_continuity_integration import text  # pyright: ignore[reportImplicitRelativeImport]
 from test_execution_receipts import (  # pyright: ignore[reportImplicitRelativeImport]
     TOKEN,
@@ -30,9 +37,13 @@ from test_execution_receipts import (  # pyright: ignore[reportImplicitRelativeI
 )
 
 from jupyter_live_mcp import execution_ledger
-from jupyter_live_mcp.backend import BackendConnection
+from jupyter_live_mcp.backend import (
+    BackendConnection,
+    ExecutionDrain,
+    _BackendSession,  # pyright: ignore[reportPrivateUsage]
+)
 from jupyter_live_mcp.controller import NOTEBOOK_TOOLS, Controller
-from jupyter_live_mcp.document_profile import DOCUMENT_CHILD_TOOL
+from jupyter_live_mcp.document_profile import DOCUMENT_CHILD_TOOL, DOCUMENT_SNAPSHOT_TOOL
 from jupyter_live_mcp.document_recovery import DocumentRecovery, ExecutionSnapshotError
 from jupyter_live_mcp.execution_ledger import MAX_OUTPUT_BYTES
 from jupyter_live_mcp.runtime import SessionManager
@@ -45,8 +56,9 @@ from jupyter_live_mcp.tool_journal import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator
+    from collections.abc import AsyncGenerator, Callable
 
+    from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream
     from mcp.shared.session import ProgressFnT
     from pydantic import JsonValue
 
@@ -199,6 +211,154 @@ async def test_lost_execution_snapshot_is_retained_without_redispatch(
         # decoded "meta": null as an extra field instead of the "_meta" alias.
         assert json.loads(text(receipt)) == record.model_dump(mode="json")
         assert trace == ["execute_cell"]
+
+
+async def _answer_request(
+    outgoing: MemoryObjectReceiveStream[SessionMessage],
+    incoming: MemoryObjectSendStream[SessionMessage | Exception],
+    reply: CallToolResult,
+    on_delivery: Callable[[str], None],
+) -> None:
+    request = (await outgoing.receive()).message.root
+    assert isinstance(request, JSONRPCRequest)
+    assert request.method == "tools/call"
+    assert request.params
+    assert not request.params["arguments"]
+    name = cast("object", request.params["name"])
+    assert isinstance(name, str)
+    on_delivery(name)
+    response = JSONRPCResponse(
+        jsonrpc="2.0", id=request.id, result=reply.model_dump(mode="json", exclude_none=True)
+    )
+    await incoming.send(SessionMessage(JSONRPCMessage(response)))
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("ending", ["disconnect", "cancel", "before_send", "read"])
+async def test_disconnect_finishes_only_the_recorded_kernel_call_already_in_progress(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ending: str
+) -> None:
+    drain = ExecutionDrain()
+    calls: list[str] = []
+    tool = "read_cell" if ending == "read" else "execute_cell"
+    op = str(uuid.uuid4())
+    args: dict[str, JsonValue] = {"operation_id": op}
+    answer = _reply("original answer")
+
+    def admitted(name: str) -> None:
+        calls.append(name)
+        if ending != "cancel":
+            drain.disconnect()
+        outer.cancel()
+
+    async with _controller(tmp_path, monkeypatch) as (controller, info):
+        backend = controller.backend
+        monkeypatch.setattr(controller, "_notebook", backend.call)
+        backend.tools = [Tool(name=tool, inputSchema={"type": "object"})]
+        incoming, reader = anyio.create_memory_object_stream[SessionMessage | Exception](0)
+        writer, outgoing = anyio.create_memory_object_stream[SessionMessage](0)
+        async with incoming, outgoing, _BackendSession(reader, writer) as session:
+            monkeypatch.setattr(session, "_tool_output_schemas", {tool: None})
+            monkeypatch.setattr(backend, "_session", session)
+            async with anyio.create_task_group() as peers:
+                if ending != "before_send":
+                    _ = peers.start_soon(_answer_request, outgoing, incoming, answer, admitted)
+                with anyio.CancelScope() as outer, drain.observe():
+                    if ending == "before_send":
+                        drain.disconnect()
+                        with pytest.raises(RuntimeError, match="before execution"):
+                            _ = await controller.call(tool, args)
+                    else:
+                        assert await controller.call(tool, args) == answer
+                        with pytest.raises(RuntimeError, match="before execution"):
+                            _ = await backend.call(tool, {})
+            receipt = await run_sync(ToolJournal(Path(info.state_dir)).read, op)
+            assert calls == ([] if ending == "before_send" else [tool])
+            if ending == "disconnect":
+                assert receipt.state == "RETURNED"
+                assert receipt.response == answer
+                assert await controller.call(tool, args) == answer
+                assert calls == [tool]
+            else:
+                assert receipt.state == "UNKNOWN"
+                assert receipt.response is None
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "tool",
+    ["execute_cell", "insert_execute_code_cell", "execute_code", DOCUMENT_SNAPSHOT_TOOL],
+)
+async def test_disconnect_while_stdio_is_blocked_never_delivers_the_waiting_request(
+    monkeypatch: pytest.MonkeyPatch,
+    tool: str,
+) -> None:
+    drain = ExecutionDrain()
+    started, finished = anyio.Event(), anyio.Event()
+    incoming, reader = anyio.create_memory_object_stream[SessionMessage | Exception](0)
+    writer, outgoing = anyio.create_memory_object_stream[SessionMessage](0)
+    errors: list[str] = []
+    quiet: anyio.CancelScope | None = None
+
+    async def attempt() -> None:
+        with drain.observe():
+            started.set()
+            try:
+                _ = await backend.call(tool, {})
+            except RuntimeError as exc:
+                errors.append(str(exc))
+            finally:
+                finished.set()
+
+    async with incoming, outgoing, _BackendSession(reader, writer) as session:
+        async with anyio.create_task_group() as tasks:
+            backend = BackendConnection(tasks)
+            backend.tools = [Tool(name=tool, inputSchema={"type": "object"})]
+            monkeypatch.setattr(backend, "_session", session)
+            _ = tasks.start_soon(attempt)
+            await started.wait()
+            await anyio.wait_all_tasks_blocked()
+            assert not finished.is_set()
+            drain.disconnect()
+            with anyio.move_on_after(0.1) as quiet:
+                await _answer_request(outgoing, incoming, _reply("late", error=True), errors.append)
+            tasks.cancel_scope.cancel()
+        assert quiet is not None
+        assert quiet.cancel_called, "request reached stdio after host EOF"
+        assert finished.is_set()
+        assert len(errors) == 1
+        assert "before execution" in errors[0]
+
+
+@pytest.mark.anyio
+async def test_stdio_releases_one_waiting_request_if_the_host_is_still_connected(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    drain = ExecutionDrain()
+    started = anyio.Event()
+    incoming, reader = anyio.create_memory_object_stream[SessionMessage | Exception](0)
+    writer, outgoing = anyio.create_memory_object_stream[SessionMessage](0)
+    delivered: list[str] = []
+    answer = _reply("first and only result")
+
+    async def attempt() -> None:
+        with drain.observe():
+            started.set()
+            assert await backend.call("execute_cell", {}) == answer
+
+    async with incoming, outgoing, _BackendSession(reader, writer) as session:
+        monkeypatch.setattr(session, "_tool_output_schemas", {"execute_cell": None})
+        with anyio.fail_after(3):
+            async with anyio.create_task_group() as tasks:
+                backend = BackendConnection(tasks)
+                backend.tools = [Tool(name="execute_cell", inputSchema={"type": "object"})]
+                monkeypatch.setattr(backend, "_session", session)
+                _ = tasks.start_soon(attempt)
+                await started.wait()
+                await anyio.wait_all_tasks_blocked()
+                await _answer_request(outgoing, incoming, answer, delivered.append)
+        assert delivered == ["execute_cell"]
+        assert not outgoing.statistics().tasks_waiting_send
 
 
 @pytest.mark.anyio

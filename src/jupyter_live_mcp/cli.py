@@ -2,22 +2,44 @@
 """Command-line entry points for installation checks and the MCP transport."""
 
 import json
+import os
+from functools import partial
 from pathlib import Path
 from typing import Annotated
 
 import typer
 
+from jupyter_live_mcp import __version__
+
 app = typer.Typer(add_completion=False)
+
+
+@app.command()
+def version() -> None:
+    """Print the version of the controller on this path."""
+    typer.echo(__version__)
 
 
 @app.command()
 def serve(
     *,
+    fixed_tools: Annotated[
+        bool, typer.Option(help="Keep a stable tool catalog for hosts that cache the first list.")
+    ] = False,
+    require_version: Annotated[
+        str | None, typer.Option(help="Require the controller version selected by the plugin.")
+    ] = None,
     persistent: Annotated[
         bool, typer.Option(help="Use an opt-in preloaded local controller daemon.")
     ] = False,
 ) -> None:
     """Start the selection controller without launching Jupyter."""
+    if require_version is not None and require_version != __version__:
+        message = f"Controller version mismatch. Found {__version__}. Install the matching CLI."
+        raise typer.BadParameter(message, param_hint="--require-version")
+    if persistent and fixed_tools:
+        message = "Fixed tools require a direct connection."
+        raise typer.BadParameter(message)
     if persistent:
         from jupyter_live_mcp.daemon_control import DaemonError, serve_persistent  # noqa: PLC0415
         from jupyter_live_mcp.runtime_models import SessionRuntimeError  # noqa: PLC0415
@@ -32,12 +54,17 @@ def serve(
                 err=True,
             )
             raise typer.Exit(code=1) from None
+    elif fixed_tools and os.name == "posix":
+        from jupyter_live_mcp._stdio_relay import serve_private  # noqa: PLC0415
+
+        if status := serve_private():
+            raise typer.Exit(code=status)
     else:
         import anyio  # noqa: PLC0415
 
         from jupyter_live_mcp.server import serve as serve_mcp  # noqa: PLC0415
 
-        anyio.run(serve_mcp)
+        anyio.run(partial(serve_mcp, fixed_tools=fixed_tools))
 
 
 @app.command()

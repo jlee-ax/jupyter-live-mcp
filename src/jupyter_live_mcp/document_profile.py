@@ -255,6 +255,22 @@ def source_digest(name: str) -> str:
     return hashlib.sha256(_source(name)).hexdigest()
 
 
+def matches_document_source(state: Path, name: str, limit: int) -> bool:
+    """Recognize one bundled adapter in an existing private session without importing it."""
+    if os.name != "posix" or name not in _SOURCES:
+        return False
+    try:
+        fd = os.open(state / name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            details = os.fstat(stream.fileno())
+            if not stat.S_ISREG(details.st_mode) or not 0 < details.st_size <= limit:
+                return False
+            data = stream.read(details.st_size + 1)
+            return len(data) == details.st_size and data == _source(name)
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
 def install_document_sources(state: Path) -> None:
     """Copy fixed trusted sources into the private managed runtime only."""
     for name in _SOURCES:

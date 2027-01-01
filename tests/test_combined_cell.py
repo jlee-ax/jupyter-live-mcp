@@ -10,8 +10,17 @@ from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, cast
 
 import anyio
+import httpx2
 import pytest
-from mcp.types import CallToolResult, TextContent, Tool
+from mcp.shared.message import SessionMessage
+from mcp.types import (
+    CallToolResult,
+    JSONRPCMessage,
+    JSONRPCRequest,
+    JSONRPCResponse,
+    TextContent,
+    Tool,
+)
 from test_automatic_lifecycle import (  # pyright: ignore[reportImplicitRelativeImport]
     HostNotificationRecorder,
     public_tool_names,
@@ -19,12 +28,21 @@ from test_automatic_lifecycle import (  # pyright: ignore[reportImplicitRelative
 from test_tool_notifications import host  # pyright: ignore[reportImplicitRelativeImport]
 
 from jupyter_live_mcp._cell_completion import same_json_value
-from jupyter_live_mcp.backend import reply_tool
+from jupyter_live_mcp.backend import (
+    BackendConnection,
+    ExecutionDrain,
+    _BackendSession,  # pyright: ignore[reportPrivateUsage]
+    reply_tool,
+)
 from jupyter_live_mcp.controller import (
     Controller,
     _share_readback,  # pyright: ignore[reportPrivateUsage]
 )
-from jupyter_live_mcp.document_profile import DOCUMENT_CHILD_TOOL, DOCUMENT_PROFILE
+from jupyter_live_mcp.document_profile import (
+    DOCUMENT_CHILD_TOOL,
+    DOCUMENT_PROFILE,
+    install_document_sources,
+)
 from jupyter_live_mcp.document_recovery import (
     PreparedDocument,
     _BindReply,  # pyright: ignore[reportPrivateUsage]
@@ -32,6 +50,7 @@ from jupyter_live_mcp.document_recovery import (
 )
 from jupyter_live_mcp.execution_ledger import MAX_OUTPUT_BYTES
 from jupyter_live_mcp.runtime_models import SessionInfo, SessionRuntimeError
+from jupyter_live_mcp.tool_models import AttachInput
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Awaitable, Callable
@@ -39,7 +58,6 @@ if TYPE_CHECKING:
 
     from pydantic import JsonValue
 
-    from jupyter_live_mcp.backend import BackendConnection
     from jupyter_live_mcp.runtime import SessionManager
 
 
@@ -59,7 +77,14 @@ def anyio_backend() -> str:
 class _Peer:
     """Supply only the selected session and the two private transport boundaries."""
 
-    def __init__(self, monkeypatch: pytest.MonkeyPatch, *, state: Path | None = None) -> None:
+    def __init__(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        *,
+        state: Path | None = None,
+        fixed_tools: bool = False,
+        url: str = "http://127.0.0.1",
+    ) -> None:
         self.trace: list[str] = []
         self.fault: str = ""
         self.size: int = 2
@@ -76,7 +101,7 @@ class _Peer:
             python="python",
             state_dir=str(state) if state else ".",
             token_file="",
-            url="http://127.0.0.1",
+            url=url,
             kernel_id="k",
             kernel_name="python",
             document_profile=DOCUMENT_PROFILE,
@@ -90,6 +115,7 @@ class _Peer:
         self.ctrl: Controller = Controller(
             cast("BackendConnection", cast("object", self)),
             cast("SessionManager", cast("object", self)),
+            fixed_tools=fixed_tools,
         )
         self.ctrl._selection_confirmed = True  # pyright: ignore[reportPrivateUsage]
         docs = self.ctrl._documents  # pyright: ignore[reportPrivateUsage]
@@ -255,6 +281,95 @@ async def peer(monkeypatch: pytest.MonkeyPatch) -> _Peer:
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("fault", ["", "execute_cell", _PUBLISH, "cancel"])
+async def test_one_combined_client_never_replays_or_carries_cookies(
+    monkeypatch: pytest.MonkeyPatch, fault: str
+) -> None:
+    monkeypatch.setenv(_FLAG, "1")
+    peer = _Peer(monkeypatch, url="http://127.0.0.1:1")
+    await peer.connect("nb")
+    docs = peer.ctrl._documents  # pyright: ignore[reportPrivateUsage]
+    monkeypatch.delattr(docs, "_request")
+    clients: list[httpx2.AsyncClient] = []
+    seen: list[str] = []
+
+    async def observe(request: httpx2.Request) -> httpx2.Response:
+        body = cast("dict[str, JsonValue]", json.loads(request.content))
+        stage = body["op"]
+        assert isinstance(stage, str)
+        seen.append(stage)
+        assert "Cookie" not in request.headers
+        if seen.count(_REPLACE) == 1:
+            if fault == "cancel" and stage == "execute_cell":
+                scope.cancel()
+                await anyio.sleep_forever()
+            if fault == stage:
+                raise httpx2.ReadError(stage, request=request)
+        result = await peer.request(body, editing=True)
+        return httpx2.Response(200, json=result, headers={"Set-Cookie": "example=1; Path=/"})
+
+    def transport(url: str, token: str) -> httpx2.AsyncClient:
+        assert token == peer.token
+        client = httpx2.AsyncClient(base_url=url, transport=httpx2.MockTransport(observe))
+        clients.append(client)
+        return client
+
+    monkeypatch.setattr("jupyter_live_mcp.document_recovery._private_client", transport)
+    with anyio.CancelScope() as scope:
+        first = await peer.run(follow=False)
+        assert (
+            first["status"]
+            == {
+                "": "OK",
+                "execute_cell": "EXECUTION_UNSENT",
+                _PUBLISH: "OUTPUT_UNVERIFIED",
+            }[fault]
+        )
+    assert scope.cancel_called == (fault == "cancel")
+    expected = [_REPLACE, "execute_cell"]
+    if fault in {"", _PUBLISH}:
+        expected.append(_PUBLISH)
+    assert seen == expected
+    assert peer.trace.count("main()") == int(_PUBLISH in expected)
+    assert len(clients) == 1
+    assert clients[0].is_closed
+    assert (await peer.run())["status"] == "OK"
+    assert seen == [*expected, _REPLACE, "execute_cell", _PUBLISH, _GUARD]
+    assert len(clients) == 2
+    assert clients[1].is_closed
+    assert not any(c.cookies or c.event_hooks["request"] for c in clients)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("changed", ["token", "document_owner", "info"])
+async def test_combined_document_connection_rejects_a_different_binding(
+    monkeypatch: pytest.MonkeyPatch, changed: str
+) -> None:
+    peer = _Peer(monkeypatch, url="http://127.0.0.1:1")
+    docs = peer.ctrl._documents  # pyright: ignore[reportPrivateUsage]
+    sent: list[str] = []
+
+    def observe(request: httpx2.Request) -> httpx2.Response:
+        sent.append(request.method)
+        return httpx2.Response(200, json={})
+
+    def transport(url: str, _token: str) -> httpx2.AsyncClient:
+        return httpx2.AsyncClient(base_url=url, transport=httpx2.MockTransport(observe))
+
+    monkeypatch.setattr("jupyter_live_mcp.document_recovery._private_client", transport)
+    request = docs._document_reply  # pyright: ignore[reportPrivateUsage]
+    async with docs.combined_requests():
+        assert await request({"op": _REPLACE}, editing=True) == {}
+        if changed == "info":
+            peer.info = peer.info.model_copy(update={"kernel_id": "replacement"})
+        else:
+            monkeypatch.setattr(peer, changed, "different")
+        with pytest.raises(SessionRuntimeError, match="selected session changed"):
+            _ = await request({"op": _PUBLISH}, editing=True)
+    assert sent == ["POST"]
+
+
+@pytest.mark.anyio
 async def test_default_refuses_combined_tool_even_if_adapter_supports_it(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -276,6 +391,205 @@ async def test_reselection_with_old_adapter_withdraws_combined_tool(peer: _Peer)
     with pytest.raises(SessionRuntimeError, match="No request was sent"):
         _ = await peer.run()
     assert not peer.trace
+
+
+@pytest.mark.anyio
+async def test_release_checks_only_its_target_before_removing_the_selection(
+    peer: _Peer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    docs = peer.ctrl._documents  # pyright: ignore[reportPrivateUsage]
+    extra = PreparedDocument("other", "b.ipynb", None, peer.info, peer.epoch, peer.document_owner)
+    reply = _BindReply(handle="y" * 32, file_id="second", path=extra.path)
+    docs._bound["other"] = _BoundDocument(extra, reply)  # pyright: ignore[reportPrivateUsage]
+    requests: list[dict[str, JsonValue]] = []
+
+    async def probe(body: dict[str, JsonValue]) -> object:
+        requests.append(body)
+        return {"status": "unverified"}
+
+    monkeypatch.setattr(docs, "_save_check", True)
+    monkeypatch.setattr(docs, "_request", probe)
+    peer.tools.append(Tool(name="unuse_notebook", inputSchema={"type": "object"}))
+    with pytest.raises(SessionRuntimeError, match="still open"):
+        _ = await peer.ctrl.call("unuse_notebook", {"notebook_name": "other"})
+    assert requests == [{"op": "save_status_v1", "handles": [reply.handle]}]
+    assert docs.current_available
+    assert set(docs._bound) == {"nb", "other"}  # pyright: ignore[reportPrivateUsage]
+
+
+@pytest.mark.anyio
+async def test_stop_keeps_live_selection_until_automatic_save_is_confirmed(
+    peer: _Peer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    docs = peer.ctrl._documents  # pyright: ignore[reportPrivateUsage]
+    calls: list[str] = []
+    observations = iter(["pending", "unverified", "pending", "saved"])
+
+    async def probe(body: dict[str, JsonValue]) -> object:
+        assert body == {"op": "save_status_v1", "handles": [peer.room.handle]}
+        status = next(observations)
+        calls.append(status)
+        return {"status": status}
+
+    async def stop() -> None:
+        calls.append("stop")
+
+    def clear() -> None:
+        calls.append("clear")
+
+    monkeypatch.setattr(docs, "_save_check", True)
+    monkeypatch.setattr(docs, "_request", probe)
+    monkeypatch.setattr(docs, "clear", clear)
+    monkeypatch.setattr(peer, "stop", stop, raising=False)
+    with pytest.raises(SessionRuntimeError, match="still open"):
+        _ = await peer.ctrl.call("stop_session", {})
+    assert calls == ["pending", "unverified"]
+    assert docs.current_available
+    assert peer.ctrl._selection_confirmed  # pyright: ignore[reportPrivateUsage]
+    response = await peer.ctrl.call("stop_session", {})
+    assert not response.isError
+    assert calls == ["pending", "unverified", "pending", "saved", "clear", "stop", "stop"]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("failure", ["missing_restart", "lost_binding"])
+async def test_losing_edit_authority_does_not_forget_an_unverified_save(
+    peer: _Peer, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    docs = peer.ctrl._documents  # pyright: ignore[reportPrivateUsage]
+    stopped: list[str] = []
+    checks: list[str] = []
+
+    async def probe(body: dict[str, JsonValue]) -> dict[str, JsonValue]:
+        checks.append(str(body["op"]))
+        return {"status": "unverified"}
+
+    async def stop() -> None:
+        stopped.append("stop")
+
+    def release(*, rotate: bool = False) -> None:
+        peer.document_owner = "replacement" if rotate else ""
+
+    async def restart(name: str, args: dict[str, JsonValue]) -> CallToolResult:
+        assert name == "restart_notebook"
+        assert args == {"notebook_name": "missing"}
+        return CallToolResult(content=[TextContent(type="text", text="Notebook not connected.")])
+
+    monkeypatch.setattr(docs, "_save_check", True)
+    monkeypatch.setattr(docs, "_request", probe)
+    monkeypatch.setattr(peer, "stop", stop, raising=False)
+    with pytest.raises(SessionRuntimeError, match="still open"):
+        _ = await peer.ctrl.call("stop_session", {})
+    monkeypatch.setattr(peer, "revoke_document_capability", release)
+    if failure == "missing_restart":
+        monkeypatch.setattr(peer, "call", restart)
+        _ = await peer.ctrl._restart(  # pyright: ignore[reportPrivateUsage]
+            {"notebook_name": "missing"}
+        )
+    else:
+        other = PreparedDocument("other", "o.ipynb", None, peer.info, peer.epoch, "owner")
+        await docs._failed_selection(  # pyright: ignore[reportPrivateUsage]
+            other, None, bind_attempted=True
+        )
+    assert not docs.current_available
+    with pytest.raises(SessionRuntimeError, match="still open"):
+        _ = await peer.ctrl.call("stop_session", {})
+    assert not stopped
+    assert checks == ["save_status_v1", "save_session_v1"]
+
+
+@pytest.mark.anyio
+@pytest.mark.skipif(os.name != "posix", reason="Managed document profile")
+@pytest.mark.parametrize("reselected", [False, True])
+async def test_reattaching_checks_earlier_writes_before_stopping(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, reselected: bool
+) -> None:
+    install_document_sources(tmp_path)
+    client = _Peer(monkeypatch, state=tmp_path, fixed_tools=True)
+    docs = client.ctrl._documents  # pyright: ignore[reportPrivateUsage]
+    if not reselected:
+        docs._bound.clear()  # pyright: ignore[reportPrivateUsage]
+        monkeypatch.setattr(docs, "_current", None)
+    observed: list[dict[str, JsonValue]] = []
+
+    async def probe(body: dict[str, JsonValue]) -> dict[str, JsonValue]:
+        observed.append(body)
+        return {"status": "unverified"}
+
+    monkeypatch.setattr(docs, "_request", probe)
+    client.ctrl._confirm(  # pyright: ignore[reportPrivateUsage]
+        AttachInput(state_dir=str(tmp_path), project=".", python_path=client.info.python)
+    )
+    if reselected:
+        monkeypatch.setattr(docs, "_save_check", True)
+    with pytest.raises(SessionRuntimeError, match="still open"):
+        await docs.confirm_saves()
+    assert observed == [
+        {"op": "save_session_v1", "handles": [client.room.handle] if reselected else []}
+    ]
+
+
+@pytest.mark.anyio
+async def test_fixed_host_supports_combined_edits_only_after_verified_selection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv(_FLAG, raising=False)
+    client = _Peer(monkeypatch, fixed_tools=True)
+    assert (_TOOL in client.ctrl.fixed_catalog) == (os.name == "posix")
+    with pytest.raises(SessionRuntimeError, match="No operation was sent"):
+        _ = client.ctrl.resolve_fixed_tool(_TOOL)
+    await client.connect("nb")
+    if os.name == "posix":
+        assert client.ctrl.resolve_fixed_tool(_TOOL).name == _TOOL
+    monkeypatch.setenv(_FLAG, "0")
+    disabled = _Peer(monkeypatch, fixed_tools=True)
+    await disabled.connect("nb")
+    assert _TOOL not in disabled.ctrl.fixed_catalog
+    assert not disabled.listed()
+
+
+@pytest.mark.anyio
+async def test_fixed_catalog_rechecks_support_after_selection_changes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(_FLAG, "1")
+    client = _Peer(monkeypatch, fixed_tools=True)
+    catalog = client.ctrl.fixed_catalog
+    assert _SNAPSHOT not in catalog
+    with pytest.raises(SessionRuntimeError, match="No operation was sent"):
+        _ = client.ctrl.resolve_fixed_tool(_SNAPSHOT)
+    with pytest.raises(SessionRuntimeError, match="No operation was sent"):
+        _ = client.ctrl.resolve_fixed_tool(_TOOL)
+    await client.connect("nb")
+    if os.name == "posix":
+        assert client.ctrl.resolve_fixed_tool(_TOOL).name == _TOOL
+    client.fault = "old"
+    await client.connect("nb")
+    assert client.ctrl.fixed_catalog is catalog
+    with pytest.raises(SessionRuntimeError, match="No operation was sent"):
+        _ = client.ctrl.resolve_fixed_tool(_TOOL)
+    client.document_observer_ready = False
+    current = client.ctrl.resolve_fixed_tool("read_cell")
+    assert "for_edit" not in current.inputSchema["properties"]
+    monkeypatch.setattr(client.ctrl, "_journal_warning", "write_unverified")
+    state = await client.ctrl.call("session_info", {})
+    assert state.structuredContent is not None
+    assert isinstance(state.content[0], TextContent)
+    assert json.loads(state.content[0].text) == state.structuredContent
+    assert state.structuredContent["notebook_journal"] == "write_unverified"
+    assert state.structuredContent["kernel_id"] == client.info.kernel_id
+    assert state.structuredContent["state_dir"] == client.info.state_dir
+    assert state.structuredContent["cell_revisions"] is False
+    assert state.structuredContent["active_notebook_tools"] == [
+        "overwrite_cell_source",
+        "execute_cell",
+        "read_cell",
+    ]
+    client.ready = False
+    with pytest.raises(SessionRuntimeError, match="No operation was sent"):
+        _ = client.ctrl.resolve_fixed_tool("execute_cell")
+    assert client.ctrl.resolve_fixed_tool("read_execution_receipt").name == "read_execution_receipt"
+    assert not client.trace
 
 
 @pytest.mark.anyio
@@ -371,6 +685,112 @@ async def test_dispatch_boundary_distinguishes_refusal_from_lost_reply(
     assert (await peer.run())["status"] == unknown
     assert peer.trace[-1] == stage
     assert peer.trace.count(stage) == 1
+
+
+async def _disconnect_during_call(
+    client: _Peer, monkeypatch: pytest.MonkeyPatch, request: dict[str, JsonValue], ending: str
+) -> CallToolResult:
+    drain = ExecutionDrain()
+    incoming, reader = anyio.create_memory_object_stream[SessionMessage | Exception](0)
+    writer, outgoing = anyio.create_memory_object_stream[SessionMessage](0)
+    original_call = client.call
+
+    async def answer() -> None:
+        async for message in outgoing:
+            rpc = message.message.root
+            assert isinstance(rpc, JSONRPCRequest)
+            assert rpc.method == "tools/call"
+            assert rpc.params
+            assert rpc.params["name"] == _SNAPSHOT
+            arguments = cast("dict[str, JsonValue]", rpc.params["arguments"])
+            reply = await original_call(_SNAPSHOT, arguments)
+            if arguments["source"] == ending:
+                drain.disconnect()
+                if ending == "check()":
+                    # The writer accepted the follow-up but no reply arrived.
+                    await incoming.aclose()
+                    return
+            response = JSONRPCResponse(
+                jsonrpc="2.0", id=rpc.id, result=reply.model_dump(mode="json", exclude_none=True)
+            )
+            await incoming.send(SessionMessage(JSONRPCMessage(response)))
+
+    async def forward(
+        name: str,
+        args: dict[str, JsonValue],
+        *,
+        before_send: Callable[[], None] | None = None,
+    ) -> CallToolResult:
+        send = backend.call if name == _SNAPSHOT else original_call
+        return await send(name, args, before_send=before_send)
+
+    result: CallToolResult | None = None
+    async with incoming, outgoing, _BackendSession(reader, writer) as session:
+        monkeypatch.setattr(session, "_tool_output_schemas", {_SNAPSHOT: None})
+        with anyio.fail_after(5):
+            async with anyio.create_task_group() as tasks:
+                backend = BackendConnection(tasks)
+                backend.tools = client.tools
+                monkeypatch.setattr(backend, "_session", session)
+                monkeypatch.setattr(client, "call", forward)
+                _ = tasks.start_soon(answer)
+                with drain.observe():
+                    if ending == "before":
+                        drain.disconnect()
+                    result = await client.ctrl.call(_TOOL, request)
+                tasks.cancel_scope.cancel()
+    assert result is not None
+    return result
+
+
+@pytest.mark.anyio
+@pytest.mark.skipif(os.name != "posix", reason="Notebook journal requires private POSIX state")
+@pytest.mark.parametrize(
+    ("ending", "status", "delivered"),
+    [
+        ("before", "EXECUTION_UNSENT", []),
+        ("main()", "FOLLOWUP_UNSENT", ["main()"]),
+        ("check()", "FOLLOWUP_UNKNOWN", ["main()", "check()"]),
+    ],
+)
+async def test_disconnect_receipt_tracks_only_snapshots_handed_to_stdio(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ending: str, status: str, delivered: list[str]
+) -> None:
+    monkeypatch.setenv(_FLAG, "1")
+    client = _Peer(monkeypatch, state=tmp_path, fixed_tools=True)
+    await client.connect("nb")
+    operation = str(uuid.uuid4())
+    request: dict[str, JsonValue] = {
+        "cell_index": 0,
+        "cell_source": "main()",
+        "expected_revision": "a" * 32,
+        "timeout": 30,
+        "followup_code": "check()",
+        "operation_id": operation,
+    }
+    reply = await _disconnect_during_call(client, monkeypatch, request, ending)
+    trace = list(client.trace)
+    assert [item for item in trace if item in ("main()", "check()")] == delivered
+    data = reply.structuredContent or {}
+    assert data["status"] == status
+    assert data["edit"] == "APPLIED"
+    assert data["executed"] is bool(delivered)
+    assert data["publication"] == ("OUTPUT_APPLIED" if delivered else "UNSENT")
+    if delivered:
+        assert data["followup"] == {"status": status}
+        assert data["execution"]["outputs"] == [{"value": 1, "text": "xx"}]
+    assert (await client.ctrl.call(_TOOL, request)).structuredContent == data
+    historical = await client.ctrl.call(
+        "read_execution_receipt",
+        {"kind": "notebook", "state_dir": client.info.state_dir, "operation_id": operation},
+    )
+    assert not historical.isError
+    assert isinstance(historical.content[0], TextContent)
+    record = cast("dict[str, JsonValue]", json.loads(historical.content[0].text))
+    restored = record["response"]
+    assert isinstance(restored, dict)
+    assert restored["structuredContent"] == data
+    assert client.trace == trace
 
 
 @pytest.mark.anyio
@@ -611,8 +1031,11 @@ async def test_combined_inventory_restored_after_overlapping_execution(
         return CallToolResult(content=[])
 
     @asynccontextmanager
-    async def connected(_server: object, *, sessions: object) -> AsyncGenerator[Controller]:
+    async def connected(
+        _server: object, *, sessions: object, fixed_tools: bool
+    ) -> AsyncGenerator[Controller]:
         assert sessions is None
+        assert not fixed_tools
         async with anyio.create_task_group() as tasks:
             _ = tasks.start_soon(peer.ctrl.tool_changes.run)
             try:

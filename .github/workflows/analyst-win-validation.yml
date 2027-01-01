@@ -1,0 +1,41 @@
+name: First beta Windows verification
+
+on:
+  push:
+    branches:
+      - diagnostic/first-beta-windows-ddfd90a
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    if: github.repository == 'jlee-ax/jupyter-live-mcp' && github.ref == 'refs/heads/diagnostic/first-beta-windows-ddfd90a'
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+        with:
+          version: "0.13.15"
+          python-version: "3.12"
+          enable-cache: false
+      - name: Verify Git inventory, wheels, and direct Jupyter sessions
+        env:
+          ANALYST_RUNNER: ${{ matrix.os }}
+        run: uv run --no-project --python 3.12 python -I -B ci/analyst-win/runner.py
+      - name: Keep only structured, non-secret test evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: analyst-win-${{ matrix.os }}
+          path: analyst-win-result.json
+          if-no-files-found: error
+          retention-days: 14

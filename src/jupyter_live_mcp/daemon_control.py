@@ -15,10 +15,9 @@ import stat
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 import uuid
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager
 from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, ClassVar, Literal
@@ -26,6 +25,7 @@ from typing import TYPE_CHECKING, Annotated, ClassVar, Literal
 from platformdirs import user_state_path
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from jupyter_live_mcp._stdio_relay import relay
 from jupyter_live_mcp.runtime_models import SessionRuntimeError
 from jupyter_live_mcp.session_registry import SessionLease, private_state_root
 
@@ -420,26 +420,7 @@ def open_persistent_controller() -> socket.socket:
 
 def serve_persistent() -> None:
     """Relay raw stdio bytes; never interpret or retry MCP requests here."""
-    with open_persistent_controller() as conn:
-
-        def pump_input() -> None:
-            try:
-                while chunk := os.read(0, 65536):
-                    conn.sendall(chunk)
-            except OSError:
-                pass
-            finally:
-                with suppress(OSError):
-                    conn.shutdown(socket.SHUT_WR)
-
-        threading.Thread(target=pump_input, daemon=True).start()
-        try:
-            while chunk := conn.recv(65536):
-                view = memoryview(chunk)
-                while view:
-                    view = view[os.write(1, view) :]
-        except OSError:
-            pass
+    relay(open_persistent_controller())
 
 
 def daemon_status(*, stop: bool = False) -> dict[str, bool | int | str]:

@@ -3,6 +3,7 @@
 
 import json
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -13,6 +14,7 @@ import httpx2
 import pytest
 from typer.testing import CliRunner
 
+from jupyter_live_mcp import __version__
 from jupyter_live_mcp.cli import app
 from jupyter_live_mcp.runtime_models import SessionInfo
 
@@ -21,6 +23,58 @@ TOKEN_MARKER = "synthetic-token-file-marker-456000000000000"  # noqa: S105 - ine
 INVALID_METADATA = "Saved session metadata is missing, unreadable or invalid."
 INVALID_ADDRESS = "Saved session address must be an unauthenticated loopback URL."
 INVALID_PATHS = "Saved session paths do not match the selected state directory."
+
+
+def test_plugin_targets_the_installed_release() -> None:
+    config = Path(__file__).parents[1] / ".mcp.json"
+    expected = {
+        "command": "jupyter-live-mcp",
+        "args": ["serve", "--fixed-tools", "--require-version", __version__],
+    }
+    assert json.loads(config.read_text(encoding="utf-8")) == {
+        "mcpServers": {"jupyterLive": expected}
+    }
+    outcome = CliRunner().invoke(app, ["version"])
+    assert outcome.exit_code == 0
+    assert outcome.stdout.strip() == __version__
+
+
+def test_refuse_incompatible_plugin_before_serving() -> None:
+    result = CliRunner().invoke(app, ["serve", "--require-version", "0.0.0"])
+    assert result.exit_code == 2
+    assert "version mismatch" in result.output
+    assert __version__ in result.output
+
+
+def test_fixed_tools_require_direct_transport() -> None:
+    result = CliRunner().invoke(app, ["serve", "--persistent", "--fixed-tools"])
+    assert result.exit_code == 2
+    assert "direct connection" in result.output
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Direct POSIX relay only")
+def test_direct_relay_does_not_load_daemon_management(tmp_path: Path) -> None:
+    # Exercise the real entry point, including the worker's exit on EOF.
+    source = Path(__file__).parents[1] / "src" / "jupyter_live_mcp"
+    package = tmp_path / source.name
+    _ = shutil.copytree(source, package, ignore=shutil.ignore_patterns("__pycache__"))
+    program = (
+        f"import sys; sys.path.insert(0, {str(tmp_path)!r}); "
+        "from jupyter_live_mcp.cli import app; "
+        "app(args=['serve', '--fixed-tools'], standalone_mode=False); "
+        "print('jupyter_live_mcp.daemon_control' in sys.modules)"
+    )
+    result = subprocess.run(  # noqa: S603 - current interpreter and local package
+        [sys.executable, "-IB", "-c", program],
+        cwd=tmp_path,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        check=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.stdout.strip() == "False"
+    assert not list(package.rglob("*.pyc"))
 
 
 def _write_session(state: Path) -> SessionInfo:
