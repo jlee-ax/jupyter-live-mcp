@@ -109,7 +109,7 @@ class CDP:
         assert "exceptionDetails" not in result
         return result["result"].get("value")
 
-    async def edit(self, source):
+    async def edit(self, source, *, offline=False):
         selector = ".jp-NotebookPanel .jp-CodeCell .cm-content"
         target = "document.querySelector(" + json.dumps(selector) + ")"
         # A dialog with an asynchronously rendered body can already be on
@@ -147,6 +147,16 @@ class CDP:
                 const notice = """ + json.dumps(self.open_notice) + """;
                 const body = dialog.querySelector('.jp-Dialog-body')?.textContent.trim();
                 const buttons = dialog.querySelectorAll('.jp-Dialog-footer .jp-Dialog-button');
+                if (""" + json.dumps(offline) + """ && !navigator.onLine &&
+                    title === 'Server Connection Error' &&
+                    body === 'A connection to the Jupyter server could not be established.\\n' +
+                        'JupyterLab will continue trying to reconnect.\\n' +
+                        'Check your network connection or Jupyter server configuration.' &&
+                    buttons.length === 1 && buttons[0].matches('.jp-mod-reject') &&
+                    buttons[0].textContent.trim() === 'Close' &&
+                    !dialog.querySelector('.jp-mod-warn, input:checked, select, textarea') &&
+                    !dialog.querySelector('input:not([type=checkbox])'))
+                    return 'offline connection notice';
                 if (notice && title === 'Message from basedpyright' && body === notice
                     && !dialog.querySelector('.jp-mod-warn, input, select, textarea')
                     && buttons.length === 2 && buttons[0].matches('.jp-mod-reject')
@@ -154,9 +164,12 @@ class CDP:
                     && buttons[1].textContent.trim() === 'Ok') return 'basedpyright duplicate open';
                 return null;
             })()""")
-            if prompt and not (self.typed or cancelled):
+            # The deliberate offline interval can raise a connection notice
+            # even after the first edit. Never opt out of future warnings.
+            can_close = not self.typed or prompt == 'offline connection notice'
+            if prompt and not cancelled and can_close:
                 cancelled = True
-                self.duplicate_open = prompt == "basedpyright duplicate open"
+                self.duplicate_open |= prompt == "basedpyright duplicate open"
                 print("Cancelling JupyterLab prompt with Escape:", prompt, file=sys.stderr)
                 for action in ("rawKeyDown", "keyUp"):
                     await self.call("Input.dispatchKeyEvent", {
@@ -221,6 +234,7 @@ async def collaborate(root, cdp, peer):
             await asyncio.sleep(.12)
 
     task = None
+    offline = False
     try:
         for i in range(30):
             name = f"command-{i}"
@@ -235,8 +249,25 @@ async def collaborate(root, cdp, peer):
             elif op == "release":
                 (root / "stop_churn").touch()
                 await task
+            elif op in ("offline", "online"):
+                await cdp.call("Network.enable")
+                await cdp.call("Network.emulateNetworkConditions", {
+                    "offline": op == "offline", "latency": 0,
+                    "downloadThroughput": -1, "uploadThroughput": -1,
+                })
+                await wait_for(lambda: cdp.evaluate(
+                    "navigator.onLine" if op == "online" else "!navigator.onLine"
+                ), 10)
+                if op == "offline":
+                    assert await cdp.evaluate("window.closeTestRoom()") == 1
+                await wait_for(lambda: cdp.evaluate(
+                    "window.testRoomCount() === " + ("0" if op == "offline" else "1")
+                ), 15)
+                offline = op == "offline"
             elif op == "edit":
-                await cdp.edit(value)
+                await cdp.edit(value, offline=offline)
+                if offline:
+                    assert await cdp.evaluate("!navigator.onLine && window.testRoomCount() === 0")
                 if cdp.duplicate_open:
                     (root / "duplicate-open").touch()
             elif op == "position":
@@ -245,6 +276,17 @@ async def collaborate(root, cdp, peer):
                         "document.querySelector('.jp-NotebookPanel .jp-CodeCell .cm-content')"
                         ".innerText.includes(" + json.dumps(value)+")")
                 await wait_for(positioned, 18)
+            elif op == "headless":
+                async def visible_initial():
+                    return await cdp.evaluate("""(() => {
+                        const cell = document.querySelector('.jp-NotebookPanel .jp-CodeCell');
+                        return cell?.querySelector('.cm-content')?.innerText
+                                .includes("print('c1-real-output')") &&
+                            cell?.querySelector('.jp-OutputArea')?.innerText
+                                .includes('c1-real-output');
+                    })()""")
+                await wait_for(visible_initial, 18)
+                assert peer._doc.ycells[0].get("id") == "same-cloned-id"
             elif op in ("outputs", "cleared"):
                 async def rendered():
                     return await cdp.evaluate("""(() => {
@@ -327,6 +369,35 @@ async def main(c):
         ) as ws:
             cdp = CDP(ws, c.get("notebook_uri"))
             version = await cdp.call("Browser.getVersion")
+            if c.get("disconnect_room"):
+                # Browser offline emulation alone leaves established sockets
+                # alive. Close only this disposable page's local RTC channel.
+                await cdp.call("Page.enable")
+                await cdp.call("Page.addScriptToEvaluateOnNewDocument", {"source": """
+                    (() => {
+                        const rooms = new Set();
+                        const active = () => Array.from(rooms).filter(s => s.readyState === 1);
+                        window.WebSocket = class extends WebSocket {
+                            constructor(url, ...params) {
+                                super(url, ...params);
+                                const endpoint = new URL(url, location.href);
+                                const path = decodeURIComponent(endpoint.pathname);
+                                const prefix = '/api/collaboration/room/json:notebook:';
+                                if (endpoint.host !== location.host ||
+                                    !path.startsWith(prefix)) return;
+                                rooms.add(this);
+                                this.addEventListener('close', () => rooms.delete(this));
+                                if (!navigator.onLine) this.close();
+                            }
+                        };
+                        window.testRoomCount = () => active().length;
+                        window.closeTestRoom = () => {
+                            const open = active();
+                            for (const socket of open) socket.close();
+                            return open.length;
+                        };
+                    })()
+                """})
             # Each collaborator owns its layout but opens the same RTC file.
             lab = "/lab/workspaces/" + root.name if c.get("collaborate") else "/lab"
             url = c["url"] + lab + "/tree/analysis.ipynb?" + urlencode({"token": c["token"]})
@@ -342,6 +413,10 @@ async def main(c):
             )
             # An actual second RTC client shares the graphical document; a
             # separate clone with the same cell ID establishes distinct scope.
+            if c.get("disconnect_room"):
+                assert await cdp.evaluate("typeof window.testRoomCount") == "function"
+                room_count = await cdp.evaluate("window.testRoomCount()")
+                assert room_count == 1, ("unexpected live notebook connection count", room_count)
             async with contextlib.AsyncExitStack() as stack:
                 peers = []
                 ids = []
@@ -533,7 +608,12 @@ async def _await_marker(process: Process, path: Path, deadline: float = 80) -> N
 
 
 async def _open_frontend(
-    info: SessionInfo, token: str, markers: Path, *, collaborate: bool = False
+    info: SessionInfo,
+    token: str,
+    markers: Path,
+    *,
+    collaborate: bool = False,
+    disconnect_room: bool = False,
 ) -> Process:
     # diff-guard-ok: fixed test worker, exact selected interpreter, secret only via stdin.
     process = await anyio.open_process(
@@ -551,6 +631,7 @@ async def _open_frontend(
                 "token": token,
                 "markers": str(markers),
                 "collaborate": collaborate,
+                "disconnect_room": disconnect_room,
                 "notebook_uri": (Path(info.project) / "analysis.ipynb").as_uri()
                 if collaborate
                 else None,
@@ -1548,6 +1629,93 @@ async def test_two_live_browsers_reject_stale_cells_and_misdirected_outputs(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    await _two_editors(tmp_path, monkeypatch, capsys, native_first=False)
+
+
+@pytest.mark.integration
+@pytest.mark.anyio
+async def test_native_headless_room_preserves_offline_and_online_browser_edits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("JLM_EXPERIMENT_NATIVE_DOCUMENTS", "1")
+    await _two_editors(tmp_path, monkeypatch, capsys, native_first=True)
+
+
+async def _offline_return(session: ClientSession, browsers: list[_Browser]) -> None:
+    first, second = browsers
+    previous = (await _snapshot(session))["revision"]
+    await first.send("offline")
+    try:
+        await first.send("edit", "print('browser-offline')")
+        await anyio.sleep(0.4)
+        assert "browser-offline" not in json.dumps(await _snapshot(session))
+        edit = await session.call_tool(
+            "overwrite_cell_source",
+            {
+                "cell_index": 4,
+                "cell_source": "# other online edit",
+                "expected_revision": (await _snapshot(session, 4))["revision"],
+            },
+        )
+        assert not edit.isError, text(edit)
+        await second.send("see", "other online edit")
+    finally:
+        await first.send("online")
+    await second.send("see", "browser-offline")
+    await first.send("see", "other online edit")
+    await _check_old_target(session, previous)
+    assert "browser-offline" in json.dumps(await _snapshot(session))
+    assert "other online edit" in json.dumps(await _snapshot(session, 4))
+
+
+async def _run_before_editors(session: ClientSession, original: Path) -> None:
+    headless = await session.call_tool(
+        "use_notebook", {"notebook_name": "analysis", "notebook_path": original.name}
+    )
+    assert not headless.isError, text(headless)
+    args = {"cell_index": 0, "operation_id": str(uuid.uuid4())}
+    answer = await session.call_tool("execute_cell", args)
+    assert not answer.isError, text(answer)
+    assert text(answer) == "c1-real-output\n"
+    assert await session.call_tool("execute_cell", args) == answer
+    raw = await anyio.Path(original).read_bytes()
+    notebook = cast("dict[str, list[dict[str, JsonValue]]]", json.loads(raw))
+    cell = notebook["cells"][0]
+    assert cell["id"] == "same-cloned-id"
+    assert "".join(cast("list[str]", cell["source"])) == "print('c1-real-output')"
+    assert type(cell["execution_count"]) is int
+    (stream,) = cast("list[dict[str, JsonValue]]", cell["outputs"])
+    assert "".join(cast("list[str]", stream["text"])) == text(answer)
+
+
+async def _editor_checks(
+    session: ClientSession,
+    browsers: list[_Browser],
+    original: Path,
+    *,
+    native_first: bool,
+) -> None:
+    opened = await session.call_tool(
+        "use_notebook", {"notebook_name": "analysis", "notebook_path": original.name}
+    )
+    assert not opened.isError, text(opened)
+    if native_first:
+        for browser in browsers:
+            await browser.send("headless")
+        _ = await _apply_revision(session, "clear_cell_output", 0)
+    await _check_clone(session)
+    await _check_conflicts(session, browsers, original)
+    if native_first:
+        await _offline_return(session, browsers)
+
+
+async def _two_editors(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    *,
+    native_first: bool,
+) -> None:
     python = os.environ.get("JUPYTER_LIVE_TEST_PYTHON")
     if python is None:
         pytest.skip("Select the locked Jupyter analysis environment.")
@@ -1575,6 +1743,8 @@ async def test_two_live_browsers_reject_stale_cells_and_misdirected_outputs(
             info = SessionInfo.model_validate_json(text(started))
             token = await anyio.Path(info.token_file).read_text(encoding="utf-8")
             async with create_client(info.url, token) as http:
+                if native_first:
+                    await _run_before_editors(session, original)
                 ui = await http.post(
                     "/api/sessions",
                     json={
@@ -1588,21 +1758,19 @@ async def test_two_live_browsers_reject_stale_cells_and_misdirected_outputs(
                 for n in range(2):
                     root = tmp_path / f"chrome-{n}"
                     await anyio.Path(root).mkdir()
-                    worker = await _open_frontend(info, token, root, collaborate=True)
+                    worker = await _open_frontend(
+                        info, token, root, collaborate=True, disconnect_room=native_first and n == 0
+                    )
                     browsers.append(_Browser(root, worker))
                     await _await_marker(worker, root / "ready")
                 await wait_idle(info, token)
-                opened = await session.call_tool(
-                    "use_notebook", {"notebook_name": "analysis", "notebook_path": original.name}
-                )
-                assert not opened.isError, text(opened)
-                await _check_clone(session)
-                await _check_conflicts(session, browsers, original)
+                await _editor_checks(session, browsers, original, native_first=native_first)
                 notices = [await anyio.Path(b.root / "duplicate-open").exists() for b in browsers]
                 with capsys.disabled():
                     print(  # noqa: T201
                         "JUPYTER_TWO_EDITORS",
-                        f"basedpyright_duplicate_open={sum(notices)} keyboard_edits=2",
+                        f"basedpyright_duplicate_open={sum(notices)}",
+                        f"keyboard_edits={3 if native_first else 2}",
                     )
                 await _check_publication(session, browsers, project)
                 await _check_structure(session, browsers)

@@ -29,13 +29,16 @@ if TYPE_CHECKING:
 
 PhysicalID = tuple[int, int]
 FileStamp = tuple[int, int, int, int, int]
+FileSnapshot = tuple[int, int, int, int, bytes]
 MAX_SOURCE_TASKS: Final = 32
 MAX_ROOM_PROOFS: Final = 32
-# A retired path, room or inode can veto an ambiguous first load. Bound this
-# negative history independently of the 32 recent, fully checkable returns.
+# Bound path, room and inode history independently of the 32 recent
+# returns that can still prove descriptor continuity across a status change.
 _MAX_RETIRED_KEYS: Final = 3 * 4096
 # Darwin sys/unistd.h. CPython does not expose this name in pathconf_names.
 _DARWIN_PC_CASE_SENSITIVE: Final = 11
+# Darwin sys/stat.h. The filesystem can attach a document ID to a new file.
+_DARWIN_UF_TRACKED: Final = 0x40
 _NATIVE_64BIT: Final = 8
 _OWNER_LENGTH: Final = 43
 
@@ -158,6 +161,21 @@ def physical_id(info: os.stat_result) -> PhysicalID:
     return info.st_dev, info.st_ino
 
 
+def same_snapshot(previous: FileSnapshot | None, current: FileSnapshot | None) -> bool:
+    """Compare exact content and attributes after proving identity, length and mtime."""
+    if previous is None or current is None:
+        return False
+    if previous == current:
+        return True
+    # Only the addition of Darwin's document tracking flag is incidental.
+    return (
+        sys.platform == "darwin"
+        and previous[:3] == current[:3]
+        and previous[3] | _DARWIN_UF_TRACKED == current[3]
+        and previous[4] == current[4]
+    )
+
+
 def _stamp(info: os.stat_result) -> FileStamp:
     dev, ino = physical_id(info)
     return dev, ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
@@ -185,9 +203,9 @@ def canonical_notebook_path(root: Path, relative: str) -> Path:
     return result
 
 
-def open_notebook_identity(root: Path, relative: str) -> int:
-    """Hold a no-follow regular notebook descriptor; never read its content."""
-    expected = canonical_notebook_path(root, relative)
+def open_notebook_parent(root: Path, relative: str) -> int:
+    """Return the caller-owned directory descriptor after a no-follow walk."""
+    _ = canonical_notebook_path(root, relative)
     parts = PurePosixPath(relative).parts
     parent = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
@@ -195,7 +213,18 @@ def open_notebook_identity(root: Path, relative: str) -> int:
             child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
             os.close(parent)
             parent = child
-        fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+    except BaseException:
+        os.close(parent)
+        raise
+    return parent
+
+
+def open_notebook_identity(root: Path, relative: str) -> int:
+    """Hold a no-follow regular notebook descriptor; never read its content."""
+    parent = open_notebook_parent(root, relative)
+    try:
+        expected = root / relative
+        fd = os.open(expected.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
         try:
             matched = physical_id(os.fstat(fd)) == physical_id(expected.lstat())
         except BaseException:
@@ -312,8 +341,8 @@ def _fold_case(root: Path) -> bool:
 def _history_keys(
     path: str, room_id: str, identity: PhysicalID | None
 ) -> tuple[bytes | PhysicalID, ...]:
-    # These keys only deny access. Keep neither the filename nor the room id
-    # beyond the bounded set of recent retirement proofs.
+    # Keep neither the filename nor the room id beyond the recent returns.
+    # A key match alone never authorizes a return.
     labels = (
         hashlib.sha256(b"path:" + path.encode("utf-8", "surrogatepass")).digest(),
         hashlib.sha256(b"room:" + room_id.encode("utf-8", "surrogatepass")).digest(),
@@ -334,12 +363,40 @@ class SourceContent:
 
 
 @dataclass(frozen=True, slots=True)
+class RetirementRead:
+    """The final live model and Jupyter's disk view of the same saved bytes."""
+
+    stamp: FileStamp
+    snapshot: FileSnapshot
+    live: SourceContent
+    disk: SourceContent
+
+
+@dataclass(eq=False, slots=True)
 class _RetiredSource:
     room: str
     stamp: FileStamp
     content: SourceContent
     matched_previous_read: bool
     moved: bool
+    verified: RetirementRead | None = None
+    descriptor: int | None = None
+
+    def close(self) -> None:
+        if self.descriptor is not None:
+            fd, self.descriptor = self.descriptor, None
+            os.close(fd)
+
+
+@dataclass(frozen=True, slots=True)
+class _ClosedRead:
+    """A verified idle retirement without an open descriptor or live document."""
+
+    spelling: bytes
+    stamp: FileStamp
+    snapshot: FileSnapshot
+    content: SourceContent
+    matched_previous_read: bool
 
 
 @dataclass(slots=True)
@@ -358,7 +415,57 @@ class SourceTicket:
     completed: bool = False
     room: str | None = None
     after_clean: _RetiredSource | None = None
+    closed_read: _ClosedRead | None = None
     disk_content: SourceContent | None = None
+    snapshot: FileSnapshot | None = None
+    requires_disk_reload: bool = False
+    identical_return: bool = False
+
+    def has_original_read(self, now: FileStamp) -> bool:
+        """Keep the first load's original baseline for a subsequent byte comparison."""
+        return self.stamp == now or (
+            self.stamp is not None
+            and self.snapshot is not None
+            and self.after_clean is None
+            and self.closed_read is None
+            and self.stamp[:4] == now[:4]
+        )
+
+    def needs_snapshot(self) -> bool:
+        """Only a change in the status time of a pinned, saved file qualifies."""
+        prior = self.after_clean
+        return (
+            prior is not None
+            and prior.descriptor is not None
+            and prior.verified is not None
+            and self.stamp is not None
+            and self.stamp != prior.stamp
+            and self.stamp[:4] == prior.stamp[:4]
+            and self.disk_content == prior.verified.disk
+            and not prior.moved
+        )
+
+    def compare_snapshot(self, snapshot: FileSnapshot | None) -> None:
+        """Prove that the previous and new reads overlap on the same file."""
+        prior = self.after_clean
+        if (
+            snapshot is None
+            or prior is None
+            or prior.descriptor is None
+            or self.descriptor is None
+            or prior.verified is None
+            or not same_snapshot(prior.verified.snapshot, snapshot)
+            or not self.needs_snapshot()
+        ):
+            return
+        try:
+            self.identical_return = (
+                _stamp(os.fstat(prior.descriptor))
+                == self.stamp
+                == _stamp(os.fstat(self.descriptor))
+            )
+        except (OSError, ValueError):
+            self.revoke()
 
     def revoke(self) -> None:
         """Irrevocably deny provenance and close any retained descriptor."""
@@ -391,6 +498,8 @@ class RoomProof:
     revoked: bool = False
     resync: Literal["store", "diverged", "disk", "unchanged"] | None = None
     checked: tuple[FileStamp, SourceContent] | None = None
+    baseline: tuple[FileStamp, FileSnapshot] | None = None
+    retiring: RetirementRead | None = None
     current: _RoomPaths | None = None
     moved: bool = False
 
@@ -442,10 +551,10 @@ class SourceAuthority:
         self._poison: weakref.WeakSet[asyncio.Task[object]] = weakref.WeakSet()
         self._registered: weakref.WeakSet[asyncio.Task[object]] = weakref.WeakSet()
         self._rooms: dict[str, RoomProof] = {}
-        # Bounded hints select a stricter reload check. No binding, revision,
-        # source bytes, live room or descriptor survives eviction.
+        # At most one read-only descriptor per verified native return. No
+        # binding, revision, notebook bytes or live room is retained.
         self._cleaned: dict[str, _RetiredSource] = {}
-        self._retired: set[bytes | PhysicalID] = set()
+        self._retired: dict[bytes | PhysicalID, _ClosedRead | None] = {}
         # A live editor may keep working after we declined the initial load.
         # Track its last pair of names until cleanup. This cannot grant edits.
         self._refused_paths: dict[str, _RoomPaths] = {}
@@ -470,7 +579,7 @@ class SourceAuthority:
         if self._mapping_failed:
             return
         self._mapping_failed = True
-        self._cleaned.clear()
+        self._clear_returns()
         for proof in self._rooms.values():
             proof.revoke()
         for task, ticket in self._pending.items():
@@ -566,7 +675,7 @@ class SourceAuthority:
         if self._loaded_content is not None:
             _ = self._consume("", "", identity)
             if len(self._retired) < _MAX_RETIRED_KEYS:
-                self._retired.add(identity)
+                self._retired[identity] = None
 
     def raw_opened(
         self, fd: int, *, untracked_notebook: bool = False, path: Path | None = None
@@ -647,9 +756,15 @@ class SourceAuthority:
         if ambiguous:
             self._poison.add(task)
         ticket = SourceTicket(path, weakref.ref(task), task not in self._poison)
-        ticket.after_clean = self._cleaned.get(path)
+        self._previous_read(ticket)
         self._pending[task] = ticket
         return ticket
+
+    def _previous_read(self, ticket: SourceTicket) -> None:
+        ticket.after_clean = self._cleaned.get(ticket.path)
+        if ticket.after_clean is None and self._retired:
+            key = _history_keys(self._history_name(ticket.path), "", None)[0]
+            ticket.closed_read = self._retired.get(key)
 
     def opened(self, ticket: SourceTicket, path: Path, fd: int) -> None:
         """Observe the actual source file descriptor, not an independently opened path."""
@@ -722,12 +837,76 @@ class SourceAuthority:
                 self._history_incomplete = True
         return unicodedata.normalize("NFD", name.casefold()) if self._fold_case else name
 
+    def _clear_returns(self) -> None:
+        for saved in self._cleaned.values():
+            saved.close()
+        self._cleaned.clear()
+        self._retired = dict.fromkeys(self._retired)
+
+    def _release_oldest(self) -> None:
+        path = next(iter(self._cleaned))
+        saved = self._cleaned.pop(path)
+        saved.close()
+        # Keep only an exact return. A status change requires overlapping
+        # descriptors, which are no longer available after eviction.
+        if saved.verified is None or saved.moved:
+            return
+        keys = _history_keys(self._history_name(path), saved.room, saved.stamp[:2])
+        if self._history_incomplete or not all(key in self._retired for key in keys):
+            return
+        read = _ClosedRead(
+            hashlib.sha256(path.encode("utf-8", "surrogatepass")).digest(),
+            saved.stamp,
+            saved.verified.snapshot,
+            saved.content,
+            saved.matched_previous_read,
+        )
+        for key in keys:
+            self._retired[key] = read
+
+    def _take_closed(
+        self, room: str, path: str, identity: PhysicalID | None, ticket: SourceTicket | None
+    ) -> _RetiredSource | None:
+        keys = _history_keys(self._history_name(path), room, identity)
+        read = ticket.closed_read if ticket is not None else None
+        matches = read is not None and all(self._retired.get(key) is read for key in keys)
+        # A conflicting path, ID or inode consumes the evidence even if
+        # this opening fails before the notebook is ready.
+        for key in keys:
+            if key in self._retired:
+                self._retired[key] = None
+        if (
+            not matches
+            or ticket is None
+            or read is None
+            or self._history_incomplete
+            or identity != read.stamp[:2]
+            or ticket.stamp != read.stamp
+            or ticket.snapshot != read.snapshot
+            or ticket.path != path
+            or hashlib.sha256(path.encode("utf-8", "surrogatepass")).digest() != read.spelling
+        ):
+            return None
+        ticket.after_clean = _RetiredSource(
+            room, read.stamp, read.content, read.matched_previous_read, moved=False
+        )
+        return ticket.after_clean
+
     def _consume(
-        self, room_id: str, path: str, identity: PhysicalID | None
+        self,
+        room_id: str,
+        path: str,
+        identity: PhysicalID | None,
+        ticket: SourceTicket | None = None,
     ) -> _RetiredSource | None:
         # Only the next opening may use this evidence, even if that opening
         # cannot be proved. Such a room may still have live browser edits.
         prior = self._cleaned.pop(path, None)
+        closed = self._take_closed(room_id, path, identity, ticket) if self._retired else None
+        if prior is not None:
+            prior.close()
+        else:
+            prior = closed
         key = self._history_name(path)
         for other, saved in tuple(self._cleaned.items()):
             if (
@@ -735,14 +914,14 @@ class SourceAuthority:
                 or identity == saved.stamp[:2]
                 or self._history_name(other) == key
             ):
-                del self._cleaned[other]
+                self._cleaned.pop(other).close()
                 prior = None
         return prior
 
     def _remember(self, path: str, room_id: str, identity: PhysicalID | None) -> None:
         for key in _history_keys(self._history_name(path), room_id, identity):
             if len(self._retired) < _MAX_RETIRED_KEYS:
-                self._retired.add(key)
+                self._retired[key] = None
 
     def _remember_rename(self, room_id: str, proof: RoomProof, path: object) -> None:
         # A single room may be edited under several names. A later notebook
@@ -909,10 +1088,24 @@ class SourceAuthority:
             return
         if previous is not None:
             if len(self._cleaned) >= MAX_ROOM_PROOFS:
-                _ = self._cleaned.pop(next(iter(self._cleaned)))
-            self._cleaned[current] = _RetiredSource(
+                self._release_oldest()
+            saved = _RetiredSource(
                 room_id, stamp, previous, old.checked == (stamp, previous), old.moved
             )
+            if (
+                not old.moved
+                and current == old.path
+                and old.retiring is not None
+                and old.retiring.stamp == stamp
+                and old.retiring.live == previous
+                and old.retiring.disk.persisted == previous.persisted
+            ):
+                saved.verified = old.retiring
+                saved.descriptor, old.descriptor = old.descriptor, None
+            replaced = self._cleaned.get(current)
+            if replaced is not None:
+                replaced.close()
+            self._cleaned[current] = saved
 
     def _clean(self, room_id: str, old: RoomProof | None, path: object, message: object) -> None:
         tracked = self._refused_paths.pop(room_id, None) if message == "Room deleted." else None
@@ -963,7 +1156,7 @@ class SourceAuthority:
             return True
         keys = _history_keys(self._history_name(ticket.path), room_id, ticket.stamp[:2])
         # A platform conversion failure can surface during this lookup.
-        return self._history_incomplete or not self._retired.isdisjoint(keys)
+        return self._history_incomplete or not self._retired.keys().isdisjoint(keys)
 
     def _resync(
         self,
@@ -1073,9 +1266,9 @@ class SourceAuthority:
     ) -> Literal["store", "disk", "unchanged"] | None:
         if (
             prior is None
-            or prior != ticket.after_clean
+            or prior is not ticket.after_clean
             or prior.room != room_id
-            or prior.stamp != ticket.stamp
+            or (prior.stamp != ticket.stamp and not ticket.identical_return)
             or ticket.disk_content is None
             or prior.content.persisted != ticket.disk_content.persisted
             or self._loaded_content is None
@@ -1087,7 +1280,8 @@ class SourceAuthority:
         # Require the previous complete read through retirement, a new actual
         # read, raw store data before initialization and the final live view.
         if (
-            prior.matched_previous_read
+            not ticket.requires_disk_reload
+            and prior.matched_previous_read
             and prior.content == ticket.disk_content
             and self._loaded_content(room) == ticket.disk_content
         ):
@@ -1103,7 +1297,7 @@ class SourceAuthority:
         message: object,
     ) -> None:
         old = self._rooms.get(room_id)
-        prior = self._consume(room_id, path, ticket.observed if ticket else None)
+        prior = self._consume(room_id, path, ticket.observed if ticket else None, ticket)
         if old is not None:
             old.revoke()
         if (
@@ -1186,17 +1380,37 @@ class SourceAuthority:
             proof.revoke()
             return
         if (
-            proof.resync is not None
-            and ticket.stamp is not None
+            ticket.stamp is not None
             and ticket.disk_content is not None
+            and self._loaded_content is not None
+            and (
+                proof.resync is not None
+                or (
+                    ticket.has_original_read(_stamp(details))
+                    and self._loaded_content(room) == ticket.disk_content
+                )
+            )
         ):
             proof.checked = (ticket.stamp, ticket.disk_content)
+            if ticket.snapshot is not None:
+                proof.baseline = (ticket.stamp, ticket.snapshot)
             proof.moved = ticket.after_clean is not None and ticket.after_clean.moved
         proof.descriptor, ticket.descriptor = ticket.descriptor, None
         proof.identity = source
         proof.ticket = None
         proof.ready = True
         _ = self._pending.pop(task, None)
+
+    def saving_room(self, file: Path, content: SourceContent) -> RoomProof | None:
+        """Associate a stock save with its original, still-active live model."""
+        if self._loaded_content is None:
+            return None
+        for proof in self._rooms.values():
+            if proof.ready and not proof.revoked and file == self._root / proof.current_path:
+                current = self._loaded_content(proof.room)
+                if current is not None and current.persisted == content.persisted:
+                    return proof
+        return None
 
     def reopened_move(self, room_id: str, path: str) -> object | None:
         """Expose only a verified return during the originating initialization."""
@@ -1259,7 +1473,7 @@ class SourceAuthority:
         for proof in self._rooms.values():
             proof.revoke()
         self._rooms.clear()
-        self._cleaned.clear()
+        self._clear_returns()
         self._retired.clear()
         self._refused_paths.clear()
         self._history_incomplete = False

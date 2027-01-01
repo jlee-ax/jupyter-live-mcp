@@ -8,9 +8,11 @@ from dataclasses import dataclass
 from functools import partial
 from typing import TYPE_CHECKING, Final, cast
 
+import anyio
 from mcp.shared.exceptions import McpError
 from mcp.types import CallToolResult, ImageContent, TextContent, Tool
 
+from jupyter_live_mcp import native_documents
 from jupyter_live_mcp.backend import reply_tool
 from jupyter_live_mcp.document_profile import DOCUMENT_SNAPSHOT_TOOL
 from jupyter_live_mcp.document_recovery import ExecutionSnapshotError
@@ -55,6 +57,14 @@ class SnapshotGuard:
 
     preflight: Callable[[], Awaitable[None]]
     send: Callable[[dict[str, JsonValue]], None]
+
+
+@dataclass(frozen=True, slots=True)
+class _CellRun:
+    alias: JsonValue
+    seconds: int
+    plain: bool = False
+    guard: SnapshotGuard | None = None
 
 
 async def _call_snapshot(
@@ -149,6 +159,26 @@ def _reply(data: dict[str, JsonValue], *, error: bool = False) -> CallToolResult
     )
 
 
+def _prepare_deletion(args: dict[str, JsonValue]) -> str | None:
+    # Sequential deletion at the same position can remove an unrelated cell.
+    # Validate the whole request before either backend can change the layout.
+    indices = args.get("cell_indices")
+    if not isinstance(indices, list) or not indices:
+        return "Specify at least one cell index. No cells were deleted."
+    positions: dict[int, None] = {}
+    for value in indices:
+        # The JSON integer schema accepts 1.0. Compare positions after
+        # conversion, without rounding fractional indices or accepting bool.
+        index = int(value) if isinstance(value, float) and value.is_integer() else value
+        if type(index) is not int or index < 0:
+            return "Cell indices must be non-negative integers. No cells were deleted."
+        if index in positions:
+            return "Duplicate cell indices. No cells were deleted."
+        positions[index] = None
+    args["cell_indices"] = list(positions)
+    return None
+
+
 def _execution_limit(name: str, args: dict[str, JsonValue]) -> int:
     value = args.get("timeout", 0)
     if name not in _EXEC:
@@ -162,10 +192,13 @@ def _execution_limit(name: str, args: dict[str, JsonValue]) -> int:
 class Collaboration:
     """Remember collaboration across backend loss and reselection in this controller."""
 
-    def __init__(self, documents: DocumentRecovery, runtime: SessionManager) -> None:
+    def __init__(
+        self, documents: DocumentRecovery, runtime: SessionManager, *, native: bool = False
+    ) -> None:
         """Use the controller's serialized connection and verified document authority."""
         self._docs: DocumentRecovery = documents
         self._runtime: SessionManager = runtime
+        self._native: bool = native
         self.active: bool = False
 
     async def _guarded(
@@ -206,8 +239,12 @@ class Collaboration:
         guard: SnapshotGuard | None = None,
     ) -> CallToolResult | None:
         """Never forward a revision-aware request as a blind positional operation."""
+        if name == "delete_cell" and (error := _prepare_deletion(args)):
+            return native_documents.tool_error(name, error)
         explicit = "expected_revision" in args or args.get("for_edit") is True
         if not await self._guarded(backend, name, args):
+            if self._native and name in _WRITES:
+                return await self._ordinary(backend, name, args)
             return None
         if (
             not supports_revisions(backend)
@@ -226,6 +263,72 @@ class Collaboration:
             message = "Layout revisions require an unpaginated read. Omit start_index and limit."
             raise SessionRuntimeError(message)
         return await self._checked_request(backend, name, args, guard=guard)
+
+    async def _ordinary(
+        self, backend: BackendConnection, name: str, args: dict[str, JsonValue]
+    ) -> CallToolResult:
+        alias = args.pop("notebook_name", None)
+        stream = args.pop("stream", False)
+        interval = args.get("progress_interval", 5)
+        seconds = _execution_limit(name, args)
+        if stream and (type(interval) is not int or interval <= 0):
+            message = "Streaming requires a positive timeout and progress interval."
+            raise SessionRuntimeError(message)
+        data = await self._docs.edit_request("ordinary", alias, {"action": name, "input": args})
+        if data.get("conflict"):
+            return _reply({"status": "EDIT_CONFLICT", "message": _CONFLICT}, error=True)
+        if data.get("storage") == "SAVE_UNVERIFIED":
+            return _reply(
+                {"status": "EDIT_APPLIED_SAVE_UNVERIFIED", "storage": "SAVE_UNVERIFIED"}, error=True
+            )
+        if name in _EXEC and "error" not in data:
+            run = _CellRun(alias, seconds, plain=True)
+            if stream and type(interval) is int:
+                return await self._stream(backend, data, run, interval)
+            return await self._execute(backend, data, run)
+        return native_documents.edit_result(name, data)
+
+    async def _stream(
+        self, backend: BackendConnection, data: dict[str, JsonValue], run: _CellRun, interval: int
+    ) -> CallToolResult:
+        # The transitional kernel channel returns its output batch at completion.
+        # Report the number of blocks received by this connection at each tick.
+        start = anyio.current_time()
+        updates: list[TextContent] = []
+
+        async def monitor() -> None:
+            while True:
+                elapsed = anyio.current_time() - start
+                text = f"[PROGRESS: {elapsed:.1f}s elapsed, 0 outputs so far]"
+                updates.append(TextContent(type="text", text=text))
+                await anyio.sleep(interval)
+
+        result = None
+        async with anyio.create_task_group() as group:
+            _ = group.start_soon(monitor)
+            try:
+                result = await self._execute(backend, data, run)
+            finally:
+                group.cancel_scope.cancel()
+        if result is None:
+            message = "Streaming result unavailable. Do not repeat the execution."
+            raise SessionRuntimeError(message)
+        if not result.isError:
+            elapsed = anyio.current_time() - start
+            updates.append(TextContent(type="text", text=f"[COMPLETED in {elapsed:.1f}s]"))
+        result.content = [*updates, *result.content]
+        return result
+
+    def _kernel_scope(self) -> dict[str, JsonValue]:
+        info = self._runtime.info
+        if info is None:
+            raise SessionRuntimeError(_CONFLICT)
+        scope: dict[str, JsonValue] = {"kernel_id": info.kernel_id}
+        if self._native:
+            if not info.kernel_generation:
+                raise SessionRuntimeError(_CONFLICT)
+            scope["generation"] = info.kernel_generation
+        return scope
 
     async def _checked_request(
         self,
@@ -257,9 +360,14 @@ class Collaboration:
             data = await self._docs.edit_request(name, alias, args, preflight=guard.preflight)
         if data.get("conflict"):
             return _reply({"status": "EDIT_CONFLICT", "message": _CONFLICT}, error=True)
+        if data.get("storage") == "SAVE_UNVERIFIED":
+            return _reply(
+                {**data, "status": "EDIT_APPLIED_SAVE_UNVERIFIED", "executed": False},
+                error=True,
+            )
         if name not in _EXEC:
             return _reply(data)
-        return await self._execute(backend, alias, data, seconds, guard=guard)
+        return await self._execute(backend, data, _CellRun(alias, seconds, guard=guard))
 
     async def guarded_followup(
         self,
@@ -296,7 +404,7 @@ class Collaboration:
             backend,
             {
                 "alias": observed["alias"],
-                "kernel_id": info.kernel_id,
+                **self._kernel_scope(),
                 "source": source,
                 "seconds": seconds,
             },
@@ -320,24 +428,19 @@ class Collaboration:
     async def _execute(
         self,
         backend: BackendConnection,
-        alias: JsonValue,
         data: dict[str, JsonValue],
-        seconds: int,
-        *,
-        guard: SnapshotGuard | None = None,
+        run: _CellRun,
     ) -> CallToolResult:
-        info = self._runtime.info
-        if info is None or not isinstance(data.get("source"), str):
-            raise SessionRuntimeError(_CONFLICT)
-        if guard is not None and not isinstance(data.get("alias"), str):
+        guard, plain = run.guard, run.plain
+        if not isinstance(data.get("source"), str) or not isinstance(data.get("alias"), str):
             raise SessionRuntimeError(_CONFLICT)
         answer = await _call_snapshot(
             backend,
             {
                 "alias": data["alias"],
-                "kernel_id": info.kernel_id,
+                **self._kernel_scope(),
                 "source": data["source"],
-                "seconds": seconds,
+                "seconds": run.seconds,
             },
             data,
             guard,
@@ -351,17 +454,22 @@ class Collaboration:
         try:
             published = await self._docs.edit_request(
                 "publish_read_v1" if guard is not None else "publish",
-                alias,
+                run.alias,
                 {
                     "expected_revision": data["revision"],
                     "cell_index": data["cell_index"],
                     "execution_count": output.get("execution_count"),
                     "outputs": output.get("outputs"),
+                    **({"presentation": True} if plain else {}),
                 },
             )
             if published.get("conflict"):
                 state = "OUTPUT_CONFLICT"
+            elif published.get("storage") == "SAVE_UNVERIFIED":
+                observed["storage"] = "SAVE_UNVERIFIED"
             elif published.get("cell_id") == data["cell_id"]:
+                if plain:
+                    return self._docs.rendered_output(published.get("rendered"))
                 state = "OUTPUT_APPLIED"
                 if guard is not None:
                     observed["readback"] = published
