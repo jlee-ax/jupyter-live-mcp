@@ -2,9 +2,15 @@
 
 [English](CHANGELOG.md) | [한국어](CHANGELOG.ko.md)
 
-## Unreleased
+## 0.2.0b1 · First beta candidate
 
-- Add opt-in `replace_execute_read_cell` for direct sessions. Check the published output and revalidate the selected cell and kernel before an optional follow-up command.
+- Pair the wheel with Codex plugin `0.2.0-beta.1`. Check the installed version before starting Jupyter. The fixed tool list supports clients that only read the list once. Check `session_info.active_notebook_tools` after selection.
+- Offer `replace_execute_read_cell` in supported direct POSIX sessions using the fixed list. Verify the published output and check the cell and kernel again before a requested follow-up. Detailed layout reads can supply individual cell revisions for up to 16 cells.
+- On supported direct connections, wait up to 120 seconds for a dispatched, recorded execution after the host disconnects. If the original operation ID and response are still available, Codex can retrieve the result without resending code. Unconfirmed outcomes remain unresolved.
+- Check saved edits and outputs before closing managed direct sessions, including after a notebook switch or reconnection. Keep autosave disabled when the editor has disabled it. Reject duplicate deletion positions before changing the notebook.
+- Include a [refund correction example](examples/refund.ko.ipynb) and instructions for installation, updates and rollback. See the [verification record](VERIFICATION.md) for performance limits.
+
+### Earlier changes since 0.1.0
 - Confirm saved-session shutdown over fresh connections. A delayed status check can retry within the existing deadline. The shutdown request is sent once.
 - On Windows, compare the same file timestamps across Python path and handle queries when verifying a live kernel. Check both views for changes during the read.
 - Managed cells signal completion and report output from the current run. Reuse a POSIX verification worker within a lease, overlap SDK imports with startup, bound parallel environment discovery and prepare small schemas per connection. Each kernel observation and message still receives a fresh check.

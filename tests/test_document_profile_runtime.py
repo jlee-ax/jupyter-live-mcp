@@ -403,6 +403,9 @@ async def test_optional_private_profile_setup_falls_back_before_first_kernel_onl
         state = runtime._state  # pyright: ignore[reportPrivateUsage]
         assert state is not None
         config = (state / "config/jupyter_config.py").read_text(encoding="utf-8")
+        managed = "jupyter_live_document_runtime_v1" in config
+        assert ("c.YDocExtension.document_save_delay = 0.5" in config) is managed
+        assert ("if 'document_save_delay' not in c.YDocExtension" in config) is managed
         timeline.append(
             "launch-profile" if "jupyter_live_document_runtime_v1" in config else "launch-legacy"
         )

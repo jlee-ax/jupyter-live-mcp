@@ -8,6 +8,7 @@ build/
 *.egg-info/
 .jupyter-live/
 *.ipynb
+!examples/refund.ko.ipynb
 token
 *.log
 

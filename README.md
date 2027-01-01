@@ -11,42 +11,83 @@ An MCP server that runs JupyterLab and notebook kernels in a user-selected Pytho
 
 Use the Codex app for notebook operations and its in-app browser to view JupyterLab.
 
+This first beta uses the [Datalayer Jupyter MCP Server](https://github.com/datalayer/jupyter-mcp-server) in the selected analysis environment. The [refund example](examples/refund.ko.ipynb) demonstrates a correction and a follow-up question. See the [verification record](VERIFICATION.md) for measured trade-offs and limits.
+
 ![Historical October 2026 CLI installation, Python environment selection, and JupyterLab startup](docs/assets/codex-install-and-start.gif)
 
 The recording shows the historical October CLI workflow, not verification of the current Codex app/plugin UI.
 
 ## Installation
 
-Requires Python 3.11 or later, `uv`, the Codex app, and the `codex` CLI for MCP registration.
+You need Python 3.11 or later, `uv`, the Codex app and the `codex` CLI. The controller runs in its own tool environment. You choose the Python interpreter for your analysis separately.
+
+Python version `0.2.0b1` and Codex plugin version `0.2.0-beta.1` identify this beta. Use files from the same build. For a [GitHub prerelease](https://github.com/jlee-ax/jupyter-live-mcp/releases), download the wheel, plugin ZIP, `refund.ko.ipynb`, `release.json` and `SHA256SUMS` into an empty folder. Verify the SHA-256 checksums, then run these commands there.
 
 ```sh
-uv tool install git+https://github.com/jlee-ax/jupyter-live-mcp@main
-codex mcp add jupyterLive -- jupyter-live-mcp serve
+uv tool install --compile-bytecode ./jupyter_live_mcp-0.2.0b1-py3-none-any.whl
+jupyter-live-mcp version
+codex mcp list
 ```
 
-`@main` follows ongoing development. The controller, wheel and plugin still report `0.1.0` across multiple revisions. For a repeatable source selection, replace `main` after `@` with the full Git commit ID. Record the selected ID and keep the wheel and dependency versions for each build.
+Compiling bytecode takes more time and disk space during installation and can shorten later connections. You can omit `--compile-bytecode` for a one-off trial.
+
+For a source installation, replace the first command with `uv tool install --compile-bytecode .` at the root of the matching checkout. Follow [Update and restore](#update) before replacing a development build.
+
+**Choose one registration.** The [plugin](.mcp.json) includes the [notebook workflow](skills/jupyter/SKILL.md) and runs the installed `jupyter-live-mcp` on the Codex host's PATH. It stops before launching Jupyter if the CLI version differs. If `jupyterLive` is already listed, check the existing registration before updating.
+
+**Plugin.** Extract `jupyter-live-mcp-0.2.0-beta.1-codex.zip` to a new folder. For a source installation only, export the plugin from the same clean checkout first. Choose an unused output path.
+
+```sh
+git archive --format=zip --prefix=jupyter-live-mcp/ --output=../jupyter-live-mcp-0.2.0-beta.1-codex.zip HEAD .agents/plugins/marketplace.json .codex-plugin/plugin.json .mcp.json LICENSE skills/jupyter/SKILL.md
+```
+
+Extract the archive to a new directory. Use the absolute path of the extracted `jupyter-live-mcp` folder below and keep that folder in place.
+
+```sh
+codex plugin marketplace add "/path/to/jupyter-live-mcp"
+codex plugin add jupyter-live-mcp@jlee-jupyter-live
+```
+
+**Manual connection.** To register just the MCP server, skip the plugin steps and run this command.
+
+```sh
+codex mcp add jupyterLive -- jupyter-live-mcp serve --fixed-tools --require-version 0.2.0b1
+```
+
+Reopen Codex and check that `codex mcp list` shows `jupyterLive` exactly once. If the host cannot find the executable, check its PATH against `uv tool dir --bin`.
+
+### Try a correction and a follow-up
+
+Open a copy of the [refund example in Korean](examples/refund.ko.ipynb) in JupyterLab. It uses pandas. Select the project and Python interpreter, then ask Codex to work on the open notebook.
+
+> Run through the initial ranking. Move the ₩9,000 refund from the app to the web store. Which channel leads now? Preserve the original ledger.
+
+The web store leads with ₩51,000 before the correction. The app leads with ₩56,000 afterward. Ask “Did the combined online total change?” It stays at ₩98,000. Assigning all ₩14,000 of unclassified sales to the web store would produce a tie.
 
 ### Check the installation
 
-Run `jupyter-live-mcp --help` in the environment used by your host. Then run `jupyter-live-mcp inspect "/path/to/python"` with the **analysis** interpreter, for example `.venv/bin/python` on macOS and Linux or `.venv\Scripts\python.exe` on Windows. Check `ready` and `missing_packages` against the [Python requirements](#python-environments). This checks the base environment. Optional features have additional requirements.
+Run `jupyter-live-mcp inspect "/path/to/python"` from the host environment with your **analysis** interpreter, such as `.venv/bin/python` on macOS and Linux or `.venv\Scripts\python.exe` on Windows. Check `ready` and `missing_packages` against the [Python requirements](#python-environments).
 
-- **Windows** — Use direct `serve` and ordinary notebook tools. Use explicit attachment to reconnect. Keep session files in a private user directory.
-- **macOS and Linux** — The daemon, shared queue, notebook operation IDs and tracked receipts require private POSIX state. Revision checks and `auto_reconnect=true` also require a verified managed document adapter on a compatible 64-bit runtime. Check for `for_edit` on `read_cell` after selection. If it is absent, avoid concurrent edits.
+- **Windows** supports a direct connection and ordinary notebook tools. Explicitly attach to resume an existing session.
+- **macOS and Linux** use private POSIX state for the daemon, shared queue, notebook operation IDs and tracked receipts. Revision checks and `auto_reconnect=true` require a compatible managed 64-bit environment.
+- **Check availability before use.** The plugin and `--fixed-tools` support clients that keep the first tool list. After selecting a session or notebook, use `active_notebook_tools` in `session_info` to see the current operations. Avoid concurrent edits when `cell_revisions` is false. With plain `serve`, refresh the tool list after selection and check for `for_edit` on `read_cell`.
 
 Only run trusted code. The kernel has your account's file permissions. Keep session directories, token files and saved outputs out of shared projects and logs.
 
-### Upgrade or roll back the CLI
+A successful edit can appear in JupyterLab before the file is saved. When you ask Codex to stop a session after changes, it should check the saved cells and outputs first. If it cannot confirm the save, it should keep the session open and explain what remains uncertain.
 
-1. Save your notebooks. Record the previous source ID and analysis environment. Let running work finish and check outstanding results. Investigate any `UNKNOWN` outcome before resubmitting code.
-2. After saving any in-memory results you need, stop the affected sessions with `stop_session`. Close MCP connections and, if used, stop the idle daemon with `jupyter-live-mcp stop-daemon`. Stopping a session discards kernel memory.
-3. Replace `COMMIT_SHA` with the target commit ID and run `uv tool install --reinstall "git+https://github.com/jlee-ax/jupyter-live-mcp@COMMIT_SHA"`. To roll back, use the previous ID or reinstall its archived wheel. Source selection alone does not pin transitive dependencies.
-4. Restart the host, repeat the installation check and verify a new session on a disposable notebook. The tool installation leaves the analysis environment separate. Retain the previous environment if you update its packages.
+<a id="update"></a>
 
-The [bundled plugin](.mcp.json) launches `uvx` from `@main` independently. Reinstalling the CLI leaves that source unchanged. To use a pinned CLI, select its MCP registration and avoid launching a second server for the same work.
+### Upgrade or roll back
+
+1. Save your notebooks and check outstanding work. Never repeat uncertain executions to recover output. With recording enabled, have Codex check the original receipt. If the response is unavailable, report the uncertainty.
+2. Keep the previous commit or wheel, plugin, dependency versions and analysis environment. Stopping a session discards kernel memory. Save needed results and close affected sessions and connections only when ready. If you use a daemon, stop it while idle with `jupyter-live-mcp stop-daemon`.
+3. Run `uv tool install --reinstall --compile-bytecode .` at the target checkout or specify your archived wheel. Use the matching plugin or one manual registration. To roll back, restore the previous installation files and that version's registration options together. Source selection alone does not pin transitive dependencies.
+4. Restart the host, check the registration and analysis environment, then test on a disposable copy. Use the original user and state directory to read past receipts. Verify current data and kernel state separately from the recorded response.
 
 ## Architecture
 
-The controller runs in a dedicated tool environment managed by `uv`; JupyterLab, the notebook backend and kernel use the explicitly selected Python interpreter. Session selection and authenticated loopback access are separate from notebook operations. Each direct or authenticated relay connection has its own MCP Server instance, validation cache and controller. The supervisor retires a failed backend and can restore transport to the same verified kernel when enabled. A bounded sender notifies that host of tool inventory changes. Tracked snippet receipts are opt-in and stored separately from ordinary notebook execution. The optional managed document profile and typed selection observer retain a bounded candidate for ordinary read continuity after an exact backend retirement. Automatic restoration requires a fresh check of the original live document. `session_info` exposes a clean nonsecret URL and token-file path, not the credential; the host opens the browser when supported, not the MCP server.
+The controller runs in a dedicated tool environment managed by `uv`; JupyterLab, the notebook backend and kernel use the explicitly selected Python interpreter. Session selection and authenticated loopback access are separate from notebook operations. Each direct or authenticated relay connection has its own MCP Server instance, validation cache and controller. The supervisor retires a failed backend and can restore transport to the same verified kernel when enabled. Dynamic connections notify that host of tool inventory changes. Fixed connections check availability on each request. Tracked snippet receipts are opt-in and stored separately from ordinary notebook execution. The optional managed document profile and typed selection observer retain a bounded candidate for ordinary read continuity after an exact backend retirement. Automatic restoration requires a fresh check of the original live document. `session_info` exposes a clean nonsecret URL and token-file path, not the credential; the host opens the browser when supported, not the MCP server.
 
 If a verified read loses its reply, the controller can finish that same call with one fresh read after rechecking the live document and kernel. When automatic reconnection or an operation ID is enabled, the managed worker can also send a private copy of a completed reply on the same MCP connection. Recovering a reply never runs the operation again. If neither reply arrives, edits and executions remain unconfirmed.
 
@@ -84,7 +125,7 @@ flowchart TB
 
     User -->|"Select tasks / Python"| Codex
     User -->|"Explicit session / daemon admin"| CLI
-    Codex <-->|"Direct MCP / stdio, invalidations"| Controller
+    Codex <-->|"Direct MCP / fixed or dynamic catalog"| Controller
     Codex <-->|"Optional MCP / stdio"| Relay
     Relay <-->|"Per-connection MCP / notifications"| Controller
     Codex -->|"Clean URL / token-file path"| Browser
@@ -152,26 +193,41 @@ By default, on nested transport failure, all notebook admission is fenced until 
 
 ### Editing alongside JupyterLab
 
-Open the notebook in JupyterLab, then select it in Codex with `use_notebook`. The managed session must expose `for_edit` and verify the current live document and kernel. Read first and pass the returned `revision` as `expected_revision` on the next request.
+Open the notebook in JupyterLab, then select it in Codex with `use_notebook`. Check for `cell_revisions=true` in `session_info` on fixed connections or `for_edit` on `read_cell` in a refreshed dynamic list. The session must verify the live document and kernel. Read first and pass the returned `revision` as `expected_revision` on the next request.
 
 | Operation | Read first |
 | --- | --- |
 | Edit or overwrite source, clear output, or `execute_cell` | Use `read_cell(cell_index=0, for_edit=true)` for the target cell. With `include_outputs=false`, the check still covers the omitted outputs. |
 | Insert, delete, move, or `insert_execute_code_cell` | Use `read_notebook(notebook_name="analysis", for_edit=true, response_format="detailed")` for the whole layout. Omit pagination. This read excludes outputs. |
 
+When editing several cells, inspect the full sources once. For up to 16 cells, a detailed layout can return `cell_revisions` if space is available. For example, pass `cell_revisions[2]` as `expected_revision` to edit the third cell. Reserve the layout’s `revision` for structural edits. If cell revisions are absent, read the target individually. For another change to the same cell you can use the last successful `readback.revision` when present. Reread and compare on conflict.
+
 At the point of change, the server checks the document, cell ID, position and contents. Edits to another cell can proceed independently. Structural changes require the full layout to match. Moving a cell or undoing an edit can invalidate an earlier revision. Revisions are single-use and the server holds up to 64 in memory. On `EDIT_CONFLICT`, read again and compare the user's changes. After a rename, switch to a clone or kernel restart, reselect the notebook and obtain a fresh revision.
 
 If a revision-checked `execute_cell` returns `EXECUTION_UNSENT` after a failed source snapshot, this call sent no code to the kernel. This includes a refused document request or an incomplete or mismatched source reply. Earlier edits may remain and the revision may have been consumed. Read the cell again with `for_edit=true` before deciding what to run. A retained operation receipt can also show this error.
 
-The worker executes the checked source once. The server checks the target again before applying the result. `OUTPUT_APPLIED` confirms publication. `OUTPUT_CONFLICT` means the target changed or the output could not be represented safely. `OUTPUT_UNVERIFIED` means publication could not be confirmed. Both errors retain the kernel result. When `executed=true`, avoid repeating the code to repair an output issue. If the outcome is `UNKNOWN`, inspect the kernel and notebook first.
+The worker executes the checked source once and checks the target again before publishing the result. `OUTPUT_APPLIED` confirms publication. `OUTPUT_CONFLICT` means the target changed or the output could not be represented safely. `OUTPUT_UNVERIFIED` means that publication could not be confirmed. These statuses describe the live notebook. File persistence requires a separate check.
+
+**If the editor and file disagree**, keep the notebook open. Codex should check the original response or receipt first and compare the live cell and output with the saved file. Preserve the original, any Jupyter recovery copy (`.~book.ipynb` for `book.ipynb`) and the unsaved edits separately. Never overwrite one with another until the differences are understood.
+
+- An edit can be visible before it is saved. A combined request with `edit=APPLIED` and `EXECUTION_UNSENT` changed the cell without starting the execution. Check the cell before taking any further action.
+- When `executed=true`, use the returned execution result even if output delivery failed. Do not rerun the code. If no result can be verified, keep it unresolved. A new connection alone does not confirm execution or storage.
 
 Once a revision is used or the controller detects a shared room before a write, subsequent cell changes and executions on this connection need a revision. If an ordinary `execute_cell` first detects sharing, it captures the current cell for that run. Use explicit revisions from the start of a collaboration. Checks cover changes that have reached the server. Unsent keystrokes, external kernel actions and ordinary unguarded calls remain outside that guarantee. Revision-based runs require non-streaming execution.
+
+New sessions with the managed document adapter ask Jupyter to wait 0.5 seconds after the last change before autosaving, unless a delay is already configured. This does not enable autosave. Wait for confirmation that the file is saved before stopping the session.
+
+In a direct session started with this version of the adapter, `stop_session` also checks previously selected notebooks. If you switch notebooks and then edit the original window, the session stays open until the save can be verified. Codex should compare the original receipt, live edits and outputs before taking further action. The check never forces a save or reruns the cell. If you detached, reattach to the intended session before stopping it.
+
+If you close an editor before a save can be confirmed, the session may still refuse shutdown after reconnection. Keep the session available while Codex checks the remaining live content, file and any recovery copy. Reopening a file cannot restore edits that Jupyter has already discarded. The shutdown check does not grant edit access to a reopened notebook.
 
 After a long absence, reopen the notebook in your editor. If the original room was retired, release the old alias with `unuse_notebook`, then explicitly call `use_notebook` with the current path and verified kernel ID. After a rename in Jupyter, use the new path only once the open notebook and the saved file agree. Use the exact name shown in the editor. A saved copy at an earlier name cannot stand in for unsaved work, even when macOS displays the same filename with different capitalization or Unicode spelling. On a verified return, the server can restore a missing editor path during initialization. It never replaces a different path. Read the cell again with `for_edit=true`. The old revision stays invalid. On the pinned profile, a previously verified, unchanged file can qualify after the server reports a store mismatch and explicitly reapplies the disk document. The final live document before retirement must match the newly read file in every cell, output and persisted metadata field. Jupyter recomputes the code cells’ trust flags when it reads the file. The reopened editor must match that fresh read, including all trust flags. A failed opening consumes the previous check. If autosave failed, compare the saved file with your last result before continuing. The server keeps the last 32 retirement checks. An uncertain return, including a forgotten match, cannot authorize edits. Jupyter can keep a document open after a failed check. The server tracks subsequent file and folder moves on up to 32 such live documents so a copy cannot take their place. If it exceeds this limit or records 12,288 path, room and file identifiers, editing a new document requires a fresh managed server. Save and verify your work first. If Jupyter skips reapplying an unchanged file on a later return, the previous verified read, the last live document, a fresh read of the same file and the shared document before and after initialization must all match. The shared history alone, an ambiguous source or an oversized document cannot establish this recovery path. Do not repeat the previous execution to recover editing access.
 
 ### Replace one cell and check the published result
 
-This experimental tool helps when an agent works on a cell while someone edits the notebook. Set `JLM_EXPERIMENT_CELL_FUSION=1` on the direct MCP server process and launch `jupyter-live-mcp serve`. It is off by default. After `use_notebook` in a supported managed POSIX session, check that the tool list includes `replace_execute_read_cell`. Older sessions and shared connections may omit it. Keep the notebook open in a connected editor while using this tool. If the server discards the live document, the tool cannot verify an earlier revision.
+On supported macOS and Linux sessions, the Codex plugin and `serve --fixed-tools` offer a single action for an edit, execution and result check. After `use_notebook`, look for `replace_execute_read_cell` in `session_info.active_notebook_tools`. Keep the notebook open in a connected editor. Older sessions and shared connections may lack the live revision checks this action needs.
+
+Set `JLM_EXPERIMENT_CELL_FUSION=0` to disable the action. With the dynamic tool list, set `JLM_EXPERIMENT_CELL_FUSION=1` on the direct server and refresh the list after selection to enable it. Recording a reply still requires a separate `operation_id`.
 
 1. Call `read_cell(cell_index=0, for_edit=true)` and inspect the source and `revision`.
 2. Call `replace_execute_read_cell` with the same `cell_index`, the complete `cell_source` and the returned revision as `expected_revision`. To recover a lost response, save a fresh `operation_id` before the call and include it in the request.
@@ -223,7 +279,7 @@ For text columns, use plain strings and `None` in an object column or a pandas s
 
 ## Optional persistent controller
 
-The opt-in controller daemon preloads the tool environment across MCP connections and requires POSIX-private state. Direct `serve` remains the default. To choose persistent mode for a new MCP registration, use:
+The opt-in controller daemon preloads the tool environment across MCP connections and requires POSIX-private state. Direct `serve` remains the default. Persistent mode needs a host that updates its tool list. Use `--persistent` on its own, without `--fixed-tools`. For a new registration, run the following commands.
 
 ```sh
 codex mcp add jupyterLive -- jupyter-live-mcp serve --persistent
@@ -302,6 +358,10 @@ If neither answer arrives, treat an interrupted edit, activation, execution or r
 
 On POSIX each of the 17 notebook tools accepts an optional unique UUID in `operation_id`. With an ID, the controller records a claim before dispatch. An identical request in the same session and kernel generation can recover the stored response by reusing its ID. A different request with that ID is rejected. Calls run serially per session. The following lookups also work while execution is in progress.
 
+With recording enabled, Codex should keep the session and request ID before sending a change and check that receipt if the reply disappears. Users should never have to look up an ID. The tool name or the latest entry alone cannot identify a request. When the link is unclear, leave the notebook untouched and report what is unknown.
+
+On macOS and Linux the plugin and `serve --fixed-tools` use a private process for each connection. If the host disconnects during a recorded execution already sent to the backend, the controller can wait up to 120 more seconds for that reply. It sends no new execution or follow-up. An explicit cancellation, loss of the controller or kernel, or a storage limit can still leave no response. Check the same receipt again while it is `RUNNING`. An `UNKNOWN` state leaves the execution in doubt.
+
 - Use `read_execution_receipt(state_dir, operation_id, kind="notebook")` for a single result.
 - Use `list_execution_receipts(state_dir, kind="notebook")` for summaries without outputs. Omitting `kind` selects tracked snippet receipts.
 
@@ -325,7 +385,9 @@ To start a receipt store, use a private local filesystem that supports an exclus
 
 ## Environment, session and receipt tools
 
-The management/receipt tools remain discoverable before selection, after detach or degraded backend loss. Ordinary notebook tools require a verified selected environment and a healthy initialized backend. Proved transport loss fences them immediately while retirement drains accepted work. Only after an exact retirement, a previously established candidate can conditionally retain the two existing read schemas; all mutations and new execution stay unavailable. Losing the last candidate withdraws those read schemas. Calls for unavailable notebook operations are rejected, including calls using an old cached list. When an actual visible surface change is established after explicit lifecycle operations or autonomous retirement, the controller schedules the standard MCP `notifications/tools/list_changed` message to that same initialized host, not to other connections. If both fingerprints of an evaluated list are unavailable, its next valid observation schedules one conservative invalidation without asserting an exact change. For an explicit lifecycle operation or a degraded read that actually changes the visible inventory, the controller awaits settlement of the associated recorded invalidation before the normal result or error, outside the ownership lock; autonomous loss still schedules independently. Each connection serializes its list evaluations through handler return, so an older waiting list cannot overwrite a newer SDK validation cache. A list likewise settles only a newly scheduled invalidation from that evaluation before returning, including SDK validation cache fills. An uncontended unchanged list or ordinary cache hit does not add a notification wait; concurrent list evaluations are ordered within that connection. Each notification send is bounded and is not retried. A cancelled request or a later independent autonomous change is not ordered by that response barrier. The sender never replays a notebook operation or starts a backend. Delivery and host UI refresh are not guaranteed if the host closes, the send times out or the client ignores the notification. Refresh explicitly when needed. A new connection requires explicit verified attachment; failed attachment must not become a new session. Queue submission and cancellation require a shared session.
+**Fixed catalog.** Names describe possible actions. Check `session_info` for availability. The controller rejects unavailable operations before dispatch. This mode sends no tool list change notifications.
+
+**Dynamic catalog.** Management and receipt tools remain discoverable before selection, after detach or degraded backend loss. Ordinary notebook tools require a verified selected environment and a healthy initialized backend. Proved transport loss fences them immediately while retirement drains accepted work. Only after an exact retirement, a previously established candidate can conditionally retain the two existing read schemas; all mutations and new execution stay unavailable. Losing the last candidate withdraws those read schemas. Calls for unavailable notebook operations are rejected, including calls using an old cached list. When an actual visible surface change is established after explicit lifecycle operations or autonomous retirement, the controller schedules the standard MCP `notifications/tools/list_changed` message to that same initialized host, not to other connections. If both fingerprints of an evaluated list are unavailable, its next valid observation schedules one conservative invalidation without asserting an exact change. For an explicit lifecycle operation or a degraded read that actually changes the visible inventory, the controller awaits settlement of the associated recorded invalidation before the normal result or error, outside the ownership lock; autonomous loss still schedules independently. Each connection serializes its list evaluations through handler return, so an older waiting list cannot overwrite a newer SDK validation cache. A list likewise settles only a newly scheduled invalidation from that evaluation before returning, including SDK validation cache fills. An uncontended unchanged list or ordinary cache hit does not add a notification wait; concurrent list evaluations are ordered within that connection. Each notification send is bounded and is not retried. A cancelled request or a later independent autonomous change is not ordered by that response barrier. The sender never replays a notebook operation or starts a backend. Delivery and host UI refresh are not guaranteed if the host closes, the send times out or the client ignores the notification. Refresh explicitly when needed. A new connection requires explicit verified attachment; failed attachment must not become a new session. Queue submission and cancellation require a shared session.
 
 | Tool | Input | Purpose |
 | --- | --- | --- |
@@ -352,7 +414,7 @@ The 16 management and receipt tools are always listed. Each action requires the 
 
 ## Development and verification
 
-To install from local source, run `uv tool install .` at the repository root.
+To install from local source, run `uv tool install --compile-bytecode .` at the repository root.
 
 ```sh
 uv sync --locked --group dev

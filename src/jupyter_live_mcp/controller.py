@@ -8,7 +8,7 @@ import os
 import re
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from functools import partial
+from functools import cached_property, partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Final, Literal
 
@@ -445,13 +445,19 @@ class Controller:
         runtime: SessionManager,
         *,
         owner_lock: anyio.Lock | None = None,
+        fixed_tools: bool = False,
     ) -> None:
         """Bind the backend and owned runtime to a serialized controller."""
+        self._fixed_tools: bool = fixed_tools
         self.backend: BackendConnection = backend
         self.runtime: SessionManager = runtime
+        # Codex caches the initial catalogue. Selection and adapter capabilities
+        # are still checked at dispatch. Recording remains caller opt-in.
+        combined_default = "1" if fixed_tools and owner_lock is None and os.name == "posix" else "0"
         self._fusion_checks: SchemaChecks | None = (
             SchemaChecks()
-            if os.getenv("JLM_EXPERIMENT_CELL_FUSION") == "1" and type(self) is Controller
+            if os.getenv("JLM_EXPERIMENT_CELL_FUSION", combined_default) == "1"
+            and type(self) is Controller
             else None
         )
         self._tracked: TrackedExecutions = TrackedExecutions(runtime)
@@ -638,6 +644,8 @@ class Controller:
 
     def _confirm(self, request: StartInput) -> None:
         self._set_reconnect(request)
+        if isinstance(request, AttachInput):
+            self._documents.attached()
         self._collaboration.active = False
         self._restart_proof = None
         self._receipt_recovery = None
@@ -734,17 +742,46 @@ class Controller:
             and {tool.name for tool in self.backend.tools} >= _PARTS
         )
 
+    @cached_property
+    def fixed_catalog(self) -> dict[str, Tool]:
+        """Describe possible tools for a direct client that retains its initial catalog."""
+        catalog = management_tools(self._working_dir)
+        for tool in notebook_contract.notebook_tools():
+            public = with_operation_id(tool)
+            catalog.append(revision_schema(public) if os.name == "posix" else public)
+        if self._fusion_checks is not None and os.name == "posix":
+            catalog.append(_fusion_tool())
+        return {tool.name: tool for tool in catalog}
+
     def tools(self) -> list[Tool]:
-        """Expose notebook operations only after a confirmed selection and live backend."""
-        tools = management_tools(self._working_dir)
+        """Expose only active tools to clients that follow inventory changes."""
+        return management_tools(self._working_dir) + self._active_notebook_tools()
+
+    def resolve_fixed_tool(self, name: str) -> Tool:
+        """Keep unconditional management schemas, but require a live notebook declaration."""
+        tool = self.fixed_catalog.get(name)
+        if tool is None:
+            message = "Tool not in the connection catalog. No operation was sent."
+            raise SessionRuntimeError(message)
+        if name not in NOTEBOOK_TOOLS and name != _FUSION:
+            return tool
+        for current in self._active_notebook_tools(name):
+            if current.name == name:
+                return current
+        message = "Tool unavailable. Check session_info. No operation was sent."
+        raise SessionRuntimeError(message)
+
+    def _active_notebook_tools(self, requested: str | None = None) -> list[Tool]:
+        """Evaluate current notebook capabilities without rebuilding management schemas."""
+        tools: list[Tool] = []
         if self._notebook_ready():
             allowed = UNBOUND_TOOLS if self._unbound else NOTEBOOK_TOOLS
             supported = supports_revisions(self.backend)
             for tool in self.backend.tools:
-                if tool.name in allowed:
+                if tool.name in allowed and requested in (None, tool.name):
                     public = with_operation_id(tool)
                     tools.append(revision_schema(public) if supported else public)
-            if self._fusion_available():
+            if requested in (None, _FUSION) and self._fusion_available():
                 tools.append(_fusion_tool())
         elif (
             self._selection_confirmed
@@ -832,6 +869,14 @@ class Controller:
                 return self._session_info()
             case "stop_session":
                 _ = EmptyInput.model_validate(args)
+                if self.runtime.info is None:
+                    message = (
+                        "No session is selected. No server was stopped. "
+                        "Use list_preserved_sessions and attach_session before stopping."
+                    )
+                    raise SessionRuntimeError(message)
+                # Leave the selection and lease intact while Jupyter is still saving.
+                await self._documents.confirm_saves()
                 # This explicit request already owns the controller lock.
                 # Once admitted, caller cancellation must not strand a closing
                 # backend or release the cooperative owner before cleanup.
@@ -859,17 +904,47 @@ class Controller:
                 )
                 return await operation(name, args)
 
+    def _fixed_capabilities(self) -> dict[str, JsonValue]:
+        # Report the same selection as session_info, while holding the controller lock.
+        live = self._active_notebook_tools()
+        return {
+            "active_notebook_tools": [tool.name for tool in live],
+            "cell_revisions": any(
+                tool.name == "read_cell" and "for_edit" in tool.inputSchema.get("properties", {})
+                for tool in live
+            ),
+        }
+
     def _session_info(self) -> CallToolResult:
         info = self.runtime.info
-        response = result(info if info is not None else {"status": "selection_required"})
-        if info is not None and self.backend.transport_lost:
+        status = self._session_status() if info is not None else {}
+        if self._fixed_tools:
+            # Some clients consume only structuredContent when it is present.
+            # Keep the selection, recovery warnings and tool availability together.
+            details: dict[str, JsonValue] = (
+                info.model_dump(mode="json")
+                if info is not None
+                else {"status": "selection_required"}
+            )
+            details.update(status)
+            details.update(self._fixed_capabilities())
+            response = result(details)
+            response.structuredContent = details
+        else:
+            response = result(info if info is not None else {"status": "selection_required"})
+            response.structuredContent = status or None
+        return response
+
+    def _session_status(self) -> dict[str, JsonValue]:
+        status: dict[str, JsonValue] = {}
+        if self.backend.transport_lost:
             current = self._receipt_recovery_epoch
             recovery = (
                 self._receipt_recovery
                 if current is not None and self.backend.failed_epoch(current)
                 else None
             )
-            response.structuredContent = {
+            status = {
                 "backend_transport": "lost",
                 "receipt_recovery": recovery or "pending",
                 "notebook_rebind": "not_automatic",
@@ -881,36 +956,23 @@ class Controller:
                     else "unavailable"
                 ),
             }
-        if info is not None and self._automatic:
-            response.structuredContent = {
-                **(response.structuredContent or {}),
-                "backend_transport": "ready" if self._notebook_ready() else "lost",
-                "notebook_rebind": self._restoration,
-                "transport_reconnections": self._reconnections,
-            }
+        if self._automatic:
+            status.update(
+                backend_transport="ready" if self._notebook_ready() else "lost",
+                notebook_rebind=self._restoration,
+                transport_reconnections=self._reconnections,
+            )
             if self._receipt_recovery == "observation_unverified":
-                response.structuredContent["receipt_recovery"] = self._receipt_recovery
-        if info is not None and self._restoration == "restart_unverified":
-            response.structuredContent = {
-                **(response.structuredContent or {}),
-                "notebook_rebind": "restart_unverified",
-            }
-        if info is not None and self._inflight_reads:
-            response.structuredContent = {
-                **(response.structuredContent or {}),
-                "in_flight_reads_recovered": self._inflight_reads,
-            }
-        if info is not None and self._recovered_replies:
-            response.structuredContent = {
-                **(response.structuredContent or {}),
-                "in_flight_replies_recovered": self._recovered_replies,
-            }
-        if info is not None and self._journal_warning:
-            response.structuredContent = {
-                **(response.structuredContent or {}),
-                "notebook_journal": self._journal_warning,
-            }
-        return response
+                status["receipt_recovery"] = self._receipt_recovery
+        if self._restoration == "restart_unverified":
+            status["notebook_rebind"] = "restart_unverified"
+        if self._inflight_reads:
+            status["in_flight_reads_recovered"] = self._inflight_reads
+        if self._recovered_replies:
+            status["in_flight_replies_recovered"] = self._recovered_replies
+        if self._journal_warning:
+            status["notebook_journal"] = self._journal_warning
+        return status
 
     async def _admit_notebook(self, name: str, args: dict[str, JsonValue]) -> CallToolResult:
         # Capture before any journal or generation await. Both can outlive
@@ -1095,12 +1157,13 @@ class Controller:
             raise SessionRuntimeError(message)
         call = self._fusion_inputs(args, checks, recover=recover)
         try:
-            status = await self._combined_edit(call, checks)
-            if status is None:
-                status = await self._combined_execute(call)
-            followup = args.get("followup_code")
-            if status == "OK" and isinstance(followup, str):
-                status = await self._combined_followup(call, followup)
+            async with self._documents.combined_requests():
+                status = await self._combined_edit(call, checks)
+                if status is None:
+                    status = await self._combined_execute(call)
+                followup = args.get("followup_code")
+                if status == "OK" and isinstance(followup, str):
+                    status = await self._combined_followup(call, followup)
             if status == "OK" and args.get("compact_outputs") is True:
                 return _fusion_result(_share_readback(call.data), status)
             return _fusion_result(call.data, status)
@@ -1623,6 +1686,9 @@ print('JUPYTER_LIVE_KERNEL_VERIFIED')
         return response
 
     async def _forward_manager(self, name: str, forwarded: dict[str, JsonValue]) -> CallToolResult:
+        alias = forwarded.get("notebook_name")
+        if name == "unuse_notebook" and isinstance(alias, str):
+            await self._documents.confirm_saves(alias)
         change = self._documents.suspend_manager(name, forwarded)
         response = None
         try:

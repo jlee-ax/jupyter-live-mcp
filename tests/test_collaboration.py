@@ -142,6 +142,29 @@ async def test_ordinary_unshared_dispatch_and_unsupported_revisions() -> None:
 
 
 @pytest.mark.anyio
+async def test_reject_ambiguous_deletions_before_forwarding_any_position() -> None:
+    client = _Fixture()
+    client.shared = False
+    invalid: list[list[JsonValue]] = [[0, 0], [2, 0, 2.0], [-1], [True], [1.5], []]
+    for positions in invalid:
+        for extra in ({}, {"expected_revision": "a" * 32}):
+            answer = await client.dispatch("delete_cell", cell_indices=positions, **extra)
+            assert answer is not None
+            assert answer.isError
+            assert "No cells were deleted" in answer.model_dump_json()
+    assert not client.calls
+
+    valid: list[JsonValue] = [2.0, 0]
+    args: dict[str, JsonValue] = {"cell_indices": valid}
+    backend = cast("BackendConnection", cast("object", client))
+    assert await client.guard.dispatch(backend, "delete_cell", args) is None
+    assert args["cell_indices"] == [2, 0]
+    assert all(type(index) is int for index in cast("list[JsonValue]", args["cell_indices"]))
+    assert type(valid[0]) is float
+    assert client.calls == ["peers"]
+
+
+@pytest.mark.anyio
 async def test_guarded_inputs_fail_before_snapshot_or_execution() -> None:
     client = _Fixture()
     with pytest.raises(SessionRuntimeError, match="unpaginated"):

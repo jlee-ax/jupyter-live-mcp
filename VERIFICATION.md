@@ -2,6 +2,17 @@
 
 [English](VERIFICATION.md) | [한국어](VERIFICATION.ko.md)
 
+## First beta · Scope and limitations
+
+The first beta uses Datalayer in the selected Python environment. The two development comparisons below used different builds. Neither measures the time a model needs to respond. Use the evidence for the exact release package when deciding whether to deploy it.
+
+| Scenario | Observed result | Limit |
+| --- | --- | --- |
+| Missing tool reply, development build `d1fc49f` | All three products answered the follow-up correctly in all six runs. Live also recovered the original output, refused a stale edit and ran the correction once in 6/6 runs. MCP Jupyter Notebook 0.12.0 and Datalayer 2.3.1 with Yjs each met the combined conditions in 0/6. | A test client withheld a completed response. This does not establish recovery after a kernel or machine failure. Datalayer with Loro was outside the comparison. |
+| Four questions after loading data, development build `ed4035c` against `49852d8` | Across twelve paired sessions with 5,000 or 50,000 customers, the median paired speed ratio was 1.092 for the questions and 1.203 for the full session. The full-session p95 rose from 15.52 to 17.30 seconds. | The questions missed the 1.10 target. MCP Jupyter Notebook was faster by a median of 118 ms per matched task. A separate shutdown issue also ruled out this build. |
+
+Keep the original execution receipt, visible output and disk save separate. The [shutdown guidance](README.md) explains what to do if a previously opened editor closed before its last change could be verified. The older figures below cover different tasks and software versions.
+
 ## Local performance comparison · 2026-12-28
 
 On one Apple M1 with Python 3.12.13, we ran all six orderings of three installed servers. Each started a new Jupyter session, then repeated ten tasks on the same five-cell notebook. Each task read a cell, changed and executed it, read the output and checked the counters from separate code on the same kernel. We used four calls when the server combined edit and execution, otherwise five. All 60 tasks per product returned the expected values. An independent live connection confirmed the final notebook state in each session.

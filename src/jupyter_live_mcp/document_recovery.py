@@ -9,6 +9,7 @@ import json
 import logging
 import os
 import secrets
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from functools import cache
 from http import HTTPStatus
@@ -32,6 +33,7 @@ from jupyter_live_mcp.document_profile import (
     DOCUMENT_RESTORE_TOOL,
     DOCUMENT_ROUTE,
     DocumentOwner,
+    matches_document_source,
     new_document_owner,
     revoke_document_owner,
 )
@@ -45,7 +47,7 @@ from jupyter_live_mcp.kernel_identity import KernelBusyError
 from jupyter_live_mcp.runtime_models import SessionInfo, SessionRuntimeError
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Mapping
+    from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
     from ssl import SSLContext
 
     from mcp.types import ContentBlock, Tool
@@ -216,6 +218,21 @@ def _failed_observation(action: JsonValue, *, editing: bool) -> SessionRuntimeEr
     return SessionRuntimeError(msg)
 
 
+def _validate_document_response(response: httpx2.Response) -> None:
+    if response.status_code == HTTPStatus.CONFLICT:
+        msg = "The original live document could not be verified."
+        raise _DocumentRefusedError(msg)
+    if response.status_code != HTTPStatus.OK:
+        msg = "Document continuity response was not verified."
+        raise SessionRuntimeError(msg)
+    if response.headers.get("content-type", "").split(";")[0].strip().lower() != "application/json":
+        msg = "Unexpected document response format."
+        raise SessionRuntimeError(msg)
+    if response.headers.get("content-encoding", "identity").lower() != "identity":
+        msg = "Unexpected document response encoding."
+        raise SessionRuntimeError(msg)
+
+
 def _bounded_document_json(raw: bytes) -> object:
     return cast(
         "object",
@@ -230,7 +247,7 @@ def _bounded_document_json(raw: bytes) -> object:
 @cache
 def _document_ssl_context() -> SSLContext:
     # HTTPX constructs the TLS configuration even for fixed HTTP loopback.
-    # Share only the unchanged defaults, never a client, cookie or connection.
+    # Only the unchanged defaults are shared between independent calls.
     return httpx2.create_ssl_context(trust_env=False)
 
 
@@ -246,19 +263,6 @@ def _private_client(url: str, token: str) -> httpx2.AsyncClient:
         trust_env=False,
         follow_redirects=False,
     )
-
-
-def _observe_dispatch(
-    client: httpx2.AsyncClient, before_send: Callable[[], None] | None
-) -> httpx2.AsyncClient:
-    if before_send is not None:
-        # This private, single-use client cannot retry or follow redirects.
-        # The hook runs after the request and capability header are constructed.
-        async def dispatch(_request: httpx2.Request) -> None:
-            before_send()
-
-        client.event_hooks["request"].append(dispatch)
-    return client
 
 
 def _fixed_loopback(url: str) -> bool:
@@ -353,6 +357,106 @@ class DocumentRecovery:
         self._restored: set[str] = set()
         self._manager_epoch: int = 0
         self._pending_manager: ManagerChange | None = None
+        self._save_check: bool = False
+        self._released_saves: bool = False
+        self._combined: tuple[SessionInfo, str, str, httpx2.AsyncClient] | None = None
+
+    @asynccontextmanager
+    async def combined_requests(self) -> AsyncGenerator[None]:
+        """Keep one loopback connection inside a single serialized combined operation."""
+        info, owner = self._runtime.info, self._runtime.document_owner
+        if self._shared or not info or not owner or not _fixed_loopback(info.url):
+            yield
+            return
+        if self._combined is not None:
+            message = "Another combined operation is already in progress."
+            raise SessionRuntimeError(message)
+        token = self._runtime.token
+        client = _private_client(info.url, token)
+        self._combined = info, owner, token, client
+        try:
+            yield
+        finally:
+            self._combined = None
+            # A local close error cannot undo a verified execution or its receipt.
+            with anyio.move_on_after(_DOCUMENT_DEADLINE, shield=True):
+                try:
+                    await client.aclose()
+                except (OSError, RuntimeError, httpx2.HTTPError):
+                    logging.getLogger(__name__).warning("Document connection close unconfirmed.")
+
+    @asynccontextmanager
+    async def _request_client(
+        self, info: SessionInfo, owner: str, before_send: Callable[[], None] | None
+    ) -> AsyncGenerator[httpx2.AsyncClient]:
+        token = self._runtime.token
+        batch = self._combined
+        if batch is not None and batch[:3] != (info, owner, token):
+            message = "The selected session changed during the combined operation."
+            raise SessionRuntimeError(message)
+        client = batch[3] if batch is not None else _private_client(info.url, token)
+        if before_send is not None:
+            # No retries or redirects. Observe only this request, after construction.
+            async def dispatch(_request: httpx2.Request) -> None:
+                before_send()
+
+            client.event_hooks["request"].append(dispatch)
+        try:
+            yield client
+        finally:
+            client.cookies.clear()
+            client.event_hooks["request"].clear()
+            if batch is None:
+                await client.aclose()
+
+    def attached(self) -> None:
+        """Include prior writes even before the new controller selects a notebook."""
+        info = self._runtime.info
+        if (
+            not self._shared
+            and info is not None
+            and info.document_profile == DOCUMENT_PROFILE
+            and self._runtime.document_owner
+            and matches_document_source(
+                Path(info.state_dir), "document_server_runtime.py", 256 * 1024
+            )
+        ):
+            # No previous editing handle is transferable. The server retires
+            # those bindings when it observes this new exclusive owner.
+            self._save_check = True
+            self._released_saves = True
+
+    async def confirm_saves(self, alias: str | None = None) -> None:
+        """Wait only for existing autosaves. Never force another editor's changes to disk."""
+        if not self._save_check:
+            return
+        handles: list[JsonValue] = [
+            binding.reply.handle
+            for name, binding in self._bound.items()
+            if alias is None or name == alias
+        ]
+        # Releasing edit authority does not establish a successful save.
+        # Only the exclusive controller can ask for the aggregate result.
+        session = alias is None and self._released_saves and not self._shared
+        if not handles and not session:
+            return
+        op = "save_session_v1" if session else "save_status_v1"
+        try:
+            with anyio.fail_after(5):
+                while True:
+                    reply = await self._request({"op": op, "handles": handles})
+                    if reply == {"status": "saved"}:
+                        return
+                    if reply != {"status": "pending"}:
+                        break
+                    await anyio.sleep(0.05)
+        except (OSError, RuntimeError, ValueError, McpError):
+            pass
+        message = (
+            "Notebook changes could not be verified on disk. The session is still open. "
+            "Compare edits and outputs before stopping. Do not repeat the changes."
+        )
+        raise SessionRuntimeError(message)
 
     @property
     def available(self) -> bool:
@@ -652,9 +756,7 @@ class DocumentRecovery:
             # per-read idle timeout. Closing the client is part of cleanup.
             with anyio.fail_after(_DOCUMENT_DEADLINE):
                 async with (
-                    _observe_dispatch(
-                        _private_client(info.url, self._runtime.token), before_send
-                    ) as client,
+                    self._request_client(info, owner, before_send) as client,
                     client.stream(
                         "POST",
                         DOCUMENT_ROUTE + ("/edits" if editing else ""),
@@ -665,21 +767,7 @@ class DocumentRecovery:
                         },
                     ) as response,
                 ):
-                    if response.status_code == HTTPStatus.CONFLICT:
-                        msg = "The original live document could not be verified."
-                        raise _DocumentRefusedError(msg)
-                    if response.status_code != HTTPStatus.OK:
-                        msg = "Document continuity response was not verified."
-                        raise SessionRuntimeError(msg)
-                    if (
-                        response.headers.get("content-type", "").split(";")[0].strip().lower()
-                        != "application/json"
-                    ):
-                        msg = "Unexpected document response format."
-                        raise SessionRuntimeError(msg)
-                    if response.headers.get("content-encoding", "identity").lower() != "identity":
-                        msg = "Unexpected document response encoding."
-                        raise SessionRuntimeError(msg)
+                    _validate_document_response(response)
                     data = bytearray()
                     async for part in response.aiter_bytes():
                         if len(data) + len(part) > _MAX_REPLY:
@@ -689,6 +777,8 @@ class DocumentRecovery:
                 if info != self._runtime.info or owner != self._runtime.document_owner:
                     msg = "Document owner changed during observation."
                     raise SessionRuntimeError(msg)
+                if body.get("op") == "bind" and response.headers.get("X-Jupyter-Live-Saves") == "1":
+                    self._save_check = True
                 return _bounded_document_json(bytes(data))
         except (httpx2.HTTPError, ValueError, TimeoutError):
             raise _failed_observation(body.get("op"), editing=editing) from None
@@ -697,6 +787,7 @@ class DocumentRecovery:
         # Local authority is removed even if metadata-only revoke cannot
         # reach Jupyter. An uncertain handle is fenced by owner rotation.
         binding.prepared.close()
+        self._released_saves = self._save_check
         owner = binding.prepared.owner
         if self._runtime.document_owner != owner:
             return
@@ -727,6 +818,8 @@ class DocumentRecovery:
             () if pending is None else tuple(pending.bindings.values())
         )
         self._bound.clear()
+        self._save_check = rotate and self._save_check
+        self._released_saves = self._save_check
         self._restored.clear()
         self._current = None
         self._schemas = []

@@ -1,0 +1,5 @@
+# CPython 3.12, Windows AMD64. The first two hashes are from uv.lock.
+colorama==0.4.6 --hash=sha256:4f1d9991f5acc0ca119f9d443620b77f9d6b33703e51011c16baf57afb285fc6
+pywin32==312 --hash=sha256:b457f6d628a47e8a7346ce22acb7e1a46a4a78b52e1d17e1af56871bd19a93bc
+# https://pypi.org/project/pywinpty/3.1.2/#pywinpty-3.1.2-cp312-cp312-win_amd64.whl
+pywinpty==3.1.2 --hash=sha256:220e30a8cccd7f0be3356d4e3e56fdcda2ae45edc1de526b440c4031fe9308da

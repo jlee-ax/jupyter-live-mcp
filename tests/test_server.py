@@ -1,6 +1,7 @@
 # Copyright (c) 2026 jlee-ax
 from __future__ import annotations
 
+import json
 import os
 import shlex
 import shutil
@@ -16,6 +17,7 @@ from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 from mcp.types import TextContent
 
+from jupyter_live_mcp import __version__
 from jupyter_live_mcp.environment_models import EnvironmentInfo
 from jupyter_live_mcp.environments import inspect_environment, install_dependencies
 
@@ -44,6 +46,69 @@ def _text(response: CallToolResult) -> str:
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("combined", [False, True])
+async def test_initial_catalog_does_not_grant_notebook_access(
+    tmp_path: Path, *, combined: bool
+) -> None:
+    params = _parameters(tmp_path)
+    params.args.extend(["--fixed-tools", "--require-version", __version__])
+    assert params.env is not None
+    params.env["JLM_EXPERIMENT_CELL_FUSION"] = "1" if combined else "0"
+    async with (
+        stdio_client(params) as (reader, writer),
+        ClientSession(reader, writer) as session,
+    ):
+        hello = await session.initialize()
+        assert hello.capabilities.tools is not None
+        assert not hello.capabilities.tools.listChanged
+        assert hello.instructions is not None
+        assert all(
+            name in hello.instructions
+            for name in (
+                "start_session reply is lost, check session_info first",
+                "list_preserved_sessions",
+                "Do not retry startup automatically",
+                "active_notebook_tools",
+                "cell_revisions",
+                "for_edit=true",
+                "read_cell",
+                "read_notebook",
+                "expected_revision",
+                "Verify saved changes",
+                "operation_id",
+                "state_dir",
+                "read_execution_receipt",
+                "kind=notebook",
+            )
+        )
+        tools = (await session.list_tools()).tools
+        names = {tool.name for tool in tools}
+        assert len(tools) == len(names)
+        assert {"start_session", "session_info", "list_preserved_sessions"} <= names
+        assert {"use_notebook", "execute_cell", "read_cell"} <= names
+        assert ("replace_execute_read_cell" in names) == (combined and os.name == "posix")
+        inactive = await session.call_tool("session_info", {})
+        assert not inactive.isError
+        assert inactive.structuredContent is not None
+        assert inactive.structuredContent == json.loads(_text(inactive))
+        assert inactive.structuredContent["active_notebook_tools"] == []
+        assert inactive.structuredContent["cell_revisions"] is False
+        assert json.loads(_text(inactive)) == {
+            "status": "selection_required",
+            "active_notebook_tools": [],
+            "cell_revisions": False,
+        }
+        response = await session.call_tool(
+            "use_notebook",
+            {"notebook_name": "test", "notebook_path": "new.ipynb", "mode": "create"},
+        )
+        assert response.isError
+        assert "No operation was sent" in _text(response)
+        assert not (tmp_path / "new.ipynb").exists()
+        assert (await session.list_tools()).tools == tools
+
+
+@pytest.mark.anyio
 async def test_notebook_operations_require_environment_selection(tmp_path: Path) -> None:
     # Given a newly connected controller with no environment selection.
     async with (
@@ -59,6 +124,11 @@ async def test_notebook_operations_require_environment_selection(tmp_path: Path)
         tools = (await session.list_tools()).tools
         assert "discover_environments" in {tool.name for tool in tools}
         assert "execute_code" not in {tool.name for tool in tools}
+        # A detached controller cannot claim that a preserved server stopped.
+        stopped = await session.call_tool("stop_session", {})
+        assert stopped.isError
+        assert "No session is selected" in _text(stopped)
+        assert "attach_session" in _text(stopped)
 
 
 @pytest.mark.anyio

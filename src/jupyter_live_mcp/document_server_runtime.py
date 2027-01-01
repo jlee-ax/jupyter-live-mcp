@@ -21,9 +21,11 @@ import os
 import secrets
 import sqlite3
 import stat
-from contextlib import contextmanager
+import weakref
+from collections import OrderedDict
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar, Literal, Protocol, cast
 
@@ -53,6 +55,7 @@ if TYPE_CHECKING:
         authenticated,
         authorized,
         format_TSV,
+        read_saved_notebook,
         url_path_join,
     )
     from jupyter_live_mcp.document_provenance import (
@@ -62,10 +65,13 @@ if TYPE_CHECKING:
         SourceContent,
         SourceMappingUnavailableError,
         SourceTicket,
+        canonical_notebook_path,
         lease_lock_held,
         matching_identity,
+        open_notebook_identity,
         owner_lock_held,
         owner_record,
+        physical_id,
         valid_file_id,
     )
 
@@ -74,10 +80,13 @@ else:
         SourceAuthority,
         SourceContent,
         SourceMappingUnavailableError,
+        canonical_notebook_path,
         lease_lock_held,
         matching_identity,
+        open_notebook_identity,
         owner_lock_held,
         owner_record,
+        physical_id,
         valid_file_id,
     )
     from jupyter_mcp_server.models import Cell
@@ -90,6 +99,7 @@ else:
     from jupyter_server_fileid.manager import ArbitraryFileIdManager
     from jupyter_server_ydoc.app import YDocExtension
     from jupyter_server_ydoc.rooms import DocumentRoom
+    from nbformat.v4.nbjson import reads as read_saved_notebook
     from pycrdt import Array, Map, Text
     from tornado.web import HTTPError, authenticated
 
@@ -103,6 +113,9 @@ _ROUTE = "/_jupyter-live/document-v1"
 _OWNER_HEADER = "X-Jupyter-Live-Document-Owner"
 _EVENT_SCHEMA = "https://schema.jupyter.org/jupyter_collaboration/session/v1"
 _MAX_BINDINGS = 32
+# Retain small save records separately from the 32 live room proofs. A
+# controller can cycle through many files during one server's lifetime.
+_MAX_CLOSED_CHECKS = 4096
 _MAX_CELLS = 1024
 _MAX_NODES = 32768
 _MAX_CHARS = 900_000
@@ -554,6 +567,7 @@ def _read_cell(
 
 
 _MAX_REVISIONS = 64
+_MAX_LAYOUT_WATCHES = _MAX_REVISIONS // 4
 _MAX_EDIT = 512 * 1024
 
 
@@ -657,6 +671,7 @@ def _change_source(cell: Map, action: str, args: dict[str, object]) -> None:
 
 
 _MAX_SAFE_INTEGER = 2**53 - 1
+_NBFORMAT_MAJOR = 4
 
 
 class _SourceBudget(_Budget):
@@ -706,7 +721,31 @@ def _validate_source_cells(cells: list[JsonValue], *, live: bool) -> tuple[bool 
     return tuple(flags)
 
 
-def _source_content(value: object, *, live: bool = False) -> SourceContent | None:
+def _saved_projection(book: dict[str, JsonValue], cells: list[JsonValue], live: Array) -> None:
+    # Mirror the pinned YNotebook defaults for absent metadata only.
+    metadata = book.get("metadata")
+    if isinstance(metadata, dict):
+        _ = metadata.setdefault("language_info", {"name": ""})
+        _ = metadata.setdefault("kernelspec", {"name": "", "display_name": ""})
+    # YNotebook generates IDs in memory for nbformat 4.0-4.4, and omits
+    # them when saving. Only align the private comparison copy. The live
+    # document must still have unique IDs and all persisted fields must match.
+    if book.get("nbformat") != _NBFORMAT_MAJOR or book.get("nbformat_minor") not in (0, 1, 2, 3, 4):
+        return
+    if len(cells) != len(live):
+        raise _UnavailableError
+    for index, cell in enumerate(cells):
+        if isinstance(cell, dict) and "id" not in cell:
+            cell["id"] = _string(_target(live, index).get("id"), 64)
+
+
+def _source_content(
+    value: object,
+    *,
+    live: bool = False,
+    allow_empty: bool = False,
+    saved_against: Array | None = None,
+) -> SourceContent | None:
     # Preserve metadata, hidden results and cell order. Never deduplicate
     # cells or use the YNotebook repairing getter.
     try:
@@ -714,8 +753,14 @@ def _source_content(value: object, *, live: bool = False) -> SourceContent | Non
         if not isinstance(book, dict):
             return None
         cells = book.get("cells")
-        if not isinstance(cells, list) or not 0 < len(cells) <= _MAX_CELLS:
+        if (
+            not isinstance(cells, list)
+            or len(cells) > _MAX_CELLS
+            or (not cells and not allow_empty)
+        ):
             return None
+        if saved_against is not None:
+            _saved_projection(book, cells, saved_against)
         flags = _validate_source_cells(cells, live=live)
         return SourceContent(_fingerprint([book]), flags)
     except (
@@ -730,7 +775,7 @@ def _source_content(value: object, *, live: bool = False) -> SourceContent | Non
         return None
 
 
-def _reloaded_content(room: object) -> SourceContent | None:
+def _reloaded_content(room: object, *, allow_empty: bool = False) -> SourceContent | None:
     if type(room) is not DocumentRoom:
         return None
     try:
@@ -739,7 +784,9 @@ def _reloaded_content(room: object) -> SourceContent | None:
             meta = _Budget().copy(document._ymeta)
             if not isinstance(meta, dict) or "cells" in meta:
                 return None
-            return _source_content({**meta, "cells": document.ycells}, live=True)
+            return _source_content(
+                {**meta, "cells": document.ycells}, live=True, allow_empty=allow_empty
+            )
     except (
         AttributeError,
         KeyError,
@@ -860,7 +907,7 @@ def _change_structure(
 
 def _snapshot_cells(
     cells: Array, index: int | None, args: dict[str, object]
-) -> tuple[list[JsonValue], bytes]:
+) -> tuple[list[JsonValue], bytes, tuple[bytes, ...]]:
     # The proof covers the full contents, including suppressed outputs. Only
     # the caller's projection may enter the reply and operation journal.
     if index is None and (_int(args.get("start_index", 0)) or _int(args.get("limit", 0))):
@@ -869,6 +916,15 @@ def _snapshot_cells(
     brief = index is None and args.get("response_format", "brief") == "brief"
     snapshot = _inspect_cells(cells, index)
     fingerprint = _fingerprint(snapshot)
+    # Compute exactly the same proof as read_cell, before projecting away
+    # outputs. Never authorize edits from the abbreviated first-line view.
+    digests = (
+        tuple(_fingerprint([item]) for item in snapshot)
+        if index is None
+        and args.get("response_format") == "detailed"
+        and len(snapshot) <= _MAX_LAYOUT_WATCHES
+        else ()
+    )
     for item in snapshot:
         if not isinstance(item, dict) or not isinstance(source := item.get("source"), str):
             raise _ConflictError
@@ -876,14 +932,14 @@ def _snapshot_cells(
             _ = item.pop("outputs", None)
         if brief:
             item["source"] = source.partition("\n")[0]
-    return snapshot, fingerprint
+    return snapshot, fingerprint, digests
 
 
 class _Revisions:
     """Bounded watches owned by existing verified room bindings."""
 
     def __init__(self) -> None:
-        self._live: dict[str, _Revision] = {}
+        self._live: OrderedDict[str, _Revision] = OrderedDict()
 
     def prune(self, bindings: dict[str, _Binding]) -> None:
         for token, rev in tuple(self._live.items()):
@@ -908,6 +964,26 @@ class _Revisions:
         rev.output_only = output
         self._live[token] = rev
         return token
+
+    def _read(
+        self, handle: str, cells: Array, index: int | None, args: dict[str, object]
+    ) -> dict[str, JsonValue]:
+        snapshot, digest, digests = _snapshot_cells(cells, index, args)
+        result: dict[str, JsonValue] = {
+            "cells": snapshot,
+            "cell_index": index,
+            "revision": self._issue(handle, cells, index, fingerprint=digest),
+        }
+        if digests and len(self._live) + len(digests) <= _MAX_REVISIONS:
+            tokens: list[JsonValue] = []
+            for i, value in enumerate(digests):
+                token = self._issue(handle, cells, i, fingerprint=value)
+                # Extra watches use spare slots only. Evict them before any
+                # explicitly requested cell, layout or publication proof.
+                self._live.move_to_end(token, last=False)
+                tokens.append(token)
+            result["cell_revisions"] = tokens
+        return result
 
     def _source(
         self,
@@ -967,12 +1043,7 @@ class _Revisions:
             return {"shared": bool(room.clients)}
         if action in {"read_cell", "read_notebook"}:
             index = _index(args.get("cell_index"), len(cells)) if action == "read_cell" else None
-            snapshot, digest = _snapshot_cells(cells, index, args)
-            return {
-                "cells": snapshot,
-                "cell_index": index,
-                "revision": self._issue(handle, cells, index, fingerprint=digest),
-            }
+            return self._read(handle, cells, index, args)
         claim = self._claim(handle, cells, action, args)
         index = claim.index
         if index is None:
@@ -1029,7 +1100,7 @@ class _Revisions:
         try:
             if _target(cells, index).get("id") != identity:
                 raise _UnavailableError
-            snapshot, digest = _snapshot_cells(cells, index, {"include_outputs": True})
+            snapshot, digest, _ = _snapshot_cells(cells, index, {"include_outputs": True})
         except _ConflictError:
             raise _UnavailableError from None
         return {
@@ -1038,6 +1109,64 @@ class _Revisions:
             "cells": snapshot,
             "revision": self._issue(handle, cells, index, fingerprint=digest),
         }
+
+
+def _saved_bytes(fd: int) -> bytes:
+    before = os.fstat(fd)
+    if not 0 < before.st_size <= _MAX_RESPONSE:
+        raise _UnavailableError
+    raw = os.pread(fd, before.st_size, 0)
+    after = os.fstat(fd)
+    if (
+        len(raw) != before.st_size
+        or before.st_size != after.st_size
+        or before.st_mtime_ns != after.st_mtime_ns
+        or before.st_ctime_ns != after.st_ctime_ns
+    ):
+        raise _UnavailableError
+    return raw
+
+
+def _verified_save(room: DocumentRoom, fd: int | None) -> bytes | None:
+    # A quiet room can have unpublished edits even when its dirty flag is
+    # false (all editors disabled autosave). Compare without triggering I/O
+    # through ContentsManager, repairing the document or initiating a save.
+    if fd is None or room._document.dirty:
+        return None
+    raw = _saved_bytes(fd)
+    disk = _source_content(
+        read_saved_notebook(raw, object_pairs_hook=_object),
+        allow_empty=True,
+        saved_against=room._document.ycells,
+    )
+    live = _reloaded_content(room, allow_empty=True)
+    if disk is None or live is None or disk.persisted != live.persisted:
+        return None
+    return hashlib.sha256(raw).digest()
+
+
+@dataclass(frozen=True, slots=True)
+class _ClosedSave:
+    """A shutdown check only. No room, descriptor or permission to read or edit cells."""
+
+    owner: _Owner
+    room_id: str
+    path: str
+    identity: PhysicalID
+    digest: bytes
+
+    def confirmed(self, root: Path, owner: _Owner) -> bool:
+        if self.owner != owner or not matching_identity(root, self.path, self.identity):
+            return False
+        fd = open_notebook_identity(root, self.path)
+        try:
+            return (
+                physical_id(os.fstat(fd)) == self.identity
+                and hashlib.sha256(_saved_bytes(fd)).digest() == self.digest
+                and matching_identity(root, self.path, self.identity)
+            )
+        finally:
+            os.close(fd)
 
 
 class _Adapter:
@@ -1049,6 +1178,11 @@ class _Adapter:
         )
         self.owner_digest: str | None = None
         self.bindings: dict[str, _Binding] = {}
+        self.closed_saves: dict[str, _ClosedSave] = {}
+        self._closed_checks: dict[PhysicalID, _ClosedSave] = {}
+        self._reopened: dict[str, tuple[PhysicalID, weakref.ReferenceType[DocumentRoom]]] = {}
+        self._released: dict[str, _Binding] = {}
+        self._lost_save: bool = False
         self.revisions: _Revisions = _Revisions()
 
     def _manager(self) -> ArbitraryFileIdManager:
@@ -1179,8 +1313,8 @@ class _Adapter:
             host_digest = hashlib.sha256(record).hexdigest()
         digest = hashlib.sha256(original).hexdigest()
         if digest != self.owner_digest:
-            self.bindings.clear()
-            self.revisions.prune(self.bindings)
+            self._retire_owner()
+            self.closed_saves.clear()
             self.owner_digest = digest
         state = cast(
             "dict[str, object]",
@@ -1206,13 +1340,41 @@ class _Adapter:
             raise _UnavailableError
         return _Owner(digest, kernel, generation, host, host_digest)
 
+    def _retire_owner(self) -> None:
+        # Revoke every edit and read handle even if its disk check fails.
+        previous, self.bindings = self.bindings, {}
+        self.revisions.prune(self.bindings)
+        for binding in previous.values():
+            self._track_release(binding)
+
+    def _track_release(self, binding: _Binding) -> None:
+        if binding.owner.host:
+            return
+        # A peer can keep editing this room after we give up the handle.
+        # Only a verified room close ends the need to check it at shutdown.
+        key = binding.room.room_id
+        if binding.proof.revoked or (
+            key not in self._released and len(self._released) >= _MAX_BINDINGS
+        ):
+            self._lost_save = True
+        else:
+            self._released[key] = binding
+
     def _purge_revoked(self) -> None:
         # A cleaned/replaced room must not be held alive by a stale handle.
         # The bounded room authority owns descriptor cleanup, not this map.
         for handle, binding in tuple(self.bindings.items()):
             if binding.proof.revoked or _host_retired(binding.owner):
+                if not binding.owner.host and handle not in self.closed_saves:
+                    # Closing the editor can revoke its last descriptor before
+                    # the controller detaches. A new owner must still see loss.
+                    self._lost_save = True
                 _ = self.bindings.pop(handle, None)
 
+        for key, binding in tuple(self._released.items()):
+            if binding.proof.revoked:
+                self._lost_save = True
+                del self._released[key]
         self.revisions.prune(self.bindings)
 
     def _bind(self, body: dict[str, object], owner: _Owner) -> dict[str, JsonValue]:
@@ -1235,11 +1397,26 @@ class _Adapter:
         room, proof = self._room(file_id, path, identity)
         name = secrets.token_urlsafe(24)
         self.bindings[name] = _Binding(owner, file_id, room, proof, identity)
+        # This live binding takes over the shutdown check for the same room.
+        # A retired owner must not overwrite its save record when the room closes.
+        previous = self._released.get(room.room_id)
+        if (
+            not owner.host
+            and previous is not None
+            and previous.room is room
+            and previous.proof is proof
+        ):
+            del self._released[room.room_id]
         return {"handle": name, "file_id": file_id, "path": path}
 
     def _selected(self, handle: str, owner: _Owner) -> tuple[DocumentRoom, str]:
         selected = self.bindings.get(handle)
-        if selected is None or selected.owner != owner or not self.authority.mapping_available:
+        if selected is None or selected.owner != owner:
+            raise _UnavailableError
+        return self._current_room(selected)
+
+    def _current_room(self, selected: _Binding) -> tuple[DocumentRoom, str]:
+        if not self.authority.mapping_available or selected.proof.revoked:
             raise _UnavailableError
         manager = self._manager()
         path = self._mapped_path(manager, selected.file_id)
@@ -1263,8 +1440,119 @@ class _Adapter:
             room, handle, _string(body["op"], 64), cast("dict[str, object]", body["args"])
         )
 
+    def _live_save(self, binding: _Binding) -> str:
+        room = binding.room
+        task = room._saving_document
+        if room._update_lock.locked() or (task is not None and not task.done()):
+            return "pending"
+        _, path = self._current_room(binding)
+        if _verified_save(room, binding.proof.descriptor) is None or not matching_identity(
+            self.root, path, binding.identity
+        ):
+            return "unverified"
+        return "saved"
+
+    def _session_save_status(self, handles: object, owner: _Owner) -> str:
+        # No alias, paths or notebook content from the previous owner are
+        # exposed. An exclusive session can only wait for its pending writes.
+        if owner.host or not isinstance(handles, list):
+            raise _UnavailableError
+        if self._lost_save:
+            return "unverified"
+        for saved in self._closed_checks.values():
+            status = self._reopened_status(saved)
+            if status is not None and status != "saved":
+                return status
+        for binding in tuple(self._released.values()):
+            status = self._live_save(binding)
+            if status != "saved":
+                return status
+        return self._save_status(cast("list[object]", handles), owner) if handles else "saved"
+
+    def _editor_digest(self, saved: _ClosedSave, room: DocumentRoom) -> bytes | None:
+        # A fresh editor might not have a proven edit history. Only compare
+        # its complete persisted content with this exact physical file.
+        manager = self._manager()
+        fid = room._file.file_id
+        if (
+            room._file._file_id_manager is not manager
+            or saved.room_id != room.room_id
+            or saved.room_id != "json:notebook:" + fid
+            or self._mapped_id(manager, saved.path) != fid
+            or self._mapped_path(manager, fid) != saved.path
+            or room._document.path != saved.path
+            or room._update_lock.locked()
+        ):
+            return None
+        fd = open_notebook_identity(self.root, saved.path)
+        try:
+            if physical_id(os.fstat(fd)) != saved.identity:
+                return None
+            digest = _verified_save(room, fd)
+            return digest if matching_identity(self.root, saved.path, saved.identity) else None
+        finally:
+            os.close(fd)
+
+    def _reopened_status(self, saved: _ClosedSave) -> str | None:
+        room = self._lookup(saved.room_id)
+        reference = self._reopened.get(saved.room_id)
+        if reference is None:
+            return None if room is None else "pending"
+        identity, live = reference
+        if (
+            identity != saved.identity
+            or type(room) is not DocumentRoom
+            or room is not live()
+            or not room.ready
+        ):
+            return "unverified"
+        task = room._saving_document
+        if room._update_lock.locked() or (task is not None and not task.done()):
+            return "pending"
+        if room._file.number_of_subscriptions != 1 or self._editor_digest(saved, room) is None:
+            return "unverified"
+        return "saved"
+
+    def _closed_status(self, handle: str, owner: _Owner) -> str:
+        saved = self.closed_saves.get(handle)
+        if saved is None or saved.owner != owner:
+            return "unverified"
+        if not owner.host:
+            recent = self._closed_checks.get(saved.identity)
+            if recent is None or recent.owner != owner or recent.path != saved.path:
+                return "unverified"
+            saved = recent
+        status = self._reopened_status(saved)
+        if status is not None:
+            return status
+        return "saved" if saved.confirmed(self.root, owner) else "unverified"
+
+    def _save_status(self, handles: object, owner: _Owner) -> str:
+        if not isinstance(handles, list):
+            raise _UnavailableError
+        requested = cast("list[object]", handles)
+        if not 0 < len(requested) <= _MAX_BINDINGS:
+            raise _UnavailableError
+        for value in requested:
+            handle = _string(value, 64)
+            binding = self.bindings.get(handle)
+            if binding is None:
+                status = self._closed_status(handle, owner)
+            elif binding.owner != owner:
+                raise _UnavailableError
+            else:
+                status = self._live_save(binding)
+            if status != "saved":
+                return status
+        return "saved"
+
     def request(self, body: dict[str, object], owner: _Owner) -> dict[str, JsonValue]:
         operation = body.get("op")
+        if operation in ("save_status_v1", "save_session_v1") and set(body) == {"op", "handles"}:
+            check = (
+                self._save_status if operation == "save_status_v1" else self._session_save_status
+            )
+            return {"status": check(body["handles"], owner)}
         if operation == "bind":
             return self._bind(body, owner)
         handle = _string(body.get("handle"), 64)
@@ -1284,9 +1572,19 @@ class _Adapter:
             selected = self.bindings.get(handle)
             if selected is not None and selected.owner != owner:
                 raise _UnavailableError
+            if handle in self.closed_saves and self.closed_saves[handle].owner == owner:
+                del self.closed_saves[handle]
             _ = self.bindings.pop(handle, None)
             self.revisions.prune(self.bindings)
+            if selected is not None:
+                self._track_release(selected)
             return {"revoked": True}
+        return self._read_document(body, owner, handle)
+
+    def _read_document(
+        self, body: dict[str, object], owner: _Owner, handle: str
+    ) -> dict[str, JsonValue]:
+        operation = body.get("op")
         if operation == "read_notebook" and set(body) == {
             "op",
             "handle",
@@ -1353,12 +1651,109 @@ class _Adapter:
         except (AttributeError, RuntimeError, TypeError, ValueError, OSError):
             self.authority.invalidate(room_id)
 
+    def _watch_reopened(self, room_id: object, path: object) -> None:
+        """Find the same physical file even if Jupyter has reindexed it."""
+        if not self._closed_checks or not isinstance(room_id, str) or not isinstance(path, str):
+            return
+        try:
+            identity = physical_id(canonical_notebook_path(self.root, path).lstat())
+        except (OSError, RuntimeError, ValueError):
+            for key, prior in tuple(self._closed_checks.items()):
+                if prior.path == path or prior.room_id == room_id:
+                    del self._closed_checks[key]
+                    self._lost_save = True
+            return
+        saved = self._closed_checks.get(identity)
+        if saved is None:
+            return
+        self._observe_editor(saved, room_id, path)
+
+    def _observe_editor(self, saved: _ClosedSave, room_id: str, path: str) -> None:
+        """Watch one replacement editor for shutdown only, without issuing a handle."""
+        room = self._lookup(room_id)
+        if (
+            type(room) is DocumentRoom
+            and room_id not in self._reopened
+            and saved.room_id not in self._reopened
+            and len(self._reopened) < _MAX_BINDINGS
+        ):
+            self._closed_checks[saved.identity] = replace(saved, room_id=room_id, path=path)
+            self._reopened[room_id] = saved.identity, weakref.ref(room)
+            return
+        del self._closed_checks[saved.identity]
+        self._lost_save = True
+
+    def _finish_reopened(self, data: dict[str, object]) -> None:
+        key = data.get("room")
+        if not isinstance(key, str) or key not in self._reopened:
+            return
+        identity, reference = self._reopened.pop(key)
+        room = reference()
+        saved = self._closed_checks.pop(identity, None)
+        if (
+            saved is not None
+            and room is not None
+            and saved.path == data.get("path")
+            and self._lookup(key) is None
+        ):
+            with suppress(AttributeError, RuntimeError, ValueError, OSError, TypeError, KeyError):
+                digest = self._editor_digest(saved, room)
+                if digest is not None:
+                    self._closed_checks[identity] = replace(saved, digest=digest)
+                    return
+        self._lost_save = True
+
+    def _record_save(self, handle: str, binding: _Binding, digest: bytes) -> None:
+        key, path = binding.room.room_id, binding.proof.current_path
+        saved = _ClosedSave(binding.owner, key, path, binding.identity, digest)
+        if not binding.owner.host:
+            if (
+                binding.identity not in self._closed_checks
+                and len(self._closed_checks) >= _MAX_CLOSED_CHECKS
+            ):
+                self._lost_save = True
+            else:
+                self._closed_checks[binding.identity] = saved
+        if self._released.get(handle) is binding:
+            del self._released[handle]
+        else:
+            if len(self.closed_saves) >= _MAX_BINDINGS:
+                del self.closed_saves[next(iter(self.closed_saves))]
+            self.closed_saves[handle] = saved
+
+    def _remember_closed(self, data: dict[str, object]) -> None:
+        # Stock cleanup has removed the room from the provider. Compare
+        # the last live contents before the source authority revokes the FD.
+        for handle, binding in (*self.bindings.items(), *self._released.items()):
+            room = binding.room
+            path = binding.proof.current_path
+            if (
+                room.room_id != data.get("room")
+                or path != data.get("path")
+                or binding.proof.revoked
+                or room._update_lock.locked()
+                or self._lookup(room.room_id) is not None
+                or not matching_identity(self.root, path, binding.identity)
+            ):
+                continue
+            digest = _verified_save(room, binding.proof.descriptor)
+            if digest is not None:
+                self._record_save(handle, binding, digest)
+
     def event(self, schema_id: str, data: dict[str, object]) -> dict[str, object]:
         """Record room evidence synchronously without changing the event payload."""
         if schema_id == _EVENT_SCHEMA:
+            if data.get("action") == "clean" and data.get("msg") == "Room deleted.":
+                # Failure to prove a save must never delay revocation.
+                with suppress(
+                    AttributeError, RuntimeError, ValueError, OSError, TypeError, KeyError
+                ):
+                    self._finish_reopened(data)
+                    self._remember_closed(data)
             self.authority.event(data)
             if data.get("action") == "initialize" and data.get("msg") == "Room initialized":
                 self._restore_moved_path(data.get("room"), data.get("path"))
+                self._watch_reopened(data.get("room"), data.get("path"))
             self._purge_revoked()
         return data
 
@@ -1368,6 +1763,10 @@ class _Adapter:
 
     def close(self) -> None:
         self.bindings.clear()
+        self.closed_saves.clear()
+        self._closed_checks.clear()
+        self._reopened.clear()
+        self._released.clear()
         self.revisions.prune(self.bindings)
         self.authority.close()
 
@@ -1399,6 +1798,8 @@ class _Handler(APIHandler):
                 raise _UnavailableError
             if len(json.dumps(response, ensure_ascii=False).encode()) > _MAX_RESPONSE:
                 raise _UnavailableError
+            if not editing and body.get("op") == "bind":
+                self.set_header("X-Jupyter-Live-Saves", "1")
         except _ConflictError:
             response = {"conflict": True}
         except (

@@ -93,6 +93,8 @@ def revision_schema(tool: Tool) -> Tool:
             "description": (
                 "Read the selected live cell (read_cell) or whole layout (read_notebook) "
                 "with a revision. Use an unpaginated layout for structural changes. "
+                "For several cells, inspect the detailed layout and use cell_revisions[i] "
+                "for cell i if present. Otherwise read the target cell. "
                 "Enables revision checks for subsequent cell edits and execution on "
                 "this connection. Use before working with JupyterLab."
             ),
@@ -147,6 +149,26 @@ def _reply(data: dict[str, JsonValue], *, error: bool = False) -> CallToolResult
         structuredContent=data,
         isError=error,
     )
+
+
+def _prepare_deletion(args: dict[str, JsonValue]) -> str | None:
+    # Sequential deletion at the same position can remove an unrelated cell.
+    # Validate the whole request before either backend can change the layout.
+    indices = args.get("cell_indices")
+    if not isinstance(indices, list) or not indices:
+        return "Specify at least one cell index. No cells were deleted."
+    positions: dict[int, None] = {}
+    for value in indices:
+        # The JSON integer schema accepts 1.0. Compare positions after
+        # conversion, without rounding fractional indices or accepting bool.
+        index = int(value) if isinstance(value, float) and value.is_integer() else value
+        if type(index) is not int or index < 0:
+            return "Cell indices must be non-negative integers. No cells were deleted."
+        if index in positions:
+            return "Duplicate cell indices. No cells were deleted."
+        positions[index] = None
+    args["cell_indices"] = list(positions)
+    return None
 
 
 def _execution_limit(name: str, args: dict[str, JsonValue]) -> int:
@@ -206,6 +228,8 @@ class Collaboration:
         guard: SnapshotGuard | None = None,
     ) -> CallToolResult | None:
         """Never forward a revision-aware request as a blind positional operation."""
+        if name == "delete_cell" and (error := _prepare_deletion(args)):
+            return CallToolResult(content=[TextContent(type="text", text=error)], isError=True)
         explicit = "expected_revision" in args or args.get("for_edit") is True
         if not await self._guarded(backend, name, args):
             return None
